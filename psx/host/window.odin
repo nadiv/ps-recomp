@@ -47,6 +47,11 @@ Window_Options :: struct {
 	detail:          Detail,
 	// Pause while the window does not have keyboard focus.
 	pause_unfocused: bool,
+	// Show the picture wider than the console's, from the columns drawn
+	// beside the display area (host.widescreen_area). A 4:3 screen (a menu,
+	// a text box laid out for the console) is not a field and must stay
+	// 4:3, so this is the field's own wide picture, not a stretch.
+	widescreen:      bool,
 }
 
 @(private)
@@ -78,11 +83,29 @@ window_apply :: proc(o: Window_Options) -> bool {
 		return false
 	}
 	render_scale = i32(1) << uint(o.detail)
+	window_size_apply()
 	if sdl.SetRenderDrawBlendMode(host.renderer, .BLEND) != 0 {
 		fmt.eprintln("SDL_SetRenderDrawBlendMode:", sdl.GetError())
 		return false
 	}
 	return true
+}
+
+// Size the window to the picture's aspect: the console's 4:3, or the wider
+// field when widescreen is on. A window of the old shape would show the wide
+// picture letterboxed, with black at the sides.
+//
+// sdl.SetWindowSize returns nothing, so there is no failure to report here: a
+// window the display will not give that size keeps the size it has, and the
+// picture is still scaled into it.
+@(private = "file")
+window_size_apply :: proc() {
+	w, h: i32 = WINDOW_W, WINDOW_H
+	if widescreen_on() {
+		fw, fh := frame_size()
+		w, h = fw, fh
+	}
+	sdl.SetWindowSize(host.window, w, h)
 }
 
 // Set the window textures' filter to the options'.
