@@ -260,9 +260,7 @@ platform_init :: proc(title: cstring) -> bool {
 		return false
 	}
 	sdl.RenderSetLogicalSize(host.renderer, WINDOW_W, WINDOW_H)
-	if lib := sdl.LoadObject(SDL_LIBRARY); lib != nil {
-		render_set_vsync = auto_cast sdl.LoadFunction(lib, "SDL_RenderSetVSync")
-	}
+	render_set_vsync_load()
 	render.gpu_init()
 	if !render_scale_apply() {
 		return false
@@ -419,7 +417,19 @@ VSYNC_SHOWS_MAX :: 4
 render_set_vsync: proc "c" (renderer: ^sdl.Renderer, vsync: sdl.bool) -> i32
 
 @(private)
-SDL_LIBRARY :: "SDL2.dll" when ODIN_OS == .Windows else "libSDL2-2.0.so.0"
+SDL_LIBRARY :: "SDL2.dll" when ODIN_OS == .Windows else "libSDL2-2.0.0.dylib" when ODIN_OS == .Darwin else "libSDL2-2.0.so.0"
+
+// Find SDL_RenderSetVSync, an SDL 2.0.18 addition that the bindings do not
+// declare, so a build runs against an older runtime too. Each host has its own
+// way to reach the symbol (render_set_vsync_darwin.odin and
+// render_set_vsync_unix.odin).
+render_set_vsync_load :: proc() {
+	handle := render_set_vsync_handle()
+	if handle == nil {
+		return
+	}
+	render_set_vsync = auto_cast sdl.LoadFunction(handle, "SDL_RenderSetVSync")
+}
 
 @(private)
 vsync_update :: proc(paced: bool) {
