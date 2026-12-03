@@ -22,6 +22,12 @@ import spu "../spu"
 WINDOW_W :: 640
 WINDOW_H :: 480
 
+// Widescreen (window.widescreen): the picture is shown `WIDESCREEN_W` console
+// columns across instead of the display area's own, the extra columns read
+// from VRAM beside it. 16:9 of a 240-line field is 426.7 columns, so 432 (a
+// whole multiple of 16) keeps the scale even; 32 columns are added each side.
+WIDESCREEN_W : i32 = 432
+
 PAD_SELECT :: 0x0100
 PAD_START :: 0x0800
 PAD_UP :: 0x1000
@@ -678,9 +684,32 @@ convert_rows :: proc(c: ^Convert, r0, r1: i32) #no_bounds_check {
 	}
 }
 
+// The VRAM area a widescreen picture reads: the display area, with the extra
+// columns taken from past its right edge. Not split each side: the columns
+// left of the display are a different VRAM page in this game, and rows 0..239
+// of columns 968..1023 are uninitialised, so a picture read from there opens
+// with a black band. The field's own polygons and sprites run on past the
+// right edge (drawn to 479), and those are the columns shown.
+widescreen_area :: proc() -> (x, y, w, h: i32) {
+	wide := min(WIDESCREEN_W, i32(render.VRAM_W))
+	return gpu.display.x, gpu.display.y, wide, gpu.display.h
+}
+
+// Whether the picture this vblank shows is a widescreen one: asked for, and
+// the display is wider than nothing and narrower than the window.
+widescreen_on :: proc() -> bool {
+	return window.opts.widescreen && gpu.display.w > 0 && gpu.display.w < WIDESCREEN_W
+}
+
 // Size of the displayed area as converted (convert_area).
 frame_size :: proc() -> (w, h: i32) {
 	k := render.shown_target().shift
+	if widescreen_on() {
+		// The area's own width and height: x and y are where it starts, not
+		// how big it is.
+		_, _, w, h := widescreen_area()
+		return w << k, h << k
+	}
 	return gpu.display.w << k, gpu.display.h << k
 }
 
@@ -701,7 +730,13 @@ convert_display :: proc() {
 		host.frame, host.frame_slot = picture, slot
 	} else {
 		host.frame, host.frame_slot = host.converted, -1
-		convert_area(gpu.display.x, gpu.display.y, gpu.display.w, gpu.display.h, gpu.display.depth24, host.frame)
+		x, y, w, h := gpu.display.x, gpu.display.y, gpu.display.w, gpu.display.h
+		if widescreen_on() {
+			// The picture reaches into the columns drawn beside the display
+			// area (widescreen_area), so it is read from there.
+			x, y, w, h = widescreen_area()
+		}
+		convert_area(x, y, w, h, gpu.display.depth24, host.frame)
 		if render.gpu_frames() && !gpu.display.depth24 && render.shown_target().shift > 0 {
 			host.frame, host.frame_slot = nil, render.EXTRA_FRAMES
 		}
@@ -834,6 +869,9 @@ present :: proc() {
 		}
 		if gpu.display.enabled && gpu.display.w > 0 && gpu.display.h > 0 {
 			fw, fh := frame_size()
+			// The frame is a compact picture of the area, put into the
+			// texture at its top left (convert_area reads VRAM with VRAM's
+			// own wrap, so the area needs no place in the texture).
 			src := sdl.Rect{0, 0, fw, fh}
 			sdl.UpdateTexture(host.texture, &src, &frame_pixels()[0], fw * 4)
 			host.shown_w, host.shown_h = fw, fh
