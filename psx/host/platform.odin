@@ -52,6 +52,11 @@ host: struct {
 	// Size of the picture last put in `texture`.
 	shown_w:     i32,
 	shown_h:     i32,
+	// The renderer's logical canvas: the size the frame is copied into at
+	// its own resolution, so the picture is not resampled on the way to the
+	// screen. It follows the frame's size (render_scale_apply).
+	logical_w:   i32,
+	logical_h:   i32,
 	// Displayed area converted to XRGB8888, at the shown target's
 	// resolution (render_scale_apply).
 	converted:   []u32,
@@ -259,7 +264,10 @@ platform_init :: proc(title: cstring) -> bool {
 		fmt.eprintln("SDL_CreateRenderer:", sdl.GetError())
 		return false
 	}
-	sdl.RenderSetLogicalSize(host.renderer, WINDOW_W, WINDOW_H)
+	// The canvas starts at the console's size and grows with the detail
+	// setting (render_scale_apply), so the frame is copied at its own size.
+	host.logical_w, host.logical_h = WINDOW_W, WINDOW_H
+	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
 	render_set_vsync_load()
 	render.gpu_init()
 	if !render_scale_apply() {
@@ -771,6 +779,14 @@ render_scale_apply :: proc() -> bool {
 		return false
 	}
 	host.shown_w, host.shown_h = 0, 0
+	// The canvas is the frame's own size, so the copy into it is one to one
+	// and the picture keeps every pixel the renderer drew. Before, the canvas
+	// was the console's 640x480 whatever the frame's size, so a 1280x960
+	// frame was scaled down to 640x480 and back up again to the window:
+	// two resamples, and a soft picture at every detail above 1.
+	fw, fh := frame_size()
+	host.logical_w, host.logical_h = fw, fh
+	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
 	return texture_filter_apply()
 }
 
