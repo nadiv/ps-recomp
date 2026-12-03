@@ -62,6 +62,7 @@ vk_check :: proc(r: vk.Result, what: string, loc := #caller_location) {
 // nothing left made (vk_release).
 vk_instance :: proc(extensions: []cstring) -> bool {
 	ok: bool
+	vk_loader_pick()
 	vkc.lib, ok = dynlib.load_library(VK_LOADER)
 	if !ok {
 		fmt.eprintln("vulkan:", VK_LOADER, "not found")
