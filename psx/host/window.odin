@@ -60,6 +60,10 @@ window: struct {
 	paused:        bool,
 	// The pause came from losing focus, so regaining it resumes.
 	focus_paused:  bool,
+	// The output size the logical size was last applied at, so a change is
+	// noticed once (logical_size_sync).
+	out_w:         i32,
+	out_h:         i32,
 }
 
 // Dimming over the picture while paused (alpha, 0..255).
@@ -89,6 +93,30 @@ window_apply :: proc(o: Window_Options) -> bool {
 		return false
 	}
 	return true
+}
+
+// Keep the logical size's viewport on the surface's current size.
+//
+// SDL lays the viewport out when the logical size is set and again when it
+// sees a window size change, but on Android it defers that layout (it must
+// not touch the EGL context while the app may be in the background), and the
+// port's window starts hidden and headless anyway. A surface created after
+// the last layout keeps it: the picture is drawn into the surface's old size
+// in its corner (GL's origin is bottom left) instead of filling it.
+//
+// So the output size is watched here and the logical size re-applied when it
+// changes, which is cheap: SDL only re-lays the viewport.
+@(private)
+logical_size_sync :: proc() {
+	w, h: i32
+	if sdl.GetRendererOutputSize(host.renderer, &w, &h) != 0 {
+		return
+	}
+	if w == window.out_w && h == window.out_h {
+		return
+	}
+	window.out_w, window.out_h = w, h
+	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
 }
 
 // Size the window to the picture's aspect: the console's 4:3, or the wider
@@ -235,6 +263,7 @@ draw :: proc() {
 	if core.headless && !window_read_due() {
 		return
 	}
+	logical_size_sync()
 	compose()
 	osd_draw()
 	if host.dump_window && !window.paused && core.dump_due(cpu.presents) {
