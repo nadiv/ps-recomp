@@ -160,6 +160,9 @@ pad_buttons :: proc() -> (held: u16) {
 		held |= STICK_SECTORS[stick_sector(left)]
 	}
 	held |= mouse_held()
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		held |= touch_held()
+	}
 	held |= auto_pad
 	record_pad(held)
 	return held
