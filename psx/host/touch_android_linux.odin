@@ -15,6 +15,7 @@
 package psx_host
 
 import sdl "vendor:sdl2"
+import "core:log"
 
 // A rectangle of the picture, in fractions of its width and height.
 Touch_Region :: struct {
@@ -22,11 +23,9 @@ Touch_Region :: struct {
 	bit:           u16,
 }
 
-// The largest screen picture the regions are laid out for. A finger's
-// coordinates arrive normalised against the window, which includes the
-// letterbox bars a 4:3 picture leaves on a 20:9 screen; these are the
-// fractions of the picture itself, converted in touch_at.
-TOUCH_MAX_FINGERS :: 10
+// The most fingers the pad can hold at once: the four d-pad arms and the face
+// buttons are enough for anything the game asks at one time.
+TOUCH_MAX_FINGERS :: 8
 
 TOUCH_REGIONS := [?]Touch_Region {
 	// D-pad, lower left: a cross of four, so a thumb can slide between
@@ -51,15 +50,17 @@ TOUCH_REGIONS := [?]Touch_Region {
 	{0.92, 0.28, 1.00, 0.42, PAD_R1},
 }
 
-// Which finger is in which region. SDL's id is stable from down to up, so a
-// finger that slides out still releases the button it pressed.
-@(private)
-touch: struct {
-	// Held buttons, active-low as the pad's own masks are, one entry per
-	// finger.
-	bits: [TOUCH_MAX_FINGERS]u16,
-	down: [TOUCH_MAX_FINGERS]bool,
+// One finger's place in the pad. SDL gives a finger an id that is stable from
+// down to up but not small (it is a pointer-sized value), so a slot is
+// assigned on press and freed on release, keyed by that id.
+Touch_Finger :: struct {
+	id:   sdl.FingerID,
+	bit:  u16,
+	down: bool,
 }
+
+@(private)
+touch: [TOUCH_MAX_FINGERS]Touch_Finger
 
 // The region a point is in.
 @(private)
@@ -75,9 +76,9 @@ touch_at :: proc(x, y: f32) -> (r: Touch_Region, ok: bool) {
 // The pad mask the fingers hold now, in the game's layout, or 0.
 touch_held :: proc() -> u16 {
 	held: u16
-	for i in 0 ..< TOUCH_MAX_FINGERS {
-		if touch.down[i] {
-			held |= touch.bits[i]
+	for f in touch {
+		if f.down {
+			held |= f.bit
 		}
 	}
 	if held == 0 {
@@ -86,47 +87,68 @@ touch_held :: proc() -> u16 {
 	return pad_bits(pad_set(held))
 }
 
-// Handle a touch event; true when it was one. The caller polls these before
+// The slot of the finger `id`, or a free one if it is not down yet.
+@(private)
+touch_slot :: proc(id: sdl.FingerID) -> (i: int, ok: bool) {
+	for s in 0 ..< TOUCH_MAX_FINGERS {
+		f := touch[s]
+		if f.down && f.id == id {
+			return s, true
+		}
+	}
+	for s in 0 ..< TOUCH_MAX_FINGERS {
+		if !touch[s].down {
+			return s, true
+		}
+	}
+	return -1, false
+}
+
+// Handle a touch event; true when it was one. The caller passes these before
 // the mouse cases so a finger does not also press the mouse.
 touch_event :: proc(ev: sdl.Event) -> bool {
 	#partial switch ev.type {
 	case .FINGERDOWN:
 		f := ev.tfinger
-		i := int(f.fingerId)
-		if i < 0 || i >= TOUCH_MAX_FINGERS {
+		r, in_a_region := touch_at(f.x, f.y)
+		if !in_a_region {
 			return true
 		}
-		if r, ok := touch_at(f.x, f.y); ok {
-			// A finger on a region holds it: down, and until up.
-			touch.down[i] = true
-			touch.bits[i] = r.bit
-			// One hold is enough for the game's pad poll to see it, but a
-			// press that the game reads on a later tick would be lost, so
-			// the tap keeps the button pressed for a short while too.
-			press_for(r.bit, TAP_HOLD)
+		i, ok := touch_slot(f.fingerId)
+		if !ok {
+			log.warn("touch: no finger slot left for", f.fingerId)
+			return true
 		}
+		touch[i] = {id = f.fingerId, bit = r.bit, down = true}
+		// One hold is enough for the game's pad poll to see it, but a press
+		// the game reads on a later tick would be lost, so the tap keeps the
+		// button pressed for a short while too.
+		press_for(r.bit, TAP_HOLD)
+		log.info("touch: down", f.x, f.y, "bit", r.bit)
 		return true
 	case .FINGERMOTION:
 		f := ev.tfinger
-		i := int(f.fingerId)
-		if i < 0 || i >= TOUCH_MAX_FINGERS || !touch.down[i] {
+		i, ok := touch_slot(f.fingerId)
+		if !ok {
 			return true
 		}
-		if r, ok := touch_at(f.x, f.y); ok && r.bit != touch.bits[i] {
-			touch.bits[i] = r.bit
+		if r, in_a_region := touch_at(f.x, f.y); in_a_region && r.bit != touch[i].bit {
+			touch[i].bit = r.bit
 			press_for(r.bit, TAP_HOLD)
-		} else if !ok {
-			// Slid into a gap: the press ends, the finger keeps its slot so
-			// the up still clears it.
-			touch.bits[i] = 0
+		} else if !in_a_region {
+			// Slid into a gap: the press ends, the slot keeps the finger so
+			// the up still finds it.
+			touch[i].bit = 0
 		}
 		return true
 	case .FINGERUP:
-		i := int(ev.tfinger.fingerId)
-		if i >= 0 && i < TOUCH_MAX_FINGERS {
-			touch.down[i] = false
-			touch.bits[i] = 0
+		f := ev.tfinger
+		i, ok := touch_slot(f.fingerId)
+		if !ok {
+			return true
 		}
+		log.info("touch: up", f.x, f.y, "bit", touch[i].bit)
+		touch[i] = {}
 		return true
 	}
 	return false
