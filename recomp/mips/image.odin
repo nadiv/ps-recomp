@@ -193,17 +193,23 @@ load_elf :: proc(o: Options) -> Image {
 	return img
 }
 
-// The names of an ELF's symbol table by address: a function's over another
-// symbol's at the same address. Empty for no ELF or no symbol table.
-elf_symbols :: proc(raw: []u8) -> (names: map[u32]string) {
+STT_FUNC :: 2
+
+Elf_Symbol :: struct {
+	name:  string, // a view into the ELF's bytes
+	value: u32,
+	size:  u32,
+	kind:  u8, // STT_*: 0 no type, STT_FUNC
+}
+
+// The named FUNC and untyped symbols of an ELF's symbol tables, with a
+// nonzero value, in table order. Empty for no ELF or no symbol table.
+elf_symtab :: proc(raw: []u8) -> (syms: [dynamic]Elf_Symbol) {
 	if len(raw) < 52 || string(raw[:4]) != "\x7fELF" {return}
 	u16le :: proc(b: []u8, o: int) -> int {return int(b[o]) | int(b[o + 1]) << 8}
-	STT_FUNC :: 2
 	SHT_SYMTAB :: 2
 	shoff, shentsize, shnum := int(u32le(raw, 32)), u16le(raw, 46), u16le(raw, 48)
 	if shentsize < 40 || shoff + shnum * shentsize > len(raw) {return}
-	is_func: Set
-	defer delete(is_func)
 	for i in 0 ..< shnum {
 		h := shoff + i * shentsize
 		if u32le(raw, h + 4) != SHT_SYMTAB {continue}
@@ -217,12 +223,25 @@ elf_symbols :: proc(raw: []u8) -> (names: map[u32]string) {
 		for e := off; e + 16 <= off + size; e += 16 {
 			name_off, value, kind := int(u32le(raw, e)), u32le(raw, e + 4), raw[e + 12] & 15
 			if value == 0 || name_off == 0 || name_off >= len(strs) || kind != STT_FUNC && kind != 0 {continue}
-			if value in is_func && kind != STT_FUNC {continue}
 			end := bytes.index_byte(strs[name_off:], 0)
 			if end <= 0 {continue}
-			names[value] = string(strs[name_off:name_off + end])
-			if kind == STT_FUNC {is_func[value] = {}}
+			append(&syms, Elf_Symbol{string(strs[name_off:name_off + end]), value, u32le(raw, e + 8), kind})
 		}
+	}
+	return
+}
+
+// The names of an ELF's symbol table by address: a function's over another
+// symbol's at the same address. Empty for no ELF or no symbol table.
+elf_symbols :: proc(raw: []u8) -> (names: map[u32]string) {
+	syms := elf_symtab(raw)
+	defer delete(syms)
+	is_func: Set
+	defer delete(is_func)
+	for s in syms {
+		if s.value in is_func && s.kind != STT_FUNC {continue}
+		names[s.value] = s.name
+		if s.kind == STT_FUNC {is_func[s.value] = {}}
 	}
 	return
 }
