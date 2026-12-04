@@ -22,31 +22,31 @@ Touch_Region :: struct {
 	bit:           u16,
 }
 
-// The most fingers the pad can hold at once: the four d-pad arms and the face
-// buttons are enough for anything the game asks at one time.
+// Touch events use coordinates normalized to the whole Android surface. The
+// game picture is letterboxed, so the pad layout is intentionally in the
+// surface's own normalized coordinates instead of the picture's.
 TOUCH_MAX_FINGERS :: 8
 
 TOUCH_REGIONS := [?]Touch_Region {
-	// D-pad, lower left: a cross of four, so a thumb can slide between
-	// directions without lifting.
-	{0.00, 0.62, 0.11, 0.82, PAD_LEFT},
-	{0.11, 0.62, 0.22, 0.82, PAD_RIGHT},
-	{0.04, 0.50, 0.18, 0.62, PAD_UP},
-	{0.04, 0.82, 0.18, 0.94, PAD_DOWN},
+	// D-pad, lower left.
+	{0.03, 0.70, 0.10, 0.84, PAD_LEFT},
+	{0.17, 0.70, 0.24, 0.84, PAD_RIGHT},
+	{0.10, 0.58, 0.17, 0.70, PAD_UP},
+	{0.10, 0.84, 0.17, 0.96, PAD_DOWN},
 
 	// Face buttons, lower right.
-	{0.78, 0.62, 0.88, 0.74, PAD_TRIANGLE},
-	{0.78, 0.86, 0.88, 0.98, PAD_CROSS},
-	{0.72, 0.74, 0.82, 0.86, PAD_SQUARE},
-	{0.84, 0.74, 0.94, 0.86, PAD_CIRCLE},
+	{0.84, 0.58, 0.92, 0.70, PAD_TRIANGLE},
+	{0.84, 0.82, 0.92, 0.96, PAD_CROSS},
+	{0.78, 0.70, 0.86, 0.82, PAD_SQUARE},
+	{0.90, 0.70, 0.98, 0.82, PAD_CIRCLE},
 
-	// Start and Select, across the top and out of the picture's centre.
-	{0.40, 0.00, 0.60, 0.09, PAD_START},
-	{0.60, 0.00, 0.72, 0.09, PAD_SELECT},
+	// Start and Select, near the top centre.
+	{0.46, 0.04, 0.54, 0.11, PAD_START},
+	{0.56, 0.04, 0.64, 0.11, PAD_SELECT},
 
-	// L1 and R1, down the right edge.
-	{0.92, 0.12, 1.00, 0.26, PAD_L1},
-	{0.92, 0.28, 1.00, 0.42, PAD_R1},
+	// Shoulder buttons along the upper sides.
+	{0.03, 0.12, 0.16, 0.20, PAD_L1},
+	{0.84, 0.12, 0.97, 0.20, PAD_R1},
 }
 
 // One finger's place in the pad. SDL gives a finger an id that is stable from

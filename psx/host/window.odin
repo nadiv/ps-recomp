@@ -272,6 +272,11 @@ draw :: proc() {
 	}
 	logical_size_sync()
 	compose()
+	// The phone's pad over the picture, under the OSD (it is Android-only;
+	// the shared draw does not call it elsewhere).
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		pad_draw()
+	}
 	osd_draw()
 	if host.dump_window && !window.paused && core.dump_due(cpu.presents) {
 		dump_window_picture("window")
@@ -286,6 +291,9 @@ draw :: proc() {
 	for _ in 1 ..< (host.vsync ? host.vsync_shows : 1) {
 		// The back buffer is undefined after a present: draw it again.
 		compose()
+		when ODIN_PLATFORM_SUBTARGET == .Android {
+			pad_draw()
+		}
 		osd_draw()
 		sdl.RenderPresent(host.renderer)
 	}
