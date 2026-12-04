@@ -20,6 +20,9 @@ import sdl "vendor:sdl2"
 Touch_Region :: struct {
 	x0, y0, x1, y1: f32,
 	bit:           u16,
+	// The art file for the button, without its extension, from the app's
+	// "controller" directory. Empty draws no art.
+	art:           cstring,
 }
 
 // Touch events use coordinates normalized to the whole Android surface. The
@@ -29,24 +32,24 @@ TOUCH_MAX_FINGERS :: 8
 
 TOUCH_REGIONS := [?]Touch_Region {
 	// D-pad, lower left.
-	{0.03, 0.70, 0.10, 0.84, PAD_LEFT},
-	{0.17, 0.70, 0.24, 0.84, PAD_RIGHT},
-	{0.10, 0.58, 0.17, 0.70, PAD_UP},
-	{0.10, 0.84, 0.17, 0.96, PAD_DOWN},
+	{0.03, 0.70, 0.10, 0.84, PAD_LEFT,  "dpad_left"},
+	{0.17, 0.70, 0.24, 0.84, PAD_RIGHT, "dpad_right"},
+	{0.10, 0.58, 0.17, 0.70, PAD_UP,    "dpad_up"},
+	{0.10, 0.84, 0.17, 0.96, PAD_DOWN,  "dpad_down"},
 
 	// Face buttons, lower right.
-	{0.84, 0.58, 0.92, 0.70, PAD_TRIANGLE},
-	{0.84, 0.82, 0.92, 0.96, PAD_CROSS},
-	{0.78, 0.70, 0.86, 0.82, PAD_SQUARE},
-	{0.90, 0.70, 0.98, 0.82, PAD_CIRCLE},
+	{0.84, 0.58, 0.92, 0.70, PAD_TRIANGLE, "triangle"},
+	{0.84, 0.82, 0.92, 0.96, PAD_CROSS,    "cross"},
+	{0.78, 0.70, 0.86, 0.82, PAD_SQUARE,   "square"},
+	{0.90, 0.70, 0.98, 0.82, PAD_CIRCLE,   "circle"},
 
 	// Start and Select, near the top centre.
-	{0.46, 0.04, 0.54, 0.11, PAD_START},
-	{0.56, 0.04, 0.64, 0.11, PAD_SELECT},
+	{0.46, 0.04, 0.54, 0.11, PAD_START,  "start"},
+	{0.56, 0.04, 0.64, 0.11, PAD_SELECT, "select"},
 
 	// Shoulder buttons along the upper sides.
-	{0.03, 0.12, 0.16, 0.20, PAD_L1},
-	{0.84, 0.12, 0.97, 0.20, PAD_R1},
+	{0.03, 0.12, 0.16, 0.20, PAD_L1, "l1"},
+	{0.84, 0.12, 0.97, 0.20, PAD_R1, "r1"},
 }
 
 // One finger's place in the pad. SDL gives a finger an id that is stable from

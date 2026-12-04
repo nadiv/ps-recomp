@@ -274,6 +274,14 @@ platform_init :: proc(title: cstring) -> bool {
 	// setting (render_scale_apply), so the frame is copied at its own size.
 	host.logical_w, host.logical_h = WINDOW_W, WINDOW_H
 	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
+	// The phone's controller art, over the picture. It loads after the
+	// renderer and before the first frame; on other platforms there is no
+	// touch pad to draw.
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if !pad_art_init() {
+			fmt.eprintln("controller art: the pad will draw without art")
+		}
+	}
 	render_set_vsync_load()
 	render.gpu_init()
 	if !render_scale_apply() {
@@ -364,6 +372,17 @@ poll_events :: proc() {
 				window_key(ev.key)
 			}
 		case .MOUSEBUTTONDOWN, .MOUSEBUTTONUP:
+			// SDL makes a mouse event out of every touch too (for a mouse-less
+			// platform's benefit). On the phone that would press the mouse's
+			// own binding as well as the pad's button (Left is Cross), so a
+			// touch press would also send Cross. The pad reads the finger
+			// itself (touch_android_linux.odin); the synthesized mouse is
+			// dropped.
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				if ev.button.which == sdl.TOUCH_MOUSEID {
+					continue
+				}
+			}
 			if ev.type == .MOUSEBUTTONDOWN {
 				core.device_used(.Keyboard)
 			}
