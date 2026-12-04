@@ -377,6 +377,12 @@ poll_events :: proc() {
 			window_button(sdl.GameControllerButton(ev.cbutton.button))
 		case .WINDOWEVENT:
 			window_event(ev.window)
+		case .FINGERDOWN, .FINGERMOTION, .FINGERUP:
+			// A finger is the on-screen pad on a phone (touch_android_linux
+			// .odin); elsewhere these never arrive.
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				touch_event(ev)
+			}
 		}
 	}
 }
