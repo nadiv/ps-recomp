@@ -193,6 +193,40 @@ load_elf :: proc(o: Options) -> Image {
 	return img
 }
 
+// The names of an ELF's symbol table by address: a function's over another
+// symbol's at the same address. Empty for no ELF or no symbol table.
+elf_symbols :: proc(raw: []u8) -> (names: map[u32]string) {
+	if len(raw) < 52 || string(raw[:4]) != "\x7fELF" {return}
+	u16le :: proc(b: []u8, o: int) -> int {return int(b[o]) | int(b[o + 1]) << 8}
+	STT_FUNC :: 2
+	SHT_SYMTAB :: 2
+	shoff, shentsize, shnum := int(u32le(raw, 32)), u16le(raw, 46), u16le(raw, 48)
+	if shentsize < 40 || shoff + shnum * shentsize > len(raw) {return}
+	is_func: Set
+	defer delete(is_func)
+	for i in 0 ..< shnum {
+		h := shoff + i * shentsize
+		if u32le(raw, h + 4) != SHT_SYMTAB {continue}
+		link := int(u32le(raw, h + 24))
+		if link >= shnum {continue}
+		off, size := int(u32le(raw, h + 16)), int(u32le(raw, h + 20))
+		sh := shoff + link * shentsize
+		str, str_size := int(u32le(raw, sh + 16)), int(u32le(raw, sh + 20))
+		if off + size > len(raw) || str + str_size > len(raw) {continue}
+		strs := raw[str:str + str_size]
+		for e := off; e + 16 <= off + size; e += 16 {
+			name_off, value, kind := int(u32le(raw, e)), u32le(raw, e + 4), raw[e + 12] & 15
+			if value == 0 || name_off == 0 || name_off >= len(strs) || kind != STT_FUNC && kind != 0 {continue}
+			if value in is_func && kind != STT_FUNC {continue}
+			end := bytes.index_byte(strs[name_off:], 0)
+			if end <= 0 {continue}
+			names[value] = string(strs[name_off:name_off + end])
+			if kind == STT_FUNC {is_func[value] = {}}
+		}
+	}
+	return
+}
+
 // The code a packed executable (Metal Gear Solid 3) inflates: an executable
 // section that starts [u32 size][zlib stream][u32 dest][u32 entry], {dest,
 // entry} right after the stream, is a stub that inflates size bytes to dest

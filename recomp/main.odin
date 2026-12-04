@@ -4,6 +4,7 @@
 // Usage: recomp <options.tsv>
 //        recomp [--arch <x64_sysv|x64_win|arm64|wasm32>] <disc image> [<source dir>]
 //        recomp --mod-api <options.tsv> <out dir>
+//        recomp --asm <disc image | PS-X EXE | ELF> <hex address>
 //
 // The options file is a `key value` table; `backend` (r3000 or r5900)
 // picks the console and the rest are that backend's options. Relative paths
@@ -28,7 +29,7 @@ import "native"
 import "r3000"
 import "r5900"
 
-USAGE :: "usage: recomp <options.tsv> | recomp [--arch <x64_sysv|x64_win|arm64|wasm32>] <disc image> [<source dir>] | recomp --mod-api <options.tsv> <out dir>"
+USAGE :: "usage: recomp <options.tsv> | recomp [--arch <x64_sysv|x64_win|arm64|wasm32>] <disc image> [<source dir>] | recomp --mod-api <options.tsv> <out dir> | recomp --asm <disc image | PS-X EXE | ELF> <hex address>"
 
 main :: proc() {
 	args := os.args[1:]
@@ -46,6 +47,14 @@ main :: proc() {
 		case:
 			mips.fail("%s: unknown backend %s", o.path, b)
 		}
+		return
+	}
+	if len(args) >= 1 && args[0] == "--asm" {
+		if len(args) != 3 {
+			fmt.eprintln("usage: recomp --asm <disc image | PS-X EXE | ELF> <hex address>")
+			os.exit(2)
+		}
+		asm_print(args[1], mips.parse_hex(args[2]))
 		return
 	}
 	arch := mips.HOST_ARCH
@@ -79,4 +88,61 @@ main :: proc() {
 	case:
 		mips.fail("%s: unknown backend %s", o.path, b)
 	}
+}
+
+// --asm: the function holding addr in the executable at path (a PS-X EXE or
+// ELF file, or a disc image's boot executable), as found by the backend's
+// discovery, as GNU as text on stdout.
+asm_print :: proc(path: string, addr: u32) {
+	head: [8]u8
+	if f, err := os.open(path); err == nil {
+		_, _ = os.read(f, head[:])
+		os.close(f)
+	}
+	o: mips.Options
+	switch {
+	case string(head[:]) == "PS-X EXE":
+		o.values["backend"] = "r3000"
+		o.values["exe"] = path
+	case string(head[:4]) == "\x7fELF":
+		o.values["backend"] = "r5900"
+		o.values["exe"] = path
+	case:
+		o = mips.disc_options(path, "")
+	}
+	o.path = path
+	o.values["quiet"] = "true"
+	img: mips.Image
+	funcs: []^mips.Func
+	names: map[u32]string
+	ee := mips.option(o, "backend") == "r5900"
+	if ee {
+		img = mips.load_elf(o)
+		found, _, _, _ := r5900.discover(o, img)
+		funcs = found[:]
+		raw, _ := mips.read_exe(o)
+		names = mips.elf_symbols(raw)
+	} else {
+		img, funcs = r3000.exe_discover(o)
+	}
+	// The function entered at addr, else the last one entered before it
+	// whose range holds it.
+	f: ^mips.Func
+	for g in funcs {
+		if g.entry == addr {
+			f = g
+			break
+		}
+		if mips.inside(g, addr) && g.entry <= addr && (f == nil || g.entry > f.entry) {f = g}
+	}
+	if f == nil {
+		mips.fail("%s: no function holds %08x", path, addr)
+	}
+	// A symbol's function discovery left inside another (one no jal reaches).
+	if _, named := names[addr]; named && f.entry != addr {
+		f = r5900.asm_walk(img, addr, f.end)
+	}
+	b := strings.builder_make()
+	r5900.asm_function(&b, img, f, names, ee)
+	fmt.print(strings.to_string(b))
 }
