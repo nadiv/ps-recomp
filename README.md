@@ -15,12 +15,17 @@ cards and system software.
 - **No BIOS needed.** The console's system software is rewritten as part
   of the project (high-level emulation, or HLE). None is shipped, and none
   is needed.
-- **No prebuilt downloads.** You build it yourself with the Odin compiler,
-  or play in the browser.
+- **Three ways to play.** A prebuilt Linux download, a build of your own
+  with the Odin compiler, or the browser.
 
 ## Quick start
 
-You need Odin `dev-2026-10`, SDL2, Vulkan 1.3, and a disc image (`.cue`,
+Linux x86-64, no build: download the newest
+[release](https://github.com/plaught-armor/ps-recomp/releases), unpack it
+and run `./ps-recomp path/to/game.cue`. It needs glibc 2.34 or newer, SDL2
+and a Vulkan 1.3 driver.
+
+To build it yourself, you need Odin `dev-2026-10`, SDL2, Vulkan 1.3, and a disc image (`.cue`,
 `.iso` or `.bin`) made from a disc you own.
 
 ```sh
@@ -29,8 +34,8 @@ odin build play -collection:ps=. -o:speed -out:play-bin
 ./play-bin                     # or open the launcher
 ```
 
-No build: <https://plaught-armor.github.io/ps-recomp/play.html> plays a
-disc in a browser tab.
+In a browser: <https://plaught-armor.github.io/ps-recomp/play.html> plays a
+disc in a tab.
 
 ## Project status
 
