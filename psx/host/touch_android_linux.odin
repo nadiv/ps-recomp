@@ -15,7 +15,6 @@
 package psx_host
 
 import sdl "vendor:sdl2"
-import "core:log"
 
 // A rectangle of the picture, in fractions of its width and height.
 Touch_Region :: struct {
@@ -116,7 +115,7 @@ touch_event :: proc(ev: sdl.Event) -> bool {
 		}
 		i, ok := touch_slot(f.fingerId)
 		if !ok {
-			log.warn("touch: no finger slot left for", f.fingerId)
+			log_androidf("touch: no finger slot left for %v", f.fingerId)
 			return true
 		}
 		touch[i] = {id = f.fingerId, bit = r.bit, down = true}
@@ -124,7 +123,7 @@ touch_event :: proc(ev: sdl.Event) -> bool {
 		// the game reads on a later tick would be lost, so the tap keeps the
 		// button pressed for a short while too.
 		press_for(r.bit, TAP_HOLD)
-		log.info("touch: down", f.x, f.y, "bit", r.bit)
+		log_androidf("touch: down %v %v bit %v", f.x, f.y, r.bit)
 		return true
 	case .FINGERMOTION:
 		f := ev.tfinger
@@ -147,7 +146,7 @@ touch_event :: proc(ev: sdl.Event) -> bool {
 		if !ok {
 			return true
 		}
-		log.info("touch: up", f.x, f.y, "bit", touch[i].bit)
+		log_androidf("touch: up %v %v bit %v", f.x, f.y, touch[i].bit)
 		touch[i] = {}
 		return true
 	}
