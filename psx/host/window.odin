@@ -128,6 +128,13 @@ logical_size_sync :: proc() {
 // picture is still scaled into it.
 @(private = "file")
 window_size_apply :: proc() {
+	// On Android the window is the activity's surface: SDL sizes it from the
+	// surface when that is created, and setting a size of our own would only
+	// shrink SDL's idea of the window (the surface itself does not change),
+	// which lays the picture out in a corner of the real surface.
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		return
+	}
 	w, h: i32 = WINDOW_W, WINDOW_H
 	if widescreen_on() {
 		fw, fh := frame_size()
