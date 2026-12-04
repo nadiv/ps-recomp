@@ -431,7 +431,7 @@ VSYNC_SHOWS_MAX :: 4
 render_set_vsync: proc "c" (renderer: ^sdl.Renderer, vsync: sdl.bool) -> i32
 
 @(private)
-SDL_LIBRARY :: "SDL2.dll" when ODIN_OS == .Windows else "libSDL2-2.0.0.dylib" when ODIN_OS == .Darwin else "libSDL2-2.0.so.0"
+SDL_LIBRARY :: "SDL2.dll" when ODIN_OS == .Windows else "libSDL2-2.0.0.dylib" when ODIN_OS == .Darwin else "libSDL2.so" when ODIN_OS == .Linux && ODIN_PLATFORM_SUBTARGET == .Android else "libSDL2-2.0.so.0"
 
 // Find SDL_RenderSetVSync, an SDL 2.0.18 addition that the bindings do not
 // declare, so a build runs against an older runtime too. Each host has its own
