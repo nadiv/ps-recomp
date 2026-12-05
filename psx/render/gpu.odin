@@ -873,6 +873,7 @@ gpu_ghost_flush :: proc() {
 		}
 		g.lo, g.hi = {t.w, t.h}, {0, 0}
 	}
+	wide_ghost_flush()
 }
 
 // Lay target t's ghost layer over it in rows y0 ..< y1, columns x0 ..< x1.
@@ -1881,23 +1882,30 @@ fill_rect :: proc(x, y, w, h: i32, c: u16) {
 	hi_cover(x, y, w, h)
 	f := Fill{x = x, y = y, w = w, h = h, c = c}
 	for &t in live_targets() {
-		f.t = &t
-		f.rows = nil
-		if t.shift > 0 && c == 0 && backdrop_hook != nil && h <= 512 {
-			rows := backdrop_rows[:h << t.shift]
-			if backdrop_hook(x, y, w, h, t.shift, rows) {
-				f.rows = rows
-			}
+		fill_target(&f, &t)
+	}
+	wide_fill(x, y, w, h, c)
+}
+
+// Fill f's area in target t.
+@(private)
+fill_target :: proc(f: ^Fill, t: ^Target) {
+	f.t = t
+	f.rows = nil
+	if t.shift > 0 && f.c == 0 && backdrop_hook != nil && f.h <= 512 {
+		rows := backdrop_rows[:f.h << t.shift]
+		if backdrop_hook(f.x, f.y, f.w, f.h, t.shift, rows) {
+			f.rows = rows
 		}
-		if t.shift > 0 {
-			raster_parallel(proc(band, bands: i32, data: rawptr) {
-					f := (^Fill)(data)
-					y0, y1 := band_run(0, f.h << f.t.shift, band, bands)
-					fill_rows(u32, f, y0, y1)
-				}, &f)
-		} else {
-			fill_rows(u16, &f, 0, h)
-		}
+	}
+	if t.shift > 0 {
+		raster_parallel(proc(band, bands: i32, data: rawptr) {
+				f := (^Fill)(data)
+				y0, y1 := band_run(0, f.h << f.t.shift, band, bands)
+				fill_rows(u32, f, y0, y1)
+			}, f)
+	} else {
+		fill_rows(u16, f, 0, f.h)
 	}
 }
 
@@ -2230,6 +2238,10 @@ exec_polygon :: proc(words: []u32) {
 		}
 		level_group(false)
 	}
+	if wide_takes(&e.st) {
+		fan := shape.kind == .World ? shape.fan[:shape.n] : nil
+		wide_polygon(&e, &m, vs[:verts], fan)
+	}
 }
 
 @(private)
@@ -2275,6 +2287,9 @@ exec_rect :: proc(words: []u32) {
 	for &t in drawn_targets() {
 		rect_issue(&t, &e, &m, x, y, w, h, r, g, b, u, v)
 	}
+	if wide_takes(&e.st) {
+		wide_rect(&e, &m, x, y, w, h, r, g, b, u, v)
+	}
 }
 
 @(private)
@@ -2304,6 +2319,18 @@ exec_env :: proc(w: u32) {
 	case 0xe6:
 		gpu.set_mask = w & 1 != 0
 		gpu.check_mask = w & 2 != 0
+	}
+}
+
+// Draw a line into every target drawn into.
+@(private = "file")
+line_all :: proc(m: ^Prim_Mode, a, b: Vertex) {
+	e := plot_env()
+	for &t in drawn_targets() {
+		line_issue(&t, &e, m, a, b)
+	}
+	if wide_takes(&e.st) {
+		wide_line(&e, m, a, b)
 	}
 }
 
@@ -2338,10 +2365,7 @@ gp0_exec :: proc(words: []u32) {
 				depth_fill(([^]Vertex)(&v)[:1])
 				j = k
 				if have {
-					e := plot_env()
-					for &t in drawn_targets() {
-						line_issue(&t, &e, &m, prev, v)
-					}
+					line_all(&m, prev, v)
 				}
 				prev = v
 				have = true
@@ -2372,10 +2396,7 @@ gp0_exec :: proc(words: []u32) {
 			}
 			b := read_vertex(cmd, &k, c2, false, &m, true)
 			depth_fill(([^]Vertex)(&b)[:1])
-			e := plot_env()
-			for &t in drawn_targets() {
-				line_issue(&t, &e, &m, a, b)
-			}
+			line_all(&m, a, b)
 		case 3:
 			exec_rect(cmd)
 		case 4:
@@ -2407,6 +2428,7 @@ move_image :: proc(sx, sy, dx, dy, w, h: i32) #no_bounds_check {
 	hi_only_read(sx, sy, w, h)
 	hi_touch(sx, sy, w, h)
 	hi_touch(dx, dy, w, h)
+	wide_move(sx, sy, dx, dy, w, h)
 	for &t in live_targets() {
 		if t.shift > 0 {
 			move_pixels(&t, t.rgb, sx, sy, dx, dy, w, h)
@@ -2471,6 +2493,9 @@ vram_replace :: proc(src: ^[VRAM_W * VRAM_H]u16, keep := [4]i32{}) #no_bounds_ch
 			}
 		}
 	}
+	// The wide buffers take the new rows outside the kept area.
+	wide_mirror(0, 0, WIDE_COLS, y0)
+	wide_mirror(0, y1, WIDE_COLS, VRAM_H - y1)
 	// Extra pictures drawn from the VRAM replaced are of another world.
 	extra.ready = false
 }
@@ -2481,6 +2506,7 @@ vram_put :: proc(x, y: i32, c: u16) #no_bounds_check {
 	raster_sync()
 	hi_touch(x, y, 1, 1)
 	vram_at(x, y)^ = c
+	wide_mirror(x & (VRAM_W - 1), y & (VRAM_H - 1), 1, 1)
 	if target_count == 2 {
 		t := &targets[1]
 		n := i32(1) << t.shift
@@ -2521,6 +2547,7 @@ vram_put_run :: proc(x0, y: i32, px: []u16) #no_bounds_check {
 			h := hi_pixel(c)
 			top[2 * i], top[2 * i + 1], bottom[2 * i], bottom[2 * i + 1] = h, h, h, h
 		}
+		wide_mirror(x, y & (VRAM_H - 1), n, 1)
 		return
 	}
 	for p, i in px {
@@ -2535,6 +2562,7 @@ vram_put_run :: proc(x0, y: i32, px: []u16) #no_bounds_check {
 			}
 		}
 	}
+	wide_mirror(x, y & (VRAM_H - 1), n, 1)
 }
 
 // Most extra pictures between two game frames: one per repeated vblank of a
