@@ -103,6 +103,39 @@ osd_panel_pages := 0
 osd_panel_shown := false
 osd_panel_page := 0 // the page shown while osd_panel_shown
 
+// How opaque the phone's pad is drawn, 0..1.
+pad_opacity: f32 = 1
+
+// Show, at the top, how many frames reach the screen a second.
+show_fps := false
+
+// Real time the frames are counted over.
+@(private = "file")
+FPS_SPAN_MS :: 500
+
+@(private = "file")
+fps: struct {
+	since:  u32, // SDL ticks
+	frames: u32,
+	line:   Osd_Line,
+	// Whether the texture was last drawn with the line.
+	drawn:  bool,
+}
+
+// A frame reached the screen (draw).
+@(private)
+fps_frame :: proc() {
+	fps.frames += 1
+	now := sdl.GetTicks()
+	span := now - fps.since
+	if span < FPS_SPAN_MS {
+		return
+	}
+	changed := osd_line_set(&fps.line, fmt.tprintf("FPS %d", (fps.frames * 1000 + span / 2) / span))
+	osd.dirty |= changed && show_fps
+	fps.since, fps.frames = now, 0
+}
+
 // Show one line with its text's top-left corner at canvas (x, y); empty text
 // hides it. Cheap when nothing changed.
 osd_set_label :: proc(text: string, x, y: int) {
@@ -202,7 +235,9 @@ osd_draw :: proc() {
 	inset_draw()
 	overlay_draw()
 	osd_expire()
-	shown := osd.toast_count > 0 || osd.label.len > 0
+	osd.dirty |= fps.drawn != show_fps
+	fps.drawn = show_fps
+	shown := osd.toast_count > 0 || osd.label.len > 0 || show_fps && fps.line.len > 0
 	if !shown || osd.failed {
 		return
 	}
@@ -214,7 +249,8 @@ osd_draw :: proc() {
 		sdl.UpdateTexture(osd.tex, nil, &osd.pixels[0], WINDOW_W * 4)
 		osd.dirty = false
 	}
-	sdl.RenderCopy(host.renderer, osd.tex, nil, nil)
+	whole := canvas_4x3()
+	sdl.RenderCopy(host.renderer, osd.tex, nil, &whole)
 }
 
 @(private)
@@ -235,7 +271,7 @@ inset_draw :: proc() {
 		sdl.UpdateTexture(inset.tex, nil, &osd_inset_pixels[0], OSD_INSET * 4)
 		inset.dirty = false
 	}
-	dst := sdl.Rect{i32(osd_inset_at.x), i32(osd_inset_at.y), OSD_INSET, OSD_INSET}
+	dst := sdl.Rect{canvas_4x3().x + i32(osd_inset_at.x), i32(osd_inset_at.y), OSD_INSET, OSD_INSET}
 	sdl.SetTextureAlphaMod(inset.tex, u8(255 * clamp(osd_inset_opacity, 0, 1)))
 	sdl.RenderCopy(host.renderer, inset.tex, nil, &dst)
 }
@@ -258,7 +294,8 @@ overlay_draw :: proc() {
 		sdl.UpdateTexture(overlay.tex, nil, &osd_overlay_pixels[0], WINDOW_W * 4)
 		overlay.dirty = false
 	}
-	sdl.RenderCopy(host.renderer, overlay.tex, nil, nil)
+	whole := canvas_4x3()
+	sdl.RenderCopy(host.renderer, overlay.tex, nil, &whole)
 }
 
 @(private)
@@ -276,6 +313,9 @@ osd_create :: proc() -> bool {
 @(private)
 osd_render :: proc() {
 	osd.pixels = {}
+	if show_fps && fps.line.len > 0 {
+		osd_block({fps.line}, (WINDOW_W - fps.line.len * GLYPH) / 2, OSD_MARGIN)
+	}
 	if osd.label.len > 0 {
 		osd_block({osd.label}, osd.label_at.x, osd.label_at.y)
 	}
