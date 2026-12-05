@@ -1,7 +1,8 @@
 // Host window presentation and pausing.
 //
 // The displayed area is drawn into a 640x480 logical canvas, so every PS1
-// display mode keeps the console's 4:3 picture. Options set how that canvas
+// display mode keeps the console's 4:3 picture; a wide picture (widescreen)
+// widens the canvas to hold its extra columns. Options set how that canvas
 // reaches the window: desktop fullscreen, fit or whole-number scaling,
 // and nearest or linear filtering.
 //
@@ -21,6 +22,7 @@ import sdl "vendor:sdl2"
 import "ps:core"
 import io "../io"
 import gpu "../gpu"
+import render "../render"
 import cpu "../cpu"
 
 Scale_Mode :: enum u8 {
@@ -47,10 +49,9 @@ Window_Options :: struct {
 	detail:          Detail,
 	// Pause while the window does not have keyboard focus.
 	pause_unfocused: bool,
-	// Show the picture wider than the console's, from the columns drawn
-	// beside the display area (host.widescreen_area). A 4:3 screen (a menu,
-	// a text box laid out for the console) is not a field and must stay
-	// 4:3, so this is the field's own wide picture, not a stretch.
+	// Fill a window wider than 4:3 by drawing more of the scene at the sides
+	// (render.wide_set), not by stretching. Menus and text boxes, laid out
+	// for the console, keep their shape in the middle.
 	widescreen:      bool,
 }
 
@@ -60,10 +61,11 @@ window: struct {
 	paused:        bool,
 	// The pause came from losing focus, so regaining it resumes.
 	focus_paused:  bool,
-	// The output size the logical size was last applied at, so a change is
-	// noticed once (logical_size_sync).
+	// The output size and canvas width the logical size was last applied at,
+	// so a change is noticed once (logical_size_sync).
 	out_w:         i32,
 	out_h:         i32,
+	canvas_w:      i32,
 }
 
 // Dimming over the picture while paused (alpha, 0..255).
@@ -75,6 +77,21 @@ PAUSE_DIM :: 96
 PAUSE_REDRAW :: 50 * time.Millisecond
 
 window_apply :: proc(o: Window_Options) -> bool {
+	// The game's own menu changes options too, from a game thread.
+	Call :: struct {
+		o:  Window_Options,
+		ok: bool,
+	}
+	call := Call{o = o}
+	core.on_host_stack(proc(data: rawptr) {
+			call := (^Call)(data)
+			call.ok = window_apply_here(call.o)
+		}, &call)
+	return call.ok
+}
+
+@(private = "file")
+window_apply_here :: proc(o: Window_Options) -> bool {
 	window.opts = o
 	if !set_fullscreen(o.fullscreen) {
 		return false
@@ -95,7 +112,22 @@ window_apply :: proc(o: Window_Options) -> bool {
 	return true
 }
 
-// Keep the logical size's viewport on the surface's current size.
+// The logical canvas's width: the console's, and with a wide picture its extra
+// columns, two canvas pixels each.
+@(private)
+canvas_width :: proc() -> i32 {
+	return WINDOW_W + 4 * render.wide_margin()
+}
+
+// The console's own 4:3 canvas within the logical canvas: where 4:3 pictures
+// and the on-screen display go.
+@(private)
+canvas_4x3 :: proc() -> sdl.Rect {
+	return {2 * render.wide_margin(), 0, WINDOW_W, WINDOW_H}
+}
+
+// Keep the logical size on the canvas, and its viewport on the surface's
+// current size.
 //
 // SDL lays the viewport out when the logical size is set and again when it
 // sees a window size change, but on Android it defers that layout (it must
@@ -104,24 +136,24 @@ window_apply :: proc(o: Window_Options) -> bool {
 // the last layout keeps it: the picture is drawn into the surface's old size
 // in its corner (GL's origin is bottom left) instead of filling it.
 //
-// So the output size is watched here and the logical size re-applied when it
-// changes, which is cheap: SDL only re-lays the viewport.
+// So the output size is watched here too and the logical size re-applied when
+// either changes, which is cheap: SDL only re-lays the viewport.
 @(private)
 logical_size_sync :: proc() {
 	w, h: i32
 	if sdl.GetRendererOutputSize(host.renderer, &w, &h) != 0 {
 		return
 	}
-	if w == window.out_w && h == window.out_h {
+	cw := canvas_width()
+	if w == window.out_w && h == window.out_h && cw == window.canvas_w {
 		return
 	}
-	window.out_w, window.out_h = w, h
-	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
+	window.out_w, window.out_h, window.canvas_w = w, h, cw
+	sdl.RenderSetLogicalSize(host.renderer, cw, WINDOW_H)
 }
 
-// Size the window to the picture's aspect: the console's 4:3, or the wider
-// field when widescreen is on. A window of the old shape would show the wide
-// picture letterboxed, with black at the sides.
+// Size the window to the picture's shape: the console's 4:3, or 16:9 for a
+// wide picture, which then follows any size the window is given.
 //
 // sdl.SetWindowSize returns nothing, so there is no failure to report here: a
 // window the display will not give that size keeps the size it has, and the
@@ -135,12 +167,11 @@ window_size_apply :: proc() {
 	when ODIN_PLATFORM_SUBTARGET == .Android {
 		return
 	}
-	w, h: i32 = WINDOW_W, WINDOW_H
-	if widescreen_on() {
-		fw, fh := frame_size()
-		w, h = fw, fh
+	w: i32 = WINDOW_W
+	if window.opts.widescreen {
+		w = host.wide_forced > 0 ? WINDOW_W + 4 * host.wide_forced : (WINDOW_H * 16 + 8) / 9
 	}
-	sdl.SetWindowSize(host.window, w, h)
+	sdl.SetWindowSize(host.window, w, WINDOW_H)
 }
 
 // Set the window textures' filter to the options'.
@@ -161,6 +192,9 @@ window_options :: proc() -> Window_Options {
 
 @(private)
 set_fullscreen :: proc(on: bool) -> bool {
+	// A phone's app is always the whole screen: SDL's fullscreen flag is what
+	// hides the system bars there.
+	on := on || ODIN_PLATFORM_SUBTARGET == .Android
 	flags := on ? sdl.WINDOW_FULLSCREEN_DESKTOP : sdl.WindowFlags{}
 	if sdl.SetWindowFullscreen(host.window, flags) != 0 {
 		fmt.eprintln("SDL_SetWindowFullscreen:", sdl.GetError())
@@ -211,6 +245,10 @@ window_event :: proc(w: sdl.WindowEvent) {
 	#partial switch w.event {
 	case .FOCUS_LOST:
 		mouse_focus(false, w.timestamp)
+		when ODIN_PLATFORM_SUBTARGET == .Android {
+			// A finger lifted while the app is away is never reported.
+			touch_release()
+		}
 		if window.opts.pause_unfocused && !host.unpaced && !window.paused {
 			set_paused(true, true)
 		}
@@ -288,6 +326,7 @@ draw :: proc() {
 		}
 	}
 	sdl.RenderPresent(host.renderer)
+	fps_frame()
 	for _ in 1 ..< (host.vsync ? host.vsync_shows : 1) {
 		// The back buffer is undefined after a present: draw it again.
 		compose()
@@ -316,23 +355,31 @@ compose :: proc() {
 	sdl.RenderClear(host.renderer)
 	if host.holding {
 		sdl.SetTextureAlphaMod(host.held, 255)
-		sdl.RenderCopy(host.renderer, host.held, &host.held_area, nil)
+		picture_copy(host.held, &host.held_area, host.held_wide)
 	} else if gpu.display.enabled && gpu.display.w > 0 && gpu.display.h > 0 {
 		fw, fh := frame_size()
 		src := sdl.Rect{0, 0, fw, fh}
 		sdl.SetTextureAlphaMod(host.texture, 255)
-		sdl.RenderCopy(host.renderer, host.texture, &src, nil)
+		picture_copy(host.texture, &src, host.shown_wide)
 		if host.fade > 0 {
 			// Eased both ends (smoothstep), so neither picture pops.
 			t := f32(host.fade) / (HOLD_FADE + 1)
 			sdl.SetTextureAlphaMod(host.held, u8(255 * t * t * (3 - 2 * t)))
-			sdl.RenderCopy(host.renderer, host.held, &host.held_area, nil)
+			picture_copy(host.held, &host.held_area, host.held_wide)
 		}
 	}
 	if window.paused {
 		sdl.SetRenderDrawColor(host.renderer, 0, 0, 0, PAUSE_DIM)
 		sdl.RenderFillRect(host.renderer, nil)
 	}
+}
+
+// Draw a picture's area of `texture` into the canvas: a wide one over all of it,
+// others in the console's 4:3.
+@(private = "file")
+picture_copy :: proc(texture: ^sdl.Texture, src: ^sdl.Rect, wider: bool) {
+	dst := canvas_4x3()
+	sdl.RenderCopy(host.renderer, texture, src, wider ? nil : &dst)
 }
 
 // Debug aid for DUMP_WINDOW: save the window's back buffer, as drawn

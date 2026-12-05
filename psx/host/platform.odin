@@ -22,12 +22,6 @@ import spu "../spu"
 WINDOW_W :: 640
 WINDOW_H :: 480
 
-// Widescreen (window.widescreen): the picture is shown `WIDESCREEN_W` console
-// columns across instead of the display area's own, the extra columns read
-// from VRAM beside it. 16:9 of a 240-line field is 426.7 columns, so 432 (a
-// whole multiple of 16) keeps the scale even; 32 columns are added each side.
-WIDESCREEN_W : i32 = 432
-
 PAD_SELECT :: 0x0100
 PAD_START :: 0x0800
 PAD_UP :: 0x1000
@@ -58,11 +52,15 @@ host: struct {
 	// Size of the picture last put in `texture`.
 	shown_w:     i32,
 	shown_h:     i32,
-	// The renderer's logical canvas: the size the frame is copied into at
-	// its own resolution, so the picture is not resampled on the way to the
-	// screen. It follows the frame's size (render_scale_apply).
-	logical_w:   i32,
-	logical_h:   i32,
+	// Whether the pictures in `texture` and `held`, and the extra pictures,
+	// are wide ones (widescreen_on), which fill the canvas; others keep the
+	// console's 4:3 in its middle.
+	shown_wide:  bool,
+	held_wide:   bool,
+	extra_wide:  bool,
+	// Columns each side the wide picture is forced to (WIDE=<n>, a debug
+	// aid for another screen's shape); 0 follows the window.
+	wide_forced: i32,
 	// Displayed area converted to XRGB8888, at the shown target's
 	// resolution (render_scale_apply).
 	converted:   []u32,
@@ -248,14 +246,13 @@ platform_init :: proc(title: cstring) -> bool {
 		return false
 	}
 	input_init()
-	host.window = sdl.CreateWindow(
-		title,
-		sdl.WINDOWPOS_CENTERED,
-		sdl.WINDOWPOS_CENTERED,
-		WINDOW_W * 2,
-		WINDOW_H * 2,
-		core.headless ? {.RESIZABLE, .HIDDEN} : {.RESIZABLE},
-	)
+	flags: sdl.WindowFlags = core.headless ? {.RESIZABLE, .HIDDEN} : {.RESIZABLE}
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		// The whole screen, without the status and navigation bars.
+		flags += {.FULLSCREEN}
+		touch_init()
+	}
+	host.window = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, WINDOW_W * 2, WINDOW_H * 2, flags)
 	if host.window == nil {
 		fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
 		return false
@@ -270,17 +267,12 @@ platform_init :: proc(title: cstring) -> bool {
 		fmt.eprintln("SDL_CreateRenderer:", sdl.GetError())
 		return false
 	}
-	// The canvas starts at the console's size and grows with the detail
-	// setting (render_scale_apply), so the frame is copied at its own size.
-	host.logical_w, host.logical_h = WINDOW_W, WINDOW_H
-	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
-	// The phone's controller art, over the picture. It loads after the
-	// renderer and before the first frame; on other platforms there is no
-	// touch pad to draw.
-	when ODIN_PLATFORM_SUBTARGET == .Android {
-		if !pad_art_init() {
-			fmt.eprintln("controller art: the pad will draw without art")
-		}
+	// The console's canvas, wider with a wide picture (logical_size_sync).
+	// The frame is scaled from its own size straight to the window, so the
+	// canvas's size costs no sharpness at any detail.
+	sdl.RenderSetLogicalSize(host.renderer, WINDOW_W, WINDOW_H)
+	if n, ok := strconv.parse_int(core.env("WIDE")); ok && n > 0 {
+		host.wide_forced = i32(n)
 	}
 	render_set_vsync_load()
 	render.gpu_init()
@@ -322,7 +314,10 @@ platform_init :: proc(title: cstring) -> bool {
 		parse_drag_script(spec)
 	}
 	if spec := core.env("POINT"); spec != "" {
-		parse_point_script(spec)
+		parse_point_script(spec, "POINT", &host.point_script)
+	}
+	if spec := core.env("TAP"); spec != "" {
+		parse_point_script(spec, "TAP", &taps.script)
 	}
 	if !record_init() || !core.audio_init(AUDIO_HZ, core.env("AUDIO_DUMP"), !core.headless) {
 		return false
@@ -338,7 +333,10 @@ platform_audio :: proc(frames: [][2]i16) {
 	if host.unpaced || skipping {
 		pace = .Off
 	} else if host.fast {
-		pace = .Fast
+		// A phone gets through a skipped stretch only a few times faster than
+		// real time, and the pieces of sound Fast keeps of it are heard as
+		// stutter: it is silent there.
+		pace = ODIN_PLATFORM_SUBTARGET == .Android ? .Off : .Fast
 	}
 	core.audio_push(frames, host.speed, pace)
 }
@@ -372,17 +370,6 @@ poll_events :: proc() {
 				window_key(ev.key)
 			}
 		case .MOUSEBUTTONDOWN, .MOUSEBUTTONUP:
-			// SDL makes a mouse event out of every touch too (for a mouse-less
-			// platform's benefit). On the phone that would press the mouse's
-			// own binding as well as the pad's button (Left is Cross), so a
-			// touch press would also send Cross. The pad reads the finger
-			// itself (touch_android_linux.odin); the synthesized mouse is
-			// dropped.
-			when ODIN_PLATFORM_SUBTARGET == .Android {
-				if ev.button.which == sdl.TOUCH_MOUSEID {
-					continue
-				}
-			}
 			if ev.type == .MOUSEBUTTONDOWN {
 				core.device_used(.Keyboard)
 			}
@@ -396,13 +383,12 @@ poll_events :: proc() {
 			window_button(sdl.GameControllerButton(ev.cbutton.button))
 		case .WINDOWEVENT:
 			window_event(ev.window)
-		case .FINGERDOWN, .FINGERMOTION, .FINGERUP:
-			// A finger is the on-screen pad on a phone (touch_android_linux
-			// .odin); elsewhere these never arrive.
-			when ODIN_PLATFORM_SUBTARGET == .Android {
-				touch_event(ev)
-			}
 		}
+	}
+	// The fingers on a phone's pad come by their own way (touch_android_linux
+	// .odin).
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		touch_pump()
 	}
 }
 
@@ -592,15 +578,19 @@ vram_rgb :: proc() -> []u8 {
 // its pixels. 24-bit areas are read from VRAM and widened as blocks.
 // `extra_step` names the extra picture being converted, if one is.
 @(private)
-convert_area :: proc(x, y, w, h: i32, depth24: bool, dst: []u32, extra_step := -1) {
-	c := Convert{x = x, y = y, w = w, h = h, depth24 = depth24, dst = dst}
+convert_area :: proc(x, y, w, h: i32, depth24: bool, dst: []u32, extra_step := -1, wider := false) {
+	c := Convert{x = x, y = y, w = w, h = h, depth24 = depth24, dst = dst, wider = wider}
 	k := render.shown_target().shift
+	if wider {
+		// The wide target's draws may still be queued, at any resolution.
+		render.raster_sync()
+	}
 	assert(len(dst) >= int((w << k) * (h << k)), "conversion target too small")
 	if k == 0 {
 		convert_rows(&c, 0, h)
 		return
 	}
-	if !depth24 && render.gpu_frames() {
+	if !depth24 && !wider && render.gpu_frames() {
 		// The GPU converts into its own buffer, which is shown as is
 		// (convert_display, extra_due); dst is left alone.
 		slot := extra_step >= 0 ? extra_step : render.EXTRA_FRAMES
@@ -611,6 +601,11 @@ convert_area :: proc(x, y, w, h: i32, depth24: bool, dst: []u32, extra_step := -
 	c.bloom = render.bloom_effects && !depth24 && render.bloom_prepare(x, y, w, h)
 	if !depth24 {
 		c.post = render.post_now()
+	}
+	if wider {
+		// The glow and depth of field are worked out for the hi-res target's
+		// pixels, which the wide one does not share.
+		c.bloom, c.post.focus = false, 0
 	}
 	if c.post.focus > 0 {
 		render.dof_prepare(x, y, w, h)
@@ -629,6 +624,8 @@ Convert :: struct {
 	x, y, w, h: i32,
 	depth24:    bool,
 	dst:        []u32,
+	// From the wide target, not the shown one.
+	wider:      bool,
 	// Add the glow worked out for the area (bloom_prepare); the effects
 	// (post.odin); whether either has anything to do.
 	bloom:      bool,
@@ -640,7 +637,7 @@ Convert :: struct {
 @(private)
 convert_rows :: proc(c: ^Convert, r0, r1: i32) #no_bounds_check {
 	x, y, depth24, dst := c.x, c.y, c.depth24, c.dst
-	t := render.shown_target()
+	t := c.wider ? render.wide_target() : render.shown_target()
 	k := t.shift
 	fw := c.w << k
 	o := int(r0) * int(fw)
@@ -709,30 +706,43 @@ convert_rows :: proc(c: ^Convert, r0, r1: i32) #no_bounds_check {
 	}
 }
 
-// The VRAM area a widescreen picture reads: the display area, with the extra
-// columns taken from past its right edge. Not split each side: the columns
-// left of the display are a different VRAM page in this game, and rows 0..239
-// of columns 968..1023 are uninitialised, so a picture read from there opens
-// with a black band. The field's own polygons and sprites run on past the
-// right edge (drawn to 479), and those are the columns shown.
-widescreen_area :: proc() -> (x, y, w, h: i32) {
-	wide := min(WIDESCREEN_W, i32(render.VRAM_W))
-	return gpu.display.x, gpu.display.y, wide, gpu.display.h
+// The columns the wide picture adds on each side: enough to fill the window's
+// own shape, 0 with widescreen off or a window no wider than 4:3.
+@(private)
+wide_columns :: proc() -> i32 {
+	if !window.opts.widescreen {
+		return 0
+	}
+	if host.wide_forced > 0 {
+		return host.wide_forced
+	}
+	w, h: i32
+	if sdl.GetRendererOutputSize(host.renderer, &w, &h) != 0 || h <= 0 {
+		return 0
+	}
+	// The console's 320 columns make a 4:3 picture, so a window h high holds
+	// 240 * w / h of them.
+	return max((render.WIDE_COLS * 3 / 4 * w / h - render.WIDE_COLS) / 2, 0)
 }
 
-// Whether the picture this vblank shows is a widescreen one: asked for, and
-// the display is wider than nothing and narrower than the window.
+// Whether the picture this vblank shows is a wide one: the wide target is on
+// and the display shows one of the console's 320-column frame buffers. Movies
+// in 24 bits and the 640-column screens keep the console's 4:3.
 widescreen_on :: proc() -> bool {
-	return window.opts.widescreen && gpu.display.w > 0 && gpu.display.w < WIDESCREEN_W
+	return render.wide_margin() > 0 && gpu.display.w == render.WIDE_COLS && gpu.display.x == 0 && !gpu.display.depth24
+}
+
+// The wide target's area a wide picture of the frame buffer at row y shows.
+@(private)
+widescreen_area :: proc(y, h: i32) -> (i32, i32, i32, i32) {
+	return 0, y, render.WIDE_COLS + 2 * render.wide_margin(), h
 }
 
 // Size of the displayed area as converted (convert_area).
 frame_size :: proc() -> (w, h: i32) {
 	k := render.shown_target().shift
 	if widescreen_on() {
-		// The area's own width and height: x and y are where it starts, not
-		// how big it is.
-		_, _, w, h := widescreen_area()
+		_, _, w, h := widescreen_area(gpu.display.y, gpu.display.h)
 		return w << k, h << k
 	}
 	return gpu.display.w << k, gpu.display.h << k
@@ -756,13 +766,12 @@ convert_display :: proc() {
 	} else {
 		host.frame, host.frame_slot = host.converted, -1
 		x, y, w, h := gpu.display.x, gpu.display.y, gpu.display.w, gpu.display.h
-		if widescreen_on() {
-			// The picture reaches into the columns drawn beside the display
-			// area (widescreen_area), so it is read from there.
-			x, y, w, h = widescreen_area()
+		wider := widescreen_on()
+		if wider {
+			x, y, w, h = widescreen_area(y, h)
 		}
-		convert_area(x, y, w, h, gpu.display.depth24, host.frame)
-		if render.gpu_frames() && !gpu.display.depth24 && render.shown_target().shift > 0 {
+		convert_area(x, y, w, h, gpu.display.depth24, host.frame, wider = wider)
+		if render.gpu_frames() && !wider && !gpu.display.depth24 && render.shown_target().shift > 0 {
 			host.frame, host.frame_slot = nil, render.EXTRA_FRAMES
 		}
 	}
@@ -839,14 +848,6 @@ render_scale_apply :: proc() -> bool {
 		return false
 	}
 	host.shown_w, host.shown_h = 0, 0
-	// The canvas is the frame's own size, so the copy into it is one to one
-	// and the picture keeps every pixel the renderer drew. Before, the canvas
-	// was the console's 640x480 whatever the frame's size, so a 1280x960
-	// frame was scaled down to 640x480 and back up again to the window:
-	// two resamples, and a soft picture at every detail above 1.
-	fw, fh := frame_size()
-	host.logical_w, host.logical_h = fw, fh
-	sdl.RenderSetLogicalSize(host.renderer, host.logical_w, host.logical_h)
 	return texture_filter_apply()
 }
 
@@ -859,10 +860,13 @@ present :: proc() {
 	run_poke_script()
 	run_drag_script()
 	run_point_script()
+	run_tap_script()
 	if .Perf in core.trace.active {
 		perf_report()
 	}
 	render_scale_apply()
+	render.wide_set(wide_columns())
+	cpu.host_wide = u32(render.wide_margin())
 	host.last_mark, host.frame_mark = host.frame_mark, -1
 	if gpu.display.w > 0 && gpu.display.h > 0 {
 		convert_display()
@@ -883,6 +887,7 @@ present :: proc() {
 			host.holding = true
 			host.held, host.texture = host.texture, host.held
 			host.held_area = {0, 0, host.shown_w, host.shown_h}
+			host.held_wide = host.shown_wide
 		}
 		hold_picture -= 1
 	} else {
@@ -900,6 +905,7 @@ present :: proc() {
 			src := sdl.Rect{0, 0, fw, fh}
 			sdl.UpdateTexture(host.texture, &src, &frame_pixels()[0], fw * 4)
 			host.shown_w, host.shown_h = fw, fh
+			host.shown_wide = widescreen_on()
 		}
 	}
 	draw()
@@ -1051,6 +1057,14 @@ fast_forward :: proc() -> bool {
 // Called at every emulated vblank: show the frame, read input, and keep
 // emulated time from running ahead of real time. FAST=1 disables pacing.
 platform_frame :: proc() {
+	// All of it on the thread's own stack (core.on_host_stack): SDL calls into
+	// Java from under the events, the renderer and the controllers, and
+	// vblank_hook reaches the audio device and the window.
+	core.on_host_stack(proc(_: rawptr) {vblank_work()})
+}
+
+@(private = "file")
+vblank_work :: proc() {
 	// Temp memory made during a vblank is dropped at its end; nothing in the
 	// program frees the temp allocator otherwise, and frame dumps put
 	// megabytes in it per dump.
@@ -1141,7 +1155,12 @@ capture_extra_frame :: proc(x, y: i32, step: int) {
 	render.extra.x, render.extra.y = x & (render.VRAM_W - 1), y & (render.VRAM_H - 1)
 	render.extra.w, render.extra.h = gpu.display.w, gpu.display.h
 	render.hi_touch(render.extra.x, render.extra.y, render.extra.w, render.extra.h)
-	convert_area(render.extra.x, render.extra.y, render.extra.w, render.extra.h, false, render.extra.frames[step][:], step)
+	x, y, w, h := render.extra.x, render.extra.y, render.extra.w, render.extra.h
+	host.extra_wide = widescreen_on() && x == 0
+	if host.extra_wide {
+		x, y, w, h = widescreen_area(y, h)
+	}
+	convert_area(x, y, w, h, false, render.extra.frames[step][:], step, wider = host.extra_wide)
 	render.extra.count += 1
 	render.extra.ready = true
 	if .Gpu in core.trace.active {
@@ -1175,7 +1194,7 @@ extra_due :: proc(repeat: bool) -> (picture: []u32, slot: int, due: bool) {
 	k := min(render.extra.shown, render.extra.count - 1)
 	render.extra.shown += 1
 	fw, fh := frame_size()
-	if render.gpu_frames() {
+	if render.gpu_frames() && !host.extra_wide {
 		return nil, k, true
 	}
 	return render.extra.frames[k][:fw * fh], -1, true
