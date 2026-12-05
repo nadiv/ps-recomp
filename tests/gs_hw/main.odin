@@ -24,9 +24,12 @@
 // 17 hits in a row (one more than a dispatch replays), and a TEX0_2 hit
 // before a context 1 draw. One case checks that a state's own frame and
 // depth writes outdate its texture lookup only when they meet the
-// texture's pages. Four check which pages the GPU GS copies for a texture
+// texture's pages. Five check which pages the GPU GS copies for a texture
 // sharing pages with the frame: one draws a sprite then samples what it
-// wrote (the copy must take it), one samples pages no primitive writes
+// wrote (the copy must take it), and so does one on a CT32 texture that
+// repeats, which the GPU GS could decode but copies instead (only the
+// pages written since, where a decode takes every layer of the texture
+// again before each primitive), one samples pages no primitive writes
 // (copied once, never again), and two read level 1 of a mipmapped texture,
 // on the frame (copied) and on pages apart from it with level 0 beyond the
 // frame (no copy: the frame lies between the levels, on no page of either).
@@ -87,6 +90,7 @@ CASES := [?]Case {
 	{"raw local", raw_local},
 	{"raw decoded", raw_decoded},
 	{"earlier draw", earlier_draw},
+	{"earlier draw repeat", earlier_repeat},
 	{"untouched", untouched},
 	{"mip on frame", mip_frame},
 	{"mip apart", mip_apart},
@@ -229,9 +233,9 @@ span_tests :: proc() {
 	}
 }
 
-// The frame as a 1024 x 512 texture, each pixel from the one below. At
-// scales 1 and 2 the GPU decodes it; at scale 3 it is too big to decode
-// (512K words a layer) and is read from a copy of its pages.
+// The frame as a 1024 x 512 texture, each pixel from the one below, read
+// from a copy of its pages (at scales 1 and 2 decodable, at scale 3 too big
+// to decode: 512K words a layer).
 @(private = "file")
 ct32 :: proc() {
 	picture(0, 4, W, 256)
@@ -364,6 +368,21 @@ copy_rows :: proc(p: u64) {
 @(private = "file")
 earlier_draw :: proc() {
 	earlier_setup()
+	for p in 1 ..= u64(PASSES) {copy_rows(p)}
+}
+
+// The frame as a 128 x 64 texture that repeats (TBW 4, so frame rows 0..63
+// of columns 0..127), small enough to decode at every scale.
+@(private = "file")
+earlier_repeat_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 7, 6))
+}
+
+// As earlier_draw, on earlier_repeat_setup's texture.
+@(private = "file")
+earlier_repeat :: proc() {
+	earlier_repeat_setup()
 	for p in 1 ..= u64(PASSES) {copy_rows(p)}
 }
 
@@ -1047,6 +1066,7 @@ snap_pages :: proc(scale: u32) {
 	N :: u64(PASSES - 1)
 	cases := [?]Snap {
 		{"earlier draw", earlier_setup, copy_rows, true, 8 * N, 16 * N},
+		{"earlier draw repeat", earlier_repeat_setup, copy_rows, true, 4 * N, 8 * N},
 		{"untouched", untouched_setup, copy_rows, true, 0, 0},
 		{"mip on frame", proc() {mip_setup(100 * 32)}, mip_pass, true, N, max(u64)},
 		{"mip apart", proc() {mip_setup(64 * 32)}, mip_pass, false, 0, 0},

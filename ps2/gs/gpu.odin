@@ -993,14 +993,14 @@ hw_snap :: proc(spans: [][2]u32) {
 // The decoded copy of a state's texture, decoding it now when there is no
 // valid one: its offset in hw.dec and words per layer, or offset 0 to read
 // local memory. Only direct-colour textures that repeat or clamp, whose
-// sampled texels all lie inside each level's w x h. A texture sharing a page
-// with the state's frame or depth buffer is decoded too, before each
-// primitive (each one writes its pages and so outdates the copy): read
-// straight from local memory, a fragment would race the same primitive's
-// writes to the texels it samples, which tiles of the screen win in no
-// fixed order. A texture read straight from local memory there (a CLUT
-// format, region wrap, or too big to decode at this scale) is read from a
-// copy of its pages instead (hw_snap in hw_state).
+// sampled texels all lie inside each level's w x h. hw_state never asks for
+// a texture sharing a page with the state's frame or depth buffer: each
+// primitive writes its pages, so a decoded copy would be decoded again,
+// every layer of the union of its levels, before each one. Read straight
+// from local memory, a fragment would race the same primitive's writes to
+// the texels it samples, which tiles of the screen win in no fixed order:
+// such a texture is read from a copy of its pages instead, which takes only
+// the pages written since (hw_snap in hw_state).
 @(private)
 hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 	switch t.psm {
@@ -1152,12 +1152,14 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 		if pack != 0 {
 			st.dec, st.dec_ls = pack, 0
 			st.flags |= (1 | k << 1) << PACK_SHIFT
+		} else if meet {
+			st.dec, st.dec_ls = 0, 0
 		} else {
 			st.dec, st.dec_ls = hw_dec(t, &st, tex)
 		}
 		hw.dec_seq = hw.seq
-		// Not decoded but sharing a page with the frame or depth buffer: the
-		// pages as they stand before the primitive, as hw_dec takes them.
+		// Not decoded and sharing a page with the frame or depth buffer: the
+		// pages as they stand before the primitive.
 		if st.dec == 0 && meet {
 			hw_snap(levels[:nl])
 			f += {.SNAP}
