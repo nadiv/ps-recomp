@@ -72,7 +72,12 @@ when !core.FLAT {
 			current := t == k.current
 			if t.status == .Dormant && !current {continue}
 			x := &flat.ee[t.id]
-			r := new(Cross_Run, core.emu_allocator())
+			// The record and its call arrays are the coroutine's own
+			// (co_create_owned): co_kill frees them, even when the thread
+			// is deleted before its run returns.
+			head := (size_of(Cross_Run) + 15) &~ 15
+			t.co = core.co_create_owned(cross_run, head + 2 * int(x.depth) * size_of(u32), core.emu_allocator())
+			r := (^Cross_Run)(t.co.arg)
 			r^ = {
 				t       = t,
 				pc      = x.pc,
@@ -86,15 +91,15 @@ when !core.FLAT {
 				current = current,
 			}
 			if x.depth > 0 {
-				r.ret = make([]u32, x.depth, core.emu_allocator())
-				r.sp = make([]u32, x.depth, core.emu_allocator())
+				words := ([^]u32)(uintptr(r) + uintptr(head))
+				r.ret = words[:x.depth]
+				r.sp = words[x.depth:2 * x.depth]
 				copy(r.ret, x.ret[:x.depth])
 				copy(r.sp, x.sp[:x.depth])
 			}
 			if current {
 				r.dirty, r.idle, r.idle_status = flat.dirty, flat.idle, flat.idle_status
 			}
-			t.co = core.co_create(cross_run, r, core.emu_allocator())
 			if current {cur = t.co}
 		}
 		return cur
@@ -126,9 +131,7 @@ when !core.FLAT {
 			case .Call: cpu.fatal("thread %d: a host call's run resumed as a thread", t.id)
 			}
 		}
-		delete(r.ret, core.emu_allocator())
-		delete(r.sp, core.emu_allocator())
-		free(r, core.emu_allocator())
+		// r is the coroutine's own (co_create_owned): co_kill frees it.
 		if !ended {
 			t.status = .Dormant
 			reschedule()

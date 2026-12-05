@@ -85,6 +85,20 @@ when !FLAT {
 		return co
 	}
 
+	// co_create with `size` bytes of the coroutine's own, which its arg
+	// points at (16-aligned): one block with the Coroutine, so co_kill frees
+	// them with it. A record only the body reads dies with the coroutine
+	// however it ends, killed mid-run as well as at the body's own end.
+	co_create_owned :: proc(entry: proc(arg: rawptr), size: int, allocator := context.allocator) -> ^Coroutine {
+		HEAD :: (size_of(Coroutine) + 15) &~ 15
+		p, err := mem.alloc(HEAD + size, 16, allocator)
+		assert(err == nil, "co_create_owned: allocation failed")
+		co := (^Coroutine)(p)
+		co.entry = entry
+		co.arg = rawptr(uintptr(p) + HEAD)
+		return co
+	}
+
 	// Transfer control from the running coroutine to `to`; returns when some
 	// coroutine transfers back to the caller.
 	co_switch :: proc(to: ^Coroutine) {

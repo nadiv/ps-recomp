@@ -366,7 +366,12 @@ when !core.FLAT {
 			t.co = nil
 			x := t.flat.run
 			if x == nil {continue}
-			c := new(Th_Cross, core.emu_allocator())
+			// The record and its frames are the coroutine's own
+			// (co_create_owned): co_kill frees them, even when the thread
+			// is deleted before its run returns.
+			head := (size_of(Th_Cross) + 15) &~ 15
+			t.co = core.co_create_owned(th_cross_main, head + int(x.depth) * size_of(r3000.Flat_Frame), core.emu_allocator())
+			c := (^Th_Cross)(t.co.arg)
 			c^ = {
 				id        = t.id,
 				pc        = x.pc,
@@ -377,7 +382,7 @@ when !core.FLAT {
 				host      = x.host,
 			}
 			if x.depth > 0 {
-				c.frames = make([]r3000.Flat_Frame, x.depth, core.emu_allocator())
+				c.frames = ([^]r3000.Flat_Frame)(uintptr(c) + uintptr(head))[:x.depth]
 				copy(c.frames, x.frames[:x.depth])
 			}
 			// The run's own blocks: the IOP's shadow stacks are on the emu
@@ -385,7 +390,6 @@ when !core.FLAT {
 			delete(x.frames, core.emu_allocator())
 			free(x, core.emu_allocator())
 			t.flat = {}
-			t.co = core.co_create(th_cross_main, c, core.emu_allocator())
 		}
 	}
 
@@ -402,8 +406,7 @@ when !core.FLAT {
 		if c.v0 {r3000.state.r[2] = t.wake}
 		if c.post && iop_sched.resched {th_preempt()}
 		th_cross_go(c, th_find(id).jumped)
-		delete(c.frames, core.emu_allocator())
-		free(c, core.emu_allocator())
+		// c is the coroutine's own (co_create_owned): co_kill frees it.
 		th_exit()
 	}
 
