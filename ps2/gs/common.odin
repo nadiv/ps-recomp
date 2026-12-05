@@ -4,6 +4,7 @@
 package ps2_gs
 
 import "core:mem"
+import "ps:core"
 
 // Set by hw_init: draws, transfers and scanout go to the GPU.
 hw_on: bool
@@ -28,13 +29,21 @@ Page_Set :: [PAGES / 64]u64
 // Emulated GS state outside gs, for save states (add registers a
 // region): the front end's, and local memory itself when the software GS
 // holds it; the GPU GS saves its copy through hw_snap_save/hw_snap_load.
-snap_regions :: proc(add: proc(b: []u8)) {
-	add(mem.ptr_to_bytes(&xfer))
-	add(mem.ptr_to_bytes(&clut))
-	add(mem.ptr_to_bytes(&cbp0))
-	add(mem.ptr_to_bytes(&cbp1))
-	add(mem.ptr_to_bytes(&cur))
-	add(mem.ptr_to_bytes(&queue))
-	add(mem.ptr_to_bytes(&nq))
-	if !hw_on {add(mem.ptr_to_bytes(&vram))}
+snap_regions :: proc(add: Snap_Add) {
+	snap_one(add, &xfer, "gs:xfer")
+	snap_one(add, &clut, "gs:clut")
+	snap_one(add, &cbp0, "gs:cbp0")
+	snap_one(add, &cbp1, "gs:cbp1")
+	snap_one(add, &cur, "gs:cur")
+	snap_one(add, &queue, "gs:queue")
+	snap_one(add, &nq, "gs:nq")
+	if !hw_on {snap_one(add, &vram, "gs:vram")}
+}
+
+// core.snap_add_bytes's shape: bytes, name, whether plain (core.type_plain).
+Snap_Add :: proc(b: []u8, name: string, plain: bool)
+
+@(private = "file")
+snap_one :: proc(add: Snap_Add, p: ^$T, name: string) {
+	add(mem.ptr_to_bytes(p), name, core.type_plain(type_info_of(T)))
 }

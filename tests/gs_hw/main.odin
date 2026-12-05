@@ -782,7 +782,7 @@ SNAP_ID :: 7
 snap_save :: proc() {
 	clear(&snap_parts)
 	clear(&snap_saved)
-	gs.snap_regions(proc(b: []u8) {append(&snap_parts, b)})
+	gs.snap_regions(proc(b: []u8, _: string, _: bool) {append(&snap_parts, b)})
 	for b in snap_parts {append(&snap_saved, slice.clone(b, context.temp_allocator))}
 	if gs.hw_on {gs.hw_snap_save(SNAP_ID)}
 }

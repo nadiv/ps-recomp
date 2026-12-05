@@ -95,7 +95,7 @@ sif_init :: proc() {
 	sys_init()
 	iop_heap_last = 0
 	iop_loader_init()
-	iop_hle = core.snap_area(IOP_SPACE - IOP_RAM_SIZE)
+	iop_hle = core.snap_area(IOP_SPACE - IOP_RAM_SIZE, "iop.hle")
 	sif.smflg = SIF_STAT_SIFINIT | SIF_STAT_CMDINIT | SIF_STAT_BOOTEND
 	sif.sreg[0] = IOP_CMDBUF // SIF_SYSREG_SUBADDR
 	sif.next_dma = 1

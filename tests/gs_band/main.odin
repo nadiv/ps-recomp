@@ -363,7 +363,7 @@ saved: [dynamic][]u8
 saved_regs: type_of(gs.state.regs)
 
 @(private = "file")
-add_region :: proc(b: []u8) {append(&regions, b)}
+add_region :: proc(b: []u8, _: string, _: bool) {append(&regions, b)}
 
 // Replay the stream from the saved state with n workers: local memory and
 // the readback bytes after.

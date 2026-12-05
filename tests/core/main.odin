@@ -7,6 +7,10 @@
 // script with conditions on `ram` runs each frame (press_frame) across the
 // load and the rewind: a replayed frame's script state must equal the
 // first time through too.
+//
+// A state file written at 20 is loaded at 50, after the load and the
+// rewind, and the frames from 21 replay again; a copy with one region's name
+// changed is refused at 45, and the game goes on to 46.
 package main
 
 import "core:fmt"
@@ -22,6 +26,11 @@ sums: map[int]u64
 loaded: bool
 rewound: int // frame rewound from
 other: ^core.Coroutine
+state_loaded: bool
+bad_at: int // frame the changed state file was refused at
+
+STATE_PATH :: "core_test_state.bin"
+STATE_BAD :: "core_test_state_bad.bin"
 
 // The press script's state after a frame, and player 1's input from it.
 Press_State :: struct {
@@ -98,12 +107,23 @@ game :: proc(_: rawptr) {
 		press_frame()
 		s := sum()
 		if rewound != 0 && frame == 38 {fmt.println("ok resumed at", frame)}
+		if bad_at != 0 && frame == bad_at + 1 {
+			fmt.println("ok changed state file refused")
+			bad_at = -1
+		}
+		if state_loaded && frame == 21 {fmt.println("ok state file resumed at", frame)}
 		if v, ok := sums[frame]; ok {assert(v == s, "replayed frame differs")} else {sums[frame] = s}
 		switch {
 		case frame == 10: core.snap_op, core.snap_target = .Save, &snap
 		case frame == 30 && !loaded: core.snap_op = .Load; loaded = true
 		case frame == 40 && rewound == 0: core.snap_op, core.rb_back = .Rewind, 3; rewound = frame
+		case frame == 20 && !loaded: core.snap_op, core.state_path = .State_Save, STATE_PATH
+		case frame == 45 && bad_at == 0: state_bad(); bad_at = frame
+		case frame == 50 && !state_loaded: core.snap_op, core.state_path = .State_Load, STATE_PATH; state_loaded = true
 		case frame == 60:
+			assert(state_loaded && bad_at == -1, "state file not loaded, or the changed one not refused")
+			_ = os.remove(STATE_PATH)
+			_ = os.remove(STATE_BAD)
 			fmt.println("ok snapshot", len(snap.data), "bytes")
 			assert(rewound == 40, "no rewind")
 			st := core.rb_stats()
@@ -115,6 +135,18 @@ game :: proc(_: rawptr) {
 		}
 		core.snap_yield()
 	}
+}
+
+// Write STATE_BAD, STATE_PATH with its first plain region's name changed,
+// and load it: the load must refuse it and leave the frame as it is.
+state_bad :: proc() {
+	HEADER :: 60 // State_Header
+	SECTION :: 32 // State_Section
+	data, err := os.read_entire_file(STATE_PATH, core.host_allocator)
+	assert(err == nil && len(data) > HEADER + SECTION + 3, "state file missing")
+	data[HEADER + SECTION + 2] ~= 0x20 // the name's first letter, after its u16 length
+	assert(os.write_entire_file(STATE_BAD, data) == nil, "cannot write the changed state file")
+	core.snap_op, core.state_path = .State_Load, STATE_BAD
 }
 
 sum :: proc() -> (s: u64) {
@@ -157,7 +189,7 @@ main :: proc() {
 	test_heap_full()
 	core.snap_init(1 << 20)
 	core.snap_add(&frame)
-	ram = core.snap_area(32 * 4096)
+	ram = core.snap_area(32 * 4096, "ram")
 	os.set_env(core.env_name("PRESS"), PRESS)
 	if !core.input_script_load(2, u32(len(ram))) || len(core.input.script) != 4 {
 		fmt.eprintln("FAIL press script load")

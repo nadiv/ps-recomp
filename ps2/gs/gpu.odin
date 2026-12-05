@@ -1577,3 +1577,65 @@ hw_snap_copy :: proc(b: core.Vk_Buf, save: bool) {
 	hw.clut_ok = false // the slot's ring copy is of the CLUT before
 	if !save {pages_write({0, PAGES})}
 }
+
+// Host copy of local memory's first sample layer and the CLUT, for state
+// files.
+@(private)
+hw_state_buf: core.Vk_Buf
+
+@(private)
+hw_state_staging :: proc() -> core.Vk_Buf {
+	if hw_state_buf.size == 0 {
+		hw_state_buf = core.vk_buf_create(VRAM_WORDS * 4 + hw.clut_cur.size, {.TRANSFER_SRC, .TRANSFER_DST},
+			{.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
+	}
+	return hw_state_buf
+}
+
+// A state file's save (core/state_file.odin): append local memory's first
+// sample layer and the CLUT, read back at this point of the command stream.
+hw_state_put :: proc(d: ^[dynamic]u8) {
+	b := hw_state_staging()
+	hw_flush_upload()
+	// As a snapshot save: clut_cur with the hits in it.
+	if hw.clut_npend != 0 {hw_clut_dispatch(0, 0, 0, 0, 0, false, 0, 0, false)}
+	hw.clut_pend, hw.clut_npend = {}, 0
+	hw_flush_draws()
+	hw_end_render()
+	s := &hw.slots[hw.cur]
+	hw_barrier(s.cmd)
+	vsize, csize := vk.DeviceSize(VRAM_WORDS * 4), vk.DeviceSize(hw.clut_cur.size)
+	r := [2]vk.BufferCopy{{0, 0, vsize}, {0, vsize, csize}}
+	vk.CmdCopyBuffer(s.cmd, hw.vram.buf, b.buf, 1, &r[0])
+	vk.CmdCopyBuffer(s.cmd, hw.clut_cur.buf, b.buf, 1, &r[1])
+	hw_submit(0, 0)
+	vk.WaitForFences(core.vkc.device, 1, &s.fence, true, max(u64))
+	append(d, ..b.ptr[:vsize + csize])
+	hw_begin_slot()
+	hw.clut_ok = false
+}
+
+// A state file's load: what hw_state_put appended, from pos. The first
+// layer goes to every sample layer, so upscaled detail (scale > 1) is lost
+// until the game draws it again.
+hw_state_get :: proc(d: []u8, pos: ^int) {
+	vsize, csize := VRAM_WORDS * 4, hw.clut_cur.size
+	assert(len(d) - pos^ >= vsize + csize, "GS state missing from the state file")
+	b := hw_state_staging()
+	copy(b.ptr[:vsize + csize], d[pos^:][:vsize + csize])
+	pos^ += vsize + csize
+	hw_flush_upload()
+	hw.clut_pend, hw.clut_npend = {}, 0
+	hw_split()
+	cmd := hw.slots[hw.cur].cmd
+	hw_barrier(cmd)
+	for l in 0 ..< vk.DeviceSize(hw.scale * hw.scale) {
+		r := vk.BufferCopy{0, l * vk.DeviceSize(vsize), vk.DeviceSize(vsize)}
+		vk.CmdCopyBuffer(cmd, b.buf, hw.vram.buf, 1, &r)
+	}
+	r := vk.BufferCopy{vk.DeviceSize(vsize), 0, vk.DeviceSize(csize)}
+	vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r)
+	hw.barrier_due = true
+	hw.clut_ok = false
+	pages_write({0, PAGES})
+}

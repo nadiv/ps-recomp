@@ -42,7 +42,7 @@ main :: proc() {
 	}
 	core.snap_init(HEAP)
 	core.snap_add(&frame)
-	ram = core.snap_area(4 * 4096)
+	ram = core.snap_area(4 * 4096, "ram")
 	context.allocator = core.emu_allocator()
 	s0, s1, s2, got: core.Snapshot
 	s0.id, s1.id, s2.id, got.id = 0, 1, 3, 2

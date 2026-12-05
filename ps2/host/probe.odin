@@ -45,13 +45,13 @@ probe: struct {
 probe_init :: proc() {
 	probe.branch = -1
 	probe.snap.id = PROBE_SNAP_ID
-	append(&core.snap_hooks, core.Snap_Hook{probe_saved, probe_loaded})
+	append(&core.snap_hooks, core.Snap_Hook{save = probe_saved, load = probe_loaded})
 }
 
 // After compat_sample at vblank: start a probe when one is due.
 @(private)
 probe_maybe :: proc() {
-	if snaptest != {} || rbtest[1] > 0 || net_on || core.snap_op != .None {return}
+	if snaptest != {} || statetest != {} || rbtest[1] > 0 || net_on || core.snap_op != .None {return}
 	if !core.compat_probe_due(u64(vblank)) {return}
 	probe.branch, probe.at = 0, vblank
 	core.snap_op, core.snap_target = .Save, &probe.snap
