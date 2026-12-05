@@ -87,6 +87,12 @@ host: struct {
 	// vblank are timed from here (.Perf "late vblank" lines; not with vsync,
 	// whose wait is in the present).
 	work_mark:   time.Tick,
+	// The stretch running_late judges: its start in real and emulated time,
+	// the vblanks in it so far, and the last one's verdict.
+	late_from:   time.Tick,
+	late_cycles: u64,
+	late_n:      int,
+	late:        bool,
 	unpaced:     bool,
 	// Whether RenderPresent waits for the display's vblank (see vsync_update),
 	// and how many display refreshes each emulated vblank is shown for.
@@ -1128,6 +1134,7 @@ vblank_work :: proc() {
 		vblank_hook()
 	}
 	unpaced := fast_forward() || host.unpaced
+	late_judge(unpaced)
 	vsync_update(!unpaced)
 	defer host.work_mark = time.tick_now()
 	if unpaced {
@@ -1154,6 +1161,30 @@ vblank_work :: proc() {
 		pacing_rebase()
 		core.audio_settle()
 	}
+}
+
+// Vblanks running_late judges at a time.
+@(private = "file")
+LATE_WINDOW :: 30
+
+// Whether the machine fell behind the console's pace over the last
+// LATE_WINDOW vblanks: work a port can do without should wait.
+running_late :: proc() -> bool {
+	return host.late
+}
+
+@(private = "file")
+late_judge :: proc(unpaced: bool) {
+	host.late_n += 1
+	if host.late_n < LATE_WINDOW && !unpaced {
+		return
+	}
+	real := time.tick_since(host.late_from)
+	due := time.Duration(f64(io.cycles_ns(io.video.elapsed - host.late_cycles)) / host.speed)
+	// Over 7% slow, but not by so much that it was a stall (a pause, a load,
+	// the app set aside), which says nothing of the pace.
+	host.late = !unpaced && real > due * 15 / 14 && real < due * 4
+	host.late_from, host.late_cycles, host.late_n = time.tick_now(), io.video.elapsed, 0
 }
 
 // Copy the display-sized area at VRAM (x, y) as extra picture `step`, shown
