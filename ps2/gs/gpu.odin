@@ -216,9 +216,8 @@ hw: struct {
 	tex_read:            Page_Set,
 	tex_reads:           [7][2]u32, // the current state's levels read from local memory
 	tex_nreads:          int,
-	tex_ok:              bool, // the current state's texture misses dirty
+	tex_ok:              bool, // the current state's levels read from local memory miss dirty
 	fb_pages, z_pages:   [2]u32, // first page, count
-	tex_pages:           [2]u32,
 	tex_meet:            bool, // a level of the current state's texture shares a page with its frame or depth buffer
 	snap_pages:          u64, // pages hw_snap has copied, one layer each (tests/gs_hw)
 	// Writes to local memory in command order: seq counts them and page_seq
@@ -1172,7 +1171,7 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	hw.state_idx = u32(s.nstates)
 	([^]Hw_State)(s.states.ptr)[s.nstates] = st
 	s.nstates += 1
-	hw.fb_pages, hw.z_pages, hw.tex_pages, hw.tex_meet = fb, z, tex, meet
+	hw.fb_pages, hw.z_pages, hw.tex_meet = fb, z, meet
 	// A decoded texture reads hw.dec, a snapped one hw.snap: neither reads
 	// the pages a later primitive writes.
 	hw.tex_reads, hw.tex_nreads = levels, c.tme && st.dec == 0 && !meet ? nl : 0
@@ -1265,8 +1264,16 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key) || pages_hit(&hw.tex_read, hw.fb_pages) || pages_hit(&hw.tex_read, hw.z_pages)) {
 		hw_split()
 	}
+	// Only a level read straight from local memory can miss a write queued in
+	// the open pass. A decoded texture reads hw.dec, which only the decode
+	// dispatch writes, after ending the pass; a snapped one reads hw.snap,
+	// which hw_snap (in hw_state, before this primitive) has brought up to
+	// date, ending the pass when it copies. Levels apart: the pages between
+	// two levels are not read.
 	if c.tme && !hw.tex_ok {
-		if pages_hit(&hw.dirty, hw.tex_pages) {hw_split()}
+		for l in hw.tex_reads[:hw.tex_nreads] {
+			if pages_hit(&hw.dirty, l) {hw_split(); break}
+		}
 		hw.tex_ok = true
 	}
 	if !hw.fb_marked {

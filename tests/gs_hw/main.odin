@@ -10,7 +10,9 @@
 // writes, one of them a single page; one draws two sprites per state, the
 // second sampling what the first wrote; one samples a texture apart from
 // its frame and then writes over the texture with another draw in the same
-// pass. The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
+// pass; two draw over a texture and then sample it with another state, one
+// read from local memory and one decoded (earlier draw below is the same
+// for a texture on its frame, read from a copy). The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
 // nothing, an upload, a draw, a depth-only draw,
 // or a partial load of another key between (the GPU GS skips a repeat
 // whose source pages nobody wrote), and draw with no load after a save
@@ -82,6 +84,8 @@ CASES := [?]Case {
 	{"one page", one_page},
 	{"halves", halves},
 	{"read then write", read_then_write},
+	{"raw local", raw_local},
+	{"raw decoded", raw_decoded},
 	{"earlier draw", earlier_draw},
 	{"untouched", untouched},
 	{"mip on frame", mip_frame},
@@ -456,6 +460,53 @@ halves :: proc() {
 			gs.gs_write(0x03, (u0 + HW) << 4 + 8 | (8 + H << 4) << 16)
 			gs.gs_write(0x05, (x0 + HW) << 4 | (H << 4) << 16 | p << 32) // XYZ2 (x0 + HW, H)
 		}
+	}
+}
+
+// Per pass an untextured sprite over a picture in a colour of its pass,
+// then another state samples the picture (region clamp, so undecoded, on
+// pages apart from its frame: read from local memory), bottom row first,
+// into a frame of its own: it must see the sprite's colour, which only a
+// barrier between the two draws gives.
+@(private = "file")
+raw_local :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(WAR_PASSES) {
+		setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x102030 + p * 0x050307)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+		gs.gs_write(0x4c, 32 + 28 * p | 4 << 16) // FRAME_1
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, 8 | (H << 4 + 8) << 16) // UV: rows 224 down to 1
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x03, W << 4 + 8 | 8 << 16)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+	}
+}
+
+// As raw_local, on a decoded CT32 texture (128 x 64 at page 200, repeat):
+// the sprite outdates the decoded copy, which must be decoded again before
+// the sample.
+@(private = "file")
+raw_decoded :: proc() {
+	TBP :: 200 * 32
+	picture(TBP, 2, 128, 64)
+	for p in 0 ..< u64(PASSES / 4) {
+		setup(200 | 2 << 16, 0x100 | ZMSK, 0, 0, tex0(TBP, 2, 7, 6))
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x203010 + p * 0x070503)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, 128 << 4 | (64 << 4) << 16 | 1 << 32) // XYZ2 (128, 64)
+		gs.gs_write(0x4c, 4 * p | 2 << 16) // FRAME_1
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, 8 | 8 << 16) // UV
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x03, 128 << 4 + 8 | (64 << 4 + 8) << 16)
+		gs.gs_write(0x05, 128 << 4 | (64 << 4) << 16 | 1 << 32) // XYZ2 (128, 64)
 	}
 }
 
