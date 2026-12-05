@@ -1,0 +1,381 @@
+// A picture wider than the console's, for screens wider than 4:3 (not a PS1
+// feature): the frame buffers drawn again with `margin` console columns more
+// on each side, so a wide screen is filled by showing more of the scene
+// rather than by stretching the console's picture.
+//
+// VRAM has no room beside the buffers (texture pages start at column 320), so
+// the wide buffers live in a target of their own, laid out as VRAM is and at
+// the shown target's resolution. A draw whose drawing area lies in the frame
+// buffers goes there too, moved `margin` columns right; an area spanning the
+// buffer's width spans the wide one's. Only the draw offset moves with the
+// corners, so whatever is worked out in packet positions (see-through, door
+// cuts, door pictures) holds there unchanged. Flat 2D shapes covering the
+// console's width (fades, bars, gradients) are stretched over the margins
+// too; textured ones (menus, text boxes) keep their size, in the middle.
+//
+// VRAM, which textures and the game read, is not touched. The game still
+// culls to the console's width unless it widens its tests (wide_margin, and
+// cpu.host_wide which follows it). The target is drawn in software, beside a Vulkan hi-res target too.
+package psx_render
+
+import "core:slice"
+
+import gte "../gte"
+import io "../io"
+
+// The columns of the console's frame buffers: 0 ..< WIDE_COLS.
+WIDE_COLS :: 320
+// Most columns added on each side.
+WIDE_MARGIN_MAX :: 128
+
+@(private)
+wide: struct {
+	// Columns added on each side; 0 off.
+	margin: i32,
+	t:      Target,
+}
+
+// Columns added on each side of the picture; 0 when it is the console's.
+wide_margin :: proc "contextless" () -> i32 {
+	return wide.margin
+}
+
+// The wide target, while wide_margin is not 0.
+wide_target :: proc() -> ^Target {
+	return &wide.t
+}
+
+// Draw the wide picture with `margin` columns on each side, rounded down to a
+// multiple of 4 (which keeps the dither's phase); 0 turns it off. Cheap when
+// nothing changes; call between frames, not inside a pass.
+wide_set :: proc(margin: i32) {
+	m := clamp(margin, 0, WIDE_MARGIN_MAX) &~ 3
+	shift := shown_target().shift
+	if m == wide.margin && (m == 0 || wide.t.shift == shift) {
+		return
+	}
+	assert(!io.events_frozen, "the wide target changed inside a pass")
+	raster_sync()
+	wide_drop()
+	if m == 0 {
+		return
+	}
+	w, h := i32(VRAM_W) << shift, i32(VRAM_H) << shift
+	n := int(w * h)
+	t := &wide.t
+	t^ = {
+		shift = shift,
+		w = w,
+		h = h,
+		unit = 1 / f32(i32(1) << shift),
+		ghost = {lo = {w, h}},
+	}
+	// At the console's resolution the target keeps VRAM's pixels, finer ones
+	// the hi-res target's, as the rasterizer tells them apart by shift.
+	if shift == 0 {
+		t.pix = make([]u16, n)
+		t.ghost.pix = make([]u16, n)
+	} else {
+		t.rgb = make([]u32, n)
+		t.ghost.rgb = make([]u32, n)
+		t.zbuf = make([]u32, n)
+		slice.fill(t.zbuf, Z_EMPTY)
+	}
+	t.ghost.alpha, t.ghost.z = make([]u8, n), make([]f32, n)
+	t.door = make([]u8, n)
+	t.walk = make([]u16, n)
+	wide.margin = m
+	// Start from what the buffers hold.
+	wide_mirror(0, 0, WIDE_COLS, VRAM_H)
+}
+
+@(private = "file")
+wide_drop :: proc() {
+	t := &wide.t
+	delete(t.pix)
+	delete(t.rgb)
+	delete(t.ghost.pix)
+	delete(t.ghost.rgb)
+	delete(t.ghost.alpha)
+	delete(t.ghost.z)
+	delete(t.door)
+	delete(t.walk)
+	delete(t.zbuf)
+	wide = {}
+}
+
+// Whether a draw under st goes into the wide picture too: its drawing area
+// lies in the frame buffers' columns.
+@(private)
+wide_takes :: #force_inline proc(st: ^Draw_State) -> bool {
+	return wide.margin > 0 && st.x1 >= 0 && st.x1 <= st.x2 && st.x2 < WIDE_COLS
+}
+
+// Draw state st as the wide target takes it.
+@(private = "file")
+wide_state :: proc(st: Draw_State) -> Draw_State {
+	w := st
+	if w.x1 > 0 {
+		w.x1 += wide.margin
+	}
+	w.x2 += w.x2 == WIDE_COLS - 1 ? 2 * wide.margin : wide.margin
+	w.off_x += wide.margin
+	return w
+}
+
+@(private = "file")
+wide_env :: proc(e: ^Plot_Env) -> Plot_Env {
+	// A draw outside a walk is not queued: VRAM's draws the stream still
+	// holds may write the texels it reads.
+	if !raster.on && stream_live() {
+		raster_sync()
+	}
+	w := e^
+	w.st = wide_state(e.st)
+	return w
+}
+
+@(private = "file")
+wide_vertex :: #force_inline proc(v: Vertex, dx: i32) -> Vertex {
+	w := v
+	w.x += dx
+	w.sx += dx * gte.SUB_PIXEL
+	return w
+}
+
+// Whether a draw of mode m under st may be stretched over the margins when it
+// covers the console's width: flat 2D drawing across the whole buffer.
+@(private = "file")
+wide_stretches :: #force_inline proc(m: ^Prim_Mode, st: ^Draw_State) -> bool {
+	return !m.textured && !m.depth && st.x1 == 0 && st.x2 == WIDE_COLS - 1
+}
+
+// A polygon's wide copy: its corners vs, or for a world polygon its fan.
+@(private)
+wide_polygon :: proc(e: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex, fan: []Vertex) {
+	w := wide_env(e)
+	n := wide.margin
+	if len(fan) > 0 {
+		first := wide_vertex(fan[0], n)
+		for k in 2 ..< len(fan) {
+			draw_triangle(&wide.t, &w, m, first, wide_vertex(fan[k - 1], n), wide_vertex(fan[k], n))
+		}
+		return
+	}
+	lo, hi := max(i32), min(i32)
+	for v in vs {
+		lo, hi = min(lo, v.x - e.st.off_x), max(hi, v.x - e.st.off_x)
+	}
+	stretch := wide_stretches(m, &e.st) && lo <= 0 && hi >= WIDE_COLS
+	q: [4]Vertex
+	for v, i in vs {
+		dx := n
+		if stretch {
+			at := v.x - e.st.off_x
+			dx = at <= 0 ? 0 : at >= WIDE_COLS ? 2 * n : n
+		}
+		q[i] = wide_vertex(v, dx)
+	}
+	draw_triangle(&wide.t, &w, m, q[0], q[1], q[2])
+	if len(vs) == 4 {
+		draw_triangle(&wide.t, &w, m, q[1], q[2], q[3])
+	}
+}
+
+@(private)
+wide_rect :: proc(e: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v: i32) {
+	env := wide_env(e)
+	x, w := x, w
+	at := x - e.st.off_x
+	if wide_stretches(m, &e.st) && at <= 0 && at + w >= WIDE_COLS {
+		w += 2 * wide.margin
+	} else {
+		x += wide.margin
+	}
+	rect_issue(&wide.t, &env, m, x, y, w, h, r, g, b, u, v)
+}
+
+@(private)
+wide_line :: proc(e: ^Plot_Env, m: ^Prim_Mode, a, b: Vertex) {
+	w := wide_env(e)
+	line_issue(&wide.t, &w, m, wide_vertex(a, wide.margin), wide_vertex(b, wide.margin))
+}
+
+// A fill (GP0 02) of VRAM area x, y, w x h: across a buffer's whole width it
+// fills the margins too.
+@(private)
+wide_fill :: proc(x, y, w, h: i32, c: u16) {
+	if wide.margin == 0 || x >= WIDE_COLS {
+		return
+	}
+	f := Fill{x = x + wide.margin, y = y, w = min(x + w, WIDE_COLS) - x, h = h, c = c}
+	if x == 0 && w >= WIDE_COLS {
+		f.x, f.w = 0, WIDE_COLS + 2 * wide.margin
+	}
+	fill_target(&f, &wide.t)
+}
+
+// Set n target pixels of the wide target from column x of row to black.
+@(private = "file")
+wide_clear :: proc(row, x, n: i32) {
+	t := &wide.t
+	if t.shift == 0 {
+		slice.zero(t.pix[row * t.w + x:][:n])
+	} else {
+		slice.zero(t.rgb[row * t.w + x:][:n])
+	}
+}
+
+// Copy VRAM's pixels x, y, w x h that lie in the frame buffers' columns into
+// the wide target, as an upload puts them there; rows across a buffer's whole
+// width clear the margins beside them.
+@(private)
+wide_mirror :: proc(x, y, w, h: i32) #no_bounds_check {
+	if wide.margin == 0 {
+		return
+	}
+	x0, x1 := clamp(x, 0, WIDE_COLS), clamp(x + w, 0, WIDE_COLS)
+	y0, y1 := clamp(y, 0, VRAM_H), clamp(y + h, 0, VRAM_H)
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	t := &wide.t
+	k := t.shift
+	n := wide.margin
+	for row in y0 << k ..< y1 << k {
+		src := vram[(row >> k) * VRAM_W:]
+		at := row * t.w + n << k
+		for col in x0 << k ..< x1 << k {
+			if k == 0 {
+				t.pix[at + col] = src[col]
+			} else {
+				t.rgb[at + col] = hi_pixel(src[col >> k])
+			}
+		}
+		if x0 == 0 && x1 == WIDE_COLS {
+			wide_clear(row, 0, n << k)
+			wide_clear(row, (n + WIDE_COLS) << k, n << k)
+		}
+	}
+}
+
+// move_image's copy, for a destination in the frame buffers' columns: from the
+// wide buffers when the source is theirs, margins and all across the whole
+// width, else from VRAM. Call before VRAM is moved.
+@(private)
+wide_move :: proc(sx, sy, dx, dy, w, h: i32) #no_bounds_check {
+	if wide.margin == 0 || dx >= WIDE_COLS {
+		return
+	}
+	t := &wide.t
+	k := t.shift
+	n := wide.margin
+	dw := min(dx + w, WIDE_COLS) - dx
+	whole := dx == 0 && dw == WIDE_COLS
+	if sx + dw <= WIDE_COLS {
+		from, to, count := (sx + n) << k, (dx + n) << k, dw << k
+		if whole && sx == 0 {
+			from, to, count = 0, 0, (WIDE_COLS + 2 * n) << k
+		}
+		for y in 0 ..< h << k {
+			s := ((sy << k + y) & (t.h - 1)) * t.w + from
+			d := ((dy << k + y) & (t.h - 1)) * t.w + to
+			if k == 0 {
+				copy(t.pix[d:][:count], t.pix[s:][:count])
+			} else {
+				copy(t.rgb[d:][:count], t.rgb[s:][:count])
+			}
+		}
+		return
+	}
+	for y in 0 ..< h << k {
+		src := vram[((sy + y >> k) & (VRAM_H - 1)) * VRAM_W:]
+		row := (dy << k + y) & (t.h - 1)
+		at := row * t.w + (dx + n) << k
+		for x in 0 ..< dw << k {
+			c := src[(sx + x >> k) & (VRAM_W - 1)]
+			if k == 0 {
+				t.pix[at + x] = c
+			} else {
+				t.rgb[at + x] = hi_pixel(c)
+			}
+		}
+		if whole {
+			wide_clear(row, 0, n << k)
+			wide_clear(row, (n + WIDE_COLS) << k, n << k)
+		}
+	}
+}
+
+// Lay the wide target's ghost layer over it (gpu_ghost_flush).
+@(private)
+wide_ghost_flush :: proc() {
+	if wide.margin == 0 {
+		return
+	}
+	raster_sync()
+	g := &wide.t.ghost
+	if g.lo.x >= g.hi.x || g.lo.y >= g.hi.y {
+		return
+	}
+	if wide.t.shift == 0 {
+		ghost_rows(u16, &wide.t, g.lo.y, g.hi.y, g.lo.x, g.hi.x)
+	} else {
+		raster_parallel(proc(band, bands: i32, data: rawptr) {
+				t := (^Target)(data)
+				y0, y1 := band_run(t.ghost.lo.y, t.ghost.hi.y, band, bands)
+				ghost_rows(u32, t, y0, y1, t.ghost.lo.x, t.ghost.hi.x)
+			}, &wide.t)
+	}
+	g.lo, g.hi = {wide.t.w, wide.t.h}, {0, 0}
+}
+
+// lay_picture's copy for the wide target, under the draw state it takes.
+@(private)
+wide_lay :: proc(p: ^Lay, door: u8, outside: Maybe(u8)) {
+	if !wide_takes(&gpu) {
+		return
+	}
+	saved := gpu
+	gpu = wide_state(gpu)
+	picture_lay(&wide.t, p, door, outside)
+	gpu = saved
+}
+
+// A frozen-time pass draws into the wide buffers too: keep them over it.
+wide_pass_save :: proc(p: ^Pass) {
+	clear(&p.wide)
+	if wide.margin == 0 {
+		return
+	}
+	raster_sync()
+	for row in 0 ..< VRAM_H << wide.t.shift {
+		append(&p.wide, ..wide_row(i32(row)))
+	}
+}
+
+wide_pass_restore :: proc(p: ^Pass) {
+	if wide.margin == 0 || len(p.wide) == 0 {
+		return
+	}
+	raster_sync()
+	rows := i32(VRAM_H) << wide.t.shift
+	n := len(wide_row(0))
+	if len(p.wide) != int(rows) * n {
+		return
+	}
+	for row in 0 ..< rows {
+		copy(wide_row(row), p.wide[int(row) * n:][:n])
+	}
+}
+
+// The bytes of target row `row` that the wide buffers cover.
+@(private = "file")
+wide_row :: proc(row: i32) -> []u8 {
+	t := &wide.t
+	n := (WIDE_COLS + 2 * wide.margin) << t.shift
+	if t.shift == 0 {
+		return slice.to_bytes(t.pix[row * t.w:][:n])
+	}
+	return slice.to_bytes(t.rgb[row * t.w:][:n])
+}
