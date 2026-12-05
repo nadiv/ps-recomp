@@ -93,7 +93,7 @@ vu_mem_addr: proc(a: u32) -> rawptr
 trace_store: proc(a: u32, v: u128)
 
 mem_init :: proc() {
-	ram = core.snap_area(RAM_SIZE)
+	ram = core.snap_area(RAM_SIZE, "ee.ram")
 	ram_base = raw_data(ram)
 	fast_lim = RAM_SIZE
 }

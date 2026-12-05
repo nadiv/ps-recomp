@@ -44,6 +44,13 @@ scan_ok: bool
 // scan_same kept it as it was. The host uploads the screen only when this is
 // set, so the texture's version marks each new image (web/play.js).
 scan_fresh: bool
+// Interlaced frame mode (SMODE2 INT and FFMD) at the last scanout. Games
+// draw the two fields' buffers half a field line apart (XYOFFSET), which a
+// TV lines up by showing the odd field lower; shown at one height, the
+// picture shakes. The window shows each scanout averaged with the one
+// before it instead (as PCSX2's blend and other PS2 recomps do); `screen`
+// and shots are not blended.
+frame_fields: bool
 
 // Buffers the display has shown since the last reset. A draw whose FRAME
 // FBP is one of them (exact base) is the picture itself, redrawn every
@@ -231,7 +238,8 @@ scanout :: proc() -> (w, h: int) {
 	h = int((dh + 1) / (magv + 1))
 	// Interlaced frame mode (SMODE2 INT and FFMD): DH counts both fields,
 	// but each field reads the same buffer lines, so it is half as tall.
-	if gs_priv(0x20) & 3 == 3 {h /= 2}
+	frame_fields = gs_priv(0x20) & 3 == 3
+	if frame_fields {h /= 2}
 	key := (dispfb &~ 0x1ff) ~ display << 1 ~ pmode << 7 // ignore page flips
 	if key != disp_logged {
 		disp_logged = key

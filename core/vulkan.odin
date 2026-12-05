@@ -413,8 +413,9 @@ vk_compute_pipeline :: proc(code: []u8, layout: vk.PipelineLayout) -> (p: vk.Pip
 
 // Triangle lists, unblended, into colour attachments of `formats` written
 // through `masks` (one each); with none, the fragment shader does all
-// memory access itself.
-vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: []vk.Format = nil, masks: []vk.ColorComponentFlags = nil) -> (p: vk.Pipeline) {
+// memory access itself. `spec` sets the fragment shader's specialization
+// constants.
+vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: []vk.Format = nil, masks: []vk.ColorComponentFlags = nil, spec: ^vk.SpecializationInfo = nil) -> (p: vk.Pipeline) {
 	assert(len(formats) == len(masks) && len(formats) <= 4)
 	vm, fm := vk_shader_module(vert), vk_shader_module(frag)
 	defer {
@@ -423,7 +424,7 @@ vk_draw_pipeline :: proc(vert, frag: []u8, layout: vk.PipelineLayout, formats: [
 	}
 	stages := [2]vk.PipelineShaderStageCreateInfo {
 		{sType = .PIPELINE_SHADER_STAGE_CREATE_INFO, stage = {.VERTEX}, module = vm, pName = "main"},
-		{sType = .PIPELINE_SHADER_STAGE_CREATE_INFO, stage = {.FRAGMENT}, module = fm, pName = "main"},
+		{sType = .PIPELINE_SHADER_STAGE_CREATE_INFO, stage = {.FRAGMENT}, module = fm, pName = "main", pSpecializationInfo = spec},
 	}
 	vin := vk.PipelineVertexInputStateCreateInfo {
 		sType = .PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,

@@ -147,7 +147,7 @@ iop_cpu_snap :: proc() {
 	core.snap_add(&r3000.scratch)
 	core.snap_add(&iop_spad_hi)
 	core.snap_add(&iop_spad_base)
-	core.snap_add_bytes(r3000.ram[:])
+	core.snap_add_bytes(r3000.ram[:], "iop/iop_cpu.odin:r3000.ram")
 	core.snap_add(&iop_io_seen)
 	core.snap_add(&r3000.dispatch.reported) // report_once grows it
 	// RAM put back without the guard: learned functions are compared again.

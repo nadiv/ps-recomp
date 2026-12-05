@@ -1304,7 +1304,7 @@ sdr_server :: proc(fno: u32, buf: []u8, send_size: u32, client: u32) -> bool {
 // a snapshot area, so it is saved whichever allocator is current when it is
 // first written.
 spu_snap :: proc() {
-	spu.ram = core.snap_area(SPU_RAM_SIZE)
+	spu.ram = core.snap_area(SPU_RAM_SIZE, "spu.ram")
 	spu.master = {{0x4000, 0x4000}, {0x4000, 0x4000}}
 	spu.in_irq = {max(u64), max(u64)}
 	// Power on, as PCSX2's V_Core::Init: IRQA 0x800 halfwords, the IRQ off,

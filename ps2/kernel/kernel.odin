@@ -84,11 +84,12 @@ Alarm :: struct {
 }
 
 k: struct {
-	threads:      [256]^Thread,
+	// The state owns the threads; current and dead may be one of them.
+	threads:      [256]^Thread `snap:"own"`,
 	thread_end:   int, // past the highest thread id ever used; loops stop here
-	current:      ^Thread,
-	dead:         ^Thread, // deleted by exit_delete_thread, not yet freed
-	semas:        [256]^Sema,
+	current:      ^Thread `snap:"own"`,
+	dead:         ^Thread `snap:"own"`, // deleted by exit_delete_thread, not yet freed
+	semas:        [256]^Sema `snap:"own"`,
 	intc:         [dynamic]Handler,
 	dmac:         [dynamic]Handler,
 	alarms:       [dynamic]Alarm,

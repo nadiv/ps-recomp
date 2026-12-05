@@ -82,6 +82,17 @@ mc_dirty: [MC_PORTS]Card_Dirty(string)
 @(private = "file")
 mc_root_made: [MC_PORTS]bool
 
+// A save state's card is the guest's, not the user's: after one whose card
+// is not the host directory's, the port's writes go to a side copy,
+// memcard<N>.state-<vblank> (the whole card, written at the first change),
+// never to the directory, until a save state whose card is the directory's
+// again. The side's suffix ("" for the directory itself, host allocator)
+// and whether its copy is written yet.
+@(private = "file")
+mc_side: [MC_PORTS]string
+@(private = "file")
+mc_side_made: [MC_PORTS]bool
+
 // Request layouts. Path commands: {port, slot, flags, max entries, table
 // address, name[0x400]}. File commands: {handle, ?, ?, size, offset,
 // origin, buffer, param, data[16]}.
@@ -167,7 +178,7 @@ mc_host_root :: proc() -> string {
 // The host path of a normalized guest path.
 @(private = "file")
 mc_card_path :: proc(port: u32, guest: string) -> string {
-	return fmt.tprintf("%s/memcard%d%s", mc_host_root(), port, guest)
+	return fmt.tprintf("%s/memcard%d%s%s", mc_host_root(), port, mc_side[port], guest)
 }
 
 // The port's card, read from the host on first use.
@@ -176,25 +187,56 @@ mc_card :: proc(port: u32) -> ^map[string]Mc_Node {
 	card := &mc.card[port]
 	if mc.loaded[port] {return card}
 	mc.loaded[port] = true
-	load :: proc(card: ^map[string]Mc_Node, port: u32, guest: string) {
-		infos, _ := core.read_dir(mc_card_path(port, guest), context.temp_allocator)
-		for fi in infos {
-			// A write cut short by a crash; the target beside it is whole.
-			if fi.type != .Directory && strings.has_suffix(fi.name, core.ATOMIC_TMP) {continue}
-			path := strings.concatenate({guest, "/", fi.name})
-			if fi.type == .Directory {
-				card[path] = {is_dir = true}
-				load(card, port, path)
-			} else {
-				data, _ := os.read_entire_file(fi.fullpath, context.temp_allocator)
-				node := Mc_Node{}
-				append(&node.data, ..data)
-				card[path] = node
-			}
+	mc_read_host(card, port, "")
+	return card
+}
+
+// Read the host's entries under a guest path into card (context allocator).
+@(private = "file")
+mc_read_host :: proc(card: ^map[string]Mc_Node, port: u32, guest: string) {
+	infos, _ := core.read_dir(mc_card_path(port, guest), context.temp_allocator)
+	for fi in infos {
+		// A write cut short by a crash; the target beside it is whole.
+		if fi.type != .Directory && strings.has_suffix(fi.name, core.ATOMIC_TMP) {continue}
+		path := strings.concatenate({guest, "/", fi.name})
+		if fi.type == .Directory {
+			card[path] = {is_dir = true}
+			mc_read_host(card, port, path)
+		} else {
+			data, _ := os.read_entire_file(fi.fullpath, context.temp_allocator)
+			node := Mc_Node{}
+			append(&node.data, ..data)
+			card[path] = node
 		}
 	}
-	load(card, port, "")
-	return card
+}
+
+// Whether port `port`'s card is what its host directory holds.
+@(private = "file")
+mc_same_as_host :: proc(port: u32) -> bool {
+	context.allocator = context.temp_allocator
+	host: map[string]Mc_Node
+	mc_read_host(&host, port, "")
+	card := &mc.card[port]
+	if len(host) != len(card) {return false}
+	for path, n in card {
+		h, ok := host[path]
+		if !ok || h.is_dir != n.is_dir || string(h.data[:]) != string(n.data[:]) {return false}
+	}
+	return true
+}
+
+// Before the first host change after a save state sent the port to a side
+// copy: write the whole card there, parents first. True if it did.
+@(private = "file")
+mc_side_ready :: proc(port: u32) -> bool {
+	if mc_side[port] == "" || mc_side_made[port] {return false}
+	mc_side_made[port] = true
+	paths, _ := slice.map_keys(mc.card[port], context.temp_allocator)
+	slice.sort(paths)
+	mc_root_made[port] = os.make_directory_all(mc_card_path(port, "")) == nil
+	for path in paths {mc_write_host(port, path)}
+	return true
 }
 
 // The node at a guest path; the root is a directory with no node.
@@ -212,6 +254,7 @@ mc_node :: proc(port: u32, guest: string) -> (node: ^Mc_Node, is_dir: bool, ok: 
 mc_sync :: proc(port: u32, guest: string) {
 	if core.host_writes_off {return}
 	mc_mark(port, guest)
+	if mc_side_ready(port) {return}
 	mc_write_host(port, guest)
 }
 
@@ -503,6 +546,7 @@ mc_set_file_info :: proc(port, flags, table: u32, name: string) -> i32 {
 		mc_mark(port, path)
 		mc_mark(port, strings.concatenate({to, path[len(guest):]}, context.temp_allocator))
 	}
+	if mc_side_ready(port) {return MC_OK} // the copy has the new name
 	if err := os.rename(mc_card_path(port, guest), mc_card_path(port, to)); err != nil {
 		fmt.eprintfln("mcserv: cannot rename %s: %v", mc_card_path(port, guest), err)
 	}
@@ -580,10 +624,19 @@ mc_committed :: proc(id: int) {
 // After a snapshot is restored. A rollback: rewrite each host path changed
 // within reach of a rewind from the restored card (card_dirty_rewound),
 // parents before children, and removals children first. A save state: leave
-// the host card alone.
+// the host card alone, and send the port's writes to a side copy if the
+// card is not the host's (a card the state never read is the host's).
 @(private = "file")
 mc_rewound :: proc(id: int) {
 	for port in 0 ..< u32(MC_PORTS) {
+		if id < core.RB_HOOK_ID && !core.host_writes_off {
+			delete(mc_side[port], core.host_allocator)
+			mc_side[port], mc_side_made[port], mc_root_made[port] = "", false, false
+			if mc.loaded[port] && !mc_same_as_host(port) {
+				mc_side[port] = card_side_suffix(mc_card_path(port, ""))
+				fmt.eprintfln("mcserv: the save state's card %d is not the host's; its writes go to %s", port, mc_card_path(port, ""))
+			}
+		}
 		paths := card_dirty_rewound(&mc_dirty[port], id)
 		for path in paths {
 			if _, _, ok := mc_node(port, path); ok {mc_write_host(port, path)}

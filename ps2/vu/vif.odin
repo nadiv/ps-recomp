@@ -10,7 +10,7 @@ import mem "../mem"
 
 Vif :: struct {
 	id:          int,
-	vu:          ^Vu,
+	vu:          ^Vu `snap:"keep"`, // set at init, to vu0 or vu1
 	cl, wl:      u32,
 	mode, mask:  u32,
 	row, col:    [4]u32,

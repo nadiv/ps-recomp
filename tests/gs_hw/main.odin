@@ -8,8 +8,12 @@
 // own (the GPU GS starts once a process). Two cases instead upload over a
 // decoded texture between two samples of it, for the pages a transfer
 // writes, one of them a single page; one draws two sprites per state, the
-// second sampling what the first wrote. The clut cases repeat a CLUT load,
-// CSM1 and CT16 CSM2, with nothing, an upload, a draw, a depth-only draw,
+// second sampling what the first wrote; one samples a texture apart from
+// its frame and then writes over the texture with another draw in the same
+// pass; two draw over a texture and then sample it with another state, one
+// read from local memory and one decoded (earlier draw below is the same
+// for a texture on its frame, read from a copy). The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
+// nothing, an upload, a draw, a depth-only draw,
 // or a partial load of another key between (the GPU GS skips a repeat
 // whose source pages nobody wrote), and draw with no load after a save
 // state is loaded back and in the next frame. The clut hit cases reload an
@@ -20,10 +24,20 @@
 // 17 hits in a row (one more than a dispatch replays), and a TEX0_2 hit
 // before a context 1 draw. One case checks that a state's own frame and
 // depth writes outdate its texture lookup only when they meet the
-// texture's pages. Needs a Vulkan device: without one
+// texture's pages. Five check which pages the GPU GS copies for a texture
+// sharing pages with the frame: one draws a sprite then samples what it
+// wrote (the copy must take it), and so does one on a CT32 texture that
+// repeats, which the GPU GS could decode but copies instead (only the
+// pages written since, where a decode takes every layer of the texture
+// again before each primitive), one samples pages no primitive writes
+// (copied once, never again), and two read level 1 of a mipmapped texture,
+// on the frame (copied) and on pages apart from it with level 0 beyond the
+// frame (no copy: the frame lies between the levels, on no page of either).
+// Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -73,6 +87,14 @@ CASES := [?]Case {
 	{"t8 odd width", t8_odd_width},
 	{"one page", one_page},
 	{"halves", halves},
+	{"read then write", read_then_write},
+	{"raw local", raw_local},
+	{"raw decoded", raw_decoded},
+	{"earlier draw", earlier_draw},
+	{"earlier draw repeat", earlier_repeat},
+	{"untouched", untouched},
+	{"mip on frame", mip_frame},
+	{"mip apart", mip_apart},
 	{"clut repeat", clut_repeat},
 	{"clut drawn", clut_drawn},
 	{"clut in frame", clut_in_frame},
@@ -212,9 +234,9 @@ span_tests :: proc() {
 	}
 }
 
-// The frame as a 1024 x 512 texture, each pixel from the one below. At
-// scales 1 and 2 the GPU decodes it; at scale 3 it is too big to decode
-// (512K words a layer) and is read from a copy of its pages.
+// The frame as a 1024 x 512 texture, each pixel from the one below, read
+// from a copy of its pages (at scales 1 and 2 decodable, at scale 3 too big
+// to decode: 512K words a layer).
 @(private = "file")
 ct32 :: proc() {
 	picture(0, 4, W, 256)
@@ -310,6 +332,135 @@ one_page :: proc() {
 	sprites(8, 8, 16)
 }
 
+// The frame as a 256 x 256 texture, region clamp, undecoded.
+@(private = "file")
+earlier_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+}
+
+// Rows 128..159 of the frame as a 256 x 32 texture, region clamp,
+// undecoded: pages copy_rows never writes.
+@(private = "file")
+untouched_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 31 << 34, tex0(16 * 32, 4, 8, 5))
+}
+
+// Pass p: an untextured sprite over frame rows 0..31 in a colour of its
+// pass, then texture rows 0..31 copied to frame rows 64..95, two states.
+@(private = "file")
+copy_rows :: proc(p: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, 0x80000000 | p * 0x050709)
+	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x05, W << 4 | (32 << 4) << 16 | p << 32) // XYZ2 (W, 32)
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, 8 | 8 << 16) // UV
+	gs.gs_write(0x05, (64 << 4) << 16 | p << 32) // XYZ2 (0, 64)
+	gs.gs_write(0x03, W << 4 + 8 | (32 << 4 + 8) << 16)
+	gs.gs_write(0x05, W << 4 | (96 << 4) << 16 | p << 32) // XYZ2 (W, 96)
+}
+
+// Each pass's copy must see the colour the sprite before it just wrote:
+// a texture read straight from local memory, or from a copy that missed
+// the sprite's pages, does not.
+@(private = "file")
+earlier_draw :: proc() {
+	earlier_setup()
+	for p in 1 ..= u64(PASSES) {copy_rows(p)}
+}
+
+// The frame as a 128 x 64 texture that repeats (TBW 4, so frame rows 0..63
+// of columns 0..127), small enough to decode at every scale.
+@(private = "file")
+earlier_repeat_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 7, 6))
+}
+
+// As earlier_draw, on earlier_repeat_setup's texture.
+@(private = "file")
+earlier_repeat :: proc() {
+	earlier_repeat_setup()
+	for p in 1 ..= u64(PASSES) {copy_rows(p)}
+}
+
+// The copies read pages nothing in the case writes after the upload.
+@(private = "file")
+untouched :: proc() {
+	untouched_setup()
+	for p in 1 ..= u64(PASSES) {copy_rows(p)}
+}
+
+// Level 0 a 512 x 512 picture at page 300 (never sampled), level 1 at
+// block tbp1 (TBW 4), and the frame at page 100.
+@(private = "file")
+mip_setup :: proc(tbp1: u64) {
+	picture(300 * 32, 8, 512, 512)
+	picture(tbp1, 4, W, 256)
+	if tbp1 != 100 * 32 {picture(100 * 32, 4, W, 256)}
+	setup(100 | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 511 << 14 | 511 << 34, tex0(300 * 32, 8, 9, 9))
+	gs.gs_write(0x34, tbp1 | 4 << 14) // MIPTBP1_1
+	gs.gs_write(0x14, 1 | 1 << 2 | 2 << 6 | 16 << 32) // TEX1_1: LCM, MXL 1, nearest mipmap nearest, K 1.0
+}
+
+// Pass p: a sprite at LOD 1 (level 0 UVs twice the pixels'), each pixel
+// sampling level 1 texel (x, y + 1).
+@(private = "file")
+mip_pass :: proc(p: u64) {
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, 1 << 4 | (3 << 4) << 16) // UV
+	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x03, (1 + 2 * W) << 4 | ((3 + 2 * H) << 4) << 16)
+	gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
+}
+
+// Level 1 is the frame: each pixel from the one below, region clamp,
+// undecoded.
+@(private = "file")
+mip_frame :: proc() {
+	mip_setup(100 * 32)
+	for p in 1 ..= u64(PASSES) {mip_pass(p)}
+}
+
+// Level 1 at page 64, below the frame, level 0 above it.
+@(private = "file")
+mip_apart :: proc() {
+	mip_setup(64 * 32)
+	for p in 1 ..= u64(PASSES) {mip_pass(p)}
+}
+
+@(private = "file")
+WAR_PASSES :: 14
+
+// Per pass a sprite samples a picture apart from its frame (region clamp,
+// so undecoded: read from local memory as it stands), bottom row first,
+// then an untextured sprite writes over the picture, top row first. Fragments of different
+// primitives run in no fixed order on the GPU, so the second must wait for
+// the first's reads: each pass draws into a frame of its own, keeping what
+// its first sprite saw, the picture as the pass before left it.
+@(private = "file")
+read_then_write :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(WAR_PASSES) {
+		setup(32 + 28 * p | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, 8 | ((H + 31) << 4 + 8) << 16) // UV: rows 255 down to 32
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x03, W << 4 + 8 | (31 << 4 + 8) << 16)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+		gs.gs_write(0x4c, 4 << 16) // FRAME_1: the picture
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x405060 + p * 0x030507)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+	}
+}
+
 // The frame as a texture, region clamp, undecoded: per pass two sprites on
 // one state, the left half sampling the right and then the right half
 // sampling what the left just wrote. Neither samples pixels it writes, so
@@ -329,6 +480,53 @@ halves :: proc() {
 			gs.gs_write(0x03, (u0 + HW) << 4 + 8 | (8 + H << 4) << 16)
 			gs.gs_write(0x05, (x0 + HW) << 4 | (H << 4) << 16 | p << 32) // XYZ2 (x0 + HW, H)
 		}
+	}
+}
+
+// Per pass an untextured sprite over a picture in a colour of its pass,
+// then another state samples the picture (region clamp, so undecoded, on
+// pages apart from its frame: read from local memory), bottom row first,
+// into a frame of its own: it must see the sprite's colour, which only a
+// barrier between the two draws gives.
+@(private = "file")
+raw_local :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(WAR_PASSES) {
+		setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x102030 + p * 0x050307)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+		gs.gs_write(0x4c, 32 + 28 * p | 4 << 16) // FRAME_1
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, 8 | (H << 4 + 8) << 16) // UV: rows 224 down to 1
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x03, W << 4 + 8 | 8 << 16)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+	}
+}
+
+// As raw_local, on a decoded CT32 texture (128 x 64 at page 200, repeat):
+// the sprite outdates the decoded copy, which must be decoded again before
+// the sample.
+@(private = "file")
+raw_decoded :: proc() {
+	TBP :: 200 * 32
+	picture(TBP, 2, 128, 64)
+	for p in 0 ..< u64(PASSES / 4) {
+		setup(200 | 2 << 16, 0x100 | ZMSK, 0, 0, tex0(TBP, 2, 7, 6))
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x203010 + p * 0x070503)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, 128 << 4 | (64 << 4) << 16 | 1 << 32) // XYZ2 (128, 64)
+		gs.gs_write(0x4c, 4 * p | 2 << 16) // FRAME_1
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, 8 | 8 << 16) // UV
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x03, 128 << 4 + 8 | (64 << 4 + 8) << 16)
+		gs.gs_write(0x05, 128 << 4 | (64 << 4) << 16 | 1 << 32) // XYZ2 (128, 64)
 	}
 }
 
@@ -395,6 +593,7 @@ child :: proc(scale: u32) -> ! {
 	}
 	screen_overflow(scale)
 	dec_fresh(scale)
+	snap_pages(scale)
 	os.exit(failed != 0 ? 1 : 0)
 }
 
@@ -584,7 +783,7 @@ SNAP_ID :: 7
 snap_save :: proc() {
 	clear(&snap_parts)
 	clear(&snap_saved)
-	gs.snap_regions(proc(b: []u8) {append(&snap_parts, b)})
+	gs.snap_regions(proc(b: []u8, _: string, _: ^runtime.Type_Info) {append(&snap_parts, b)})
 	for b in snap_parts {append(&snap_saved, slice.clone(b, context.temp_allocator))}
 	if gs.hw_on {gs.hw_snap_save(SNAP_ID)}
 }
@@ -846,6 +1045,41 @@ dec_fresh :: proc(scale: u32) {
 		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
 		if got := gs.probe_hw_dec_fresh(); got != c.want {
 			fail("FAIL gs_hw scale %d, texture %s: lookup stands %v after the first primitive, want %v", scale, c.name, got, c.want)
+		}
+	}
+}
+
+// Whether a state reads its texture from hw_snap's copy, and how many pages
+// the passes after the first copy: those an earlier primitive wrote, and
+// no others. A sprite writing rows 0..32 (a pixel either side) marks pages
+// 0..7, and the copy writing rows 63..96 pages 4..15: 8 to 16 a pass. Pages
+// no primitive writes are copied in the first pass only. Mip level 1 on the
+// frame is copied each pass; levels apart from the frame not at all.
+@(private = "file")
+snap_pages :: proc(scale: u32) {
+	Snap :: struct {
+		name:     string,
+		setup:    proc(),
+		pass:     proc(p: u64),
+		snapped:  bool,
+		lo, hi:   u64,
+	}
+	N :: u64(PASSES - 1)
+	cases := [?]Snap {
+		{"earlier draw", earlier_setup, copy_rows, true, 8 * N, 16 * N},
+		{"earlier draw repeat", earlier_repeat_setup, copy_rows, true, 4 * N, 8 * N},
+		{"untouched", untouched_setup, copy_rows, true, 0, 0},
+		{"mip on frame", proc() {mip_setup(100 * 32)}, mip_pass, true, N, max(u64)},
+		{"mip apart", proc() {mip_setup(64 * 32)}, mip_pass, false, 0, 0},
+	}
+	for c in cases {
+		c.setup()
+		c.pass(1)
+		_, p0 := gs.probe_hw_snapped()
+		for p in 2 ..= u64(PASSES) {c.pass(p)}
+		snapped, p1 := gs.probe_hw_snapped()
+		if snapped != c.snapped || p1 - p0 < c.lo || p1 - p0 > c.hi {
+			fail("FAIL gs_hw scale %d, snap %s: snapped %v pages %d, want %v and %d..%d", scale, c.name, snapped, p1 - p0, c.snapped, c.lo, c.hi)
 		}
 	}
 }

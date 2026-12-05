@@ -695,7 +695,8 @@ jump_tables :: proc(img: Image, lo, hi: u32, entries, guessed: Set, out: ^Set) {
 		k := bisect_right(starts[:], a)
 		from := k > 0 ? starts[k - 1] : lo
 		to := k < len(starts) ? starts[k] : hi
-		table, found := table_base(img, from, a, w >> 21)
+		tb, found := table_build(img, from, a, w >> 21)
+		table := tb.table
 		if !found || table & 3 != 0 || !in_mixed_section(img, table) {continue}
 		for n in u32(0) ..< MAX_CASES {
 			v, v_ok := word(img, table + 4 * n)
@@ -705,36 +706,44 @@ jump_tables :: proc(img: Image, lo, hi: u32, entries, guessed: Set, out: ^Set) {
 	}
 }
 
-// The address of the table the `jr t` at jr loads its target from (jump_tables).
-@(private = "file")
-table_base :: proc(img: Image, from, jr, t: u32) -> (u32, bool) {
+// The jump table a `jr` reads its target from, and the instructions that
+// build its address: the `lui` of its high half, the `addiu`/`daddiu` of its
+// low half (0 when there is none), and the `lw` whose offset adds the rest.
+Table_Build :: struct {
+	table, lui, addiu, lw: u32,
+}
+
+// The table the `jr t` at jr loads its target from, found as jump_tables
+// describes, in the function that starts at from.
+table_build :: proc(img: Image, from, jr, t: u32) -> (tb: Table_Build, ok: bool) {
 	lw_pc, lw, lw_ok := last_write(img, from, jr, t, CASE_WINDOW, true)
-	if !lw_ok || lw >> 26 != 0x23 {return 0, false}
+	if !lw_ok || lw >> 26 != 0x23 {return}
 	b := lw >> 21 & 31
 	add_pc, add, add_ok := last_write(img, from, lw_pc, b, CASE_WINDOW, true)
-	if !add_ok || add >> 26 != 0 || add & 0x7ff != 0x21 && add & 0x7ff != 0x2d {return 0, false}
+	if !add_ok || add >> 26 != 0 || add & 0x7ff != 0x21 && add & 0x7ff != 0x2d {return}
 	for x in ([2]u32{add >> 21 & 31, add >> 16 & 31}) {
-		if base, ok := built_base(img, from, add_pc, x); ok {
-			return base + u32(sx16(lw)), true
+		if base, lui, addiu, found := built_base(img, from, add_pc, x); found {
+			return {base + u32(sx16(lw)), lui, addiu, lw_pc}, true
 		}
 	}
-	return 0, false
+	return
 }
 
 // The address x holds at pc by its last write before it in [from, pc): a
-// `lui`, or an `addiu`/`daddiu` of a register whose last write is a `lui`.
+// `lui`, or an `addiu`/`daddiu` of a register whose last write is a `lui`;
+// and where those are (addiu 0 without one).
 @(private = "file")
-built_base :: proc(img: Image, from, pc, x: u32) -> (u32, bool) {
-	if x == 0 {return 0, false}
-	at, w, ok := last_write(img, from, pc, x, BASE_WINDOW, false)
-	if !ok {return 0, false}
+built_base :: proc(img: Image, from, pc, x: u32) -> (base, lui, addiu: u32, ok: bool) {
+	if x == 0 {return}
+	at, w, w_ok := last_write(img, from, pc, x, BASE_WINDOW, false)
+	if !w_ok {return}
 	op := w >> 26
-	if op == 0x0f {return (w & 0xffff) << 16, true}
-	if op != 0x09 && op != 0x19 {return 0, false}
+	if op == 0x0f {return (w & 0xffff) << 16, at, 0, true}
+	if op != 0x09 && op != 0x19 {return}
 	s := w >> 21 & 31
-	_, u, u_ok := last_write(img, from, at, s, BASE_WINDOW, false)
-	if s == 0 || !u_ok || u >> 26 != 0x0f {return 0, false}
-	return (u & 0xffff) << 16 + u32(sx16(w)), true
+	u_at, u, u_ok := last_write(img, from, at, s, BASE_WINDOW, false)
+	if s == 0 || !u_ok || u >> 26 != 0x0f {return}
+	return (u & 0xffff) << 16 + u32(sx16(w)), u_at, at, true
 }
 
 // The last instruction in [from, pc), at most n back, that may write GPR x
