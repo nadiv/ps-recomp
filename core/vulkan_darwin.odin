@@ -13,7 +13,6 @@
 // The first that loads wins, and vk_instance names the one it used.
 package core
 
-import "core:fmt"
 import "core:dynlib"
 
 // Where a bundled build keeps the loader: Contents/Frameworks/, one level up

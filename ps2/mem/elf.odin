@@ -5,7 +5,6 @@
 // written, so a bad ELF leaves memory untouched and returns false.
 package ps2_mem
 
-import "core:bytes"
 import "core:compress"
 import "core:compress/zlib"
 
