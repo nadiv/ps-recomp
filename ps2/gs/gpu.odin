@@ -335,11 +335,10 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 		vk.UpdateDescriptorSets(core.vkc.device, 1, &write, 0, nil)
 		sets := [1]vk.DescriptorSetLayout{hw.draw_set_layout}
 		hw.draw_layout = core.vk_layout_create({.VERTEX, .FRAGMENT}, size_of(Draw_PC), sets[:])
-		hw.prim = core.vk_draw_pipeline(#load("shaders/prim.vert.spv"), #load("shaders/prim_nvidia.frag.spv"), hw.draw_layout)
 	} else {
 		hw.draw_layout = core.vk_layout_create({.VERTEX, .FRAGMENT}, size_of(Draw_PC))
-		hw.prim = core.vk_draw_pipeline(#load("shaders/prim.vert.spv"), #load("shaders/prim.frag.spv"), hw.draw_layout)
 	}
+	hw_prim_create(false)
 	hw.comp_layout = core.vk_layout_create({.COMPUTE}, 128)
 	hw.upload = core.vk_compute_pipeline(#load("shaders/upload.comp.spv"), hw.comp_layout)
 	hw.copy = core.vk_compute_pipeline(#load("shaders/copy.comp.spv"), hw.comp_layout)
@@ -361,6 +360,18 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	fmt.eprintfln("gs: GPU renderer, scale %d", scale)
 	if hw.fsr_on {fmt.eprintln("gs: FSR 1 EASU + RCAS output scaling")}
 	return true
+}
+
+// The draw pipeline, its pack path (prim.frag PACK) compiled in only when a
+// texture pack is loaded (tex_pack_init, before any draw), so a run without
+// one pays nothing for it on the GPU.
+hw_prim_create :: proc(pack: bool) {
+	if hw.prim != 0 {vk.DestroyPipeline(core.vkc.device, hw.prim, nil)}
+	on := b32(pack)
+	entry := vk.SpecializationMapEntry{constantID = 0, offset = 0, size = size_of(b32)}
+	spec := vk.SpecializationInfo{mapEntryCount = 1, pMapEntries = &entry, dataSize = size_of(b32), pData = &on}
+	frag := hw.descriptor_vram ? #load("shaders/prim_nvidia.frag.spv") : #load("shaders/prim.frag.spv")
+	hw.prim = core.vk_draw_pipeline(#load("shaders/prim.vert.spv"), frag, hw.draw_layout, spec = &spec)
 }
 
 // ------------------------------------------------------------- commands

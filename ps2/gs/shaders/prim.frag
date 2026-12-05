@@ -29,6 +29,10 @@ uint TBP, TBW; // the mipmap level being sampled
 uint DEC, DW;  // its decoded rows in pc.dec and their width, DEC 0 for none
 uint PK;       // k of a pack replacement, 2^k texels a texel side; 0 for none
 
+// A texture pack is loaded (hw_prim_create): with none, PK stays 0 and the
+// pack math folds away, so a run without a pack pays nothing for it.
+layout(constant_id = 0) const bool PACK = false;
+
 // A texel coordinate i, of a pack replacement's 2^PK times as many texels
 // a side: size, lo and hi are the texture's own, each texel of the texture
 // standing for 2^PK of i.
@@ -47,7 +51,7 @@ uint expand16(uint c) { return texel16(c, S.ta, (S.flags & F_AEM) != 0u); }
 
 // Texel as RGBA8888 (R in the low byte).
 uint fetch(uint x, uint y) {
-	if (DEC != 0u) return (S.flags & F_PACK) != 0u ? pc.pack.w[DEC + y * DW + x] : pc.dec.w[DEC + y * DW + x];
+	if (DEC != 0u) return PACK && (S.flags & F_PACK) != 0u ? pc.pack.w[DEC + y * DW + x] : pc.dec.w[DEC + y * DW + x];
 	Pixel p = pixel(S.tpsm, TBP, TBW, x, y);
 	uint raw = (S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load(p);
 	switch (S.tpsm) {
@@ -75,7 +79,7 @@ ivec4 sample_level(uint n, float u, float v, bool bilinear) {
 	v /= float(1u << n);
 	uint w = max(S.tw >> n, 1u), h = max(S.th >> n, 1u);
 	DEC = S.dec;
-	PK = (S.flags >> PK_SHIFT) & 3u;
+	PK = PACK ? (S.flags >> PK_SHIFT) & 3u : 0u;
 	DW = w << PK;
 	if (DEC != 0u) {
 		DEC += (LB / VRAM_WORDS) * S.dec_ls;

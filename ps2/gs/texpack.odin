@@ -15,9 +15,11 @@
 // 0..0x80, tex_pack_alpha_in). A texture's files share one k. Only dir
 // itself is read, not folders in it.
 //
-// Lazily: a texture's files are read, decoded and uploaded at its first
-// bind (tdump_bind, by its name), with mipmap levels 1..7 box-filtered from
-// level 0, and stay in tpack.buf until quit. PS_TEXTURE_PACK_MB sizes it,
+// Lazily: at a texture's first bind (tdump_bind, by its name) its files go
+// to the pack's threads, which read and decode them and box-filter mipmap
+// levels 1..7 from level 0; the game's texels stand until the vblank after
+// they finish, when it is uploaded. It stays in tpack.buf until quit, and
+// the vblank's draws pay only the upload. PS_TEXTURE_PACK_MB sizes it,
 // 256 MB by default. A texture with no room left stays unpacked (the rest
 // are not evicted): logged once, its binds counted at quit.
 //
@@ -30,11 +32,12 @@ package ps2_gs
 
 import "core:fmt"
 import "core:image/png"
+import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
-import "core:time"
+import "core:thread"
 import vk "vendor:vulkan"
 import "ps:core"
 
@@ -43,6 +46,10 @@ import "ps:core"
 TPACK_NONE :: 1 // no file, or none usable
 @(private)
 TPACK_FULL :: 2 // no room left in tpack.buf
+@(private)
+TPACK_WAIT :: 3 // its files with the pack's threads
+@(private)
+TPACK_THREADS :: 2
 @(private)
 TPACK_FIRST :: 16 // first offset of a replacement
 @(private)
@@ -184,12 +191,29 @@ tpack: struct {
 	loaded:      int, // textures replaced
 	full:        int, // textures with no room
 	full_binds:  int, // binds of those
-	// Load time this vblank and its loads; vblanks with 2 ms or more of it
-	// (vblank, loads, time); the worst.
-	cost:        time.Duration,
+	// The threads that read and decode files, their jobs not yet taken back
+	// (tpack_poll), and the allocator of the jobs: host memory, safe across
+	// threads, not the emulated heap. Jobs are numbered as handed out (sent)
+	// and placed in tpack.buf in that order (placed; done holds the ones
+	// finished ahead of their turn), so where each replacement lies does not
+	// depend on which thread finishes first.
+	pool:        thread.Pool,
+	waiting:     int,
+	alloc:       mem.Allocator,
+	sent:        int,
+	placed:      int,
+	done:        [dynamic]^Tpack_Job,
+	// Binds that drew the game's texels while their replacement decoded,
+	// and the vblank of the last.
+	wait_binds:  int,
+	wait_last:   u64,
+	// Time this vblank's draws spent on the pack (TSC ticks, tdump_ms) and
+	// its uploads; vblanks with 2 ms or more of it (vblank, uploads, time);
+	// the worst.
+	cost:        u64,
 	loads:       int,
 	hitches:     [dynamic]Tpack_Hitch,
-	worst:       time.Duration,
+	worst:       u64,
 	worst_at:    u64,
 }
 
@@ -197,7 +221,7 @@ tpack: struct {
 Tpack_Hitch :: struct {
 	frame: u64,
 	loads: int,
-	cost:  time.Duration,
+	cost:  u64,
 }
 
 // Turn the pack on, reading file names from dir. The host calls it once at
@@ -248,28 +272,34 @@ tex_pack_init :: proc(dir: string) -> bool {
 	tpack.cap = u32(tpack.mb) << 18
 	tpack.top = TPACK_FIRST
 	tpack.buf = core.vk_buf_create(int(tpack.cap) * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
+	hw_prim_create(true)
+	tpack.alloc = core.host_allocator.procedure != nil ? core.host_allocator : context.allocator
+	thread.pool_init(&tpack.pool, tpack.alloc, TPACK_THREADS)
+	thread.pool_start(&tpack.pool)
 	fmt.eprintf("texpack: %d files for %d textures in %s (%d skipped), %d MB\n", tpack.files, len(tpack.names), dir, tpack.skipped, tpack.mb)
 	tdump_start()
 	tex_pack_on = true
 	return true
 }
 
-// At quit (from tex_dump_print): the summary, and each vblank that loaded
-// 2 ms or more of textures.
+// At quit (from tex_dump_print): the summary, and each vblank that spent
+// 2 ms or more on the pack.
 @(private)
 tpack_print :: proc() {
 	for h in tpack.hitches {
-		fmt.eprintf("texpack: load hitch at vblank %d: %d textures, %.3f ms\n", h.frame, h.loads, time.duration_milliseconds(h.cost))
+		fmt.eprintf("texpack: load hitch at vblank %d: %d uploads, %.3f ms\n", h.frame, h.loads, tdump_ms(h.cost))
 	}
-	fmt.eprintf("texpack: %d textures replaced, %.1f of %d MB; %d files skipped; %d textures, %d binds pack full; %d binds CLUT gone; worst load vblank %.3f ms at vblank %d; worst rehash vblank %d binds at vblank %d\n",
-		tpack.loaded, f64(tpack.top) / f64(1 << 18), tpack.mb, tpack.skipped, tpack.full, tpack.full_binds, tdump.clut_gone,
-		time.duration_milliseconds(tpack.worst), tpack.worst_at, tdump.rehash_max, tdump.rehash_at)
+	fmt.eprintf("texpack: %d textures replaced, %.1f of %d MB; %d still decoding, %d binds while decoding (last at vblank %d); %d files skipped; %d textures, %d binds pack full; %d binds CLUT gone; worst load vblank %.3f ms at vblank %d; worst rehash vblank %d binds at vblank %d\n",
+		tpack.loaded, f64(tpack.top) / f64(1 << 18), tpack.mb, tpack.waiting, tpack.wait_binds, tpack.wait_last, tpack.skipped, tpack.full, tpack.full_binds, tdump.clut_gone,
+		tdump_ms(tpack.worst), tpack.worst_at, tdump.rehash_max, tdump.rehash_at)
 }
 
-// At each vblank (from tex_dump_frame, before tdump.frame moves on).
+// At each vblank (from tex_dump_frame, before tdump.frame moves on): the
+// finished textures uploaded, then the vblank's cost logged.
 @(private)
 tpack_frame :: proc() {
-	if tpack.cost >= 2 * time.Millisecond {append(&tpack.hitches, Tpack_Hitch{tdump.frame, tpack.loads, tpack.cost})}
+	tpack_poll()
+	if tdump_ms(tpack.cost) >= 2 {append(&tpack.hitches, Tpack_Hitch{tdump.frame, tpack.loads, tpack.cost})}
 	if tpack.cost > tpack.worst {tpack.worst, tpack.worst_at = tpack.cost, tdump.frame}
 	tpack.cost, tpack.loads = 0, 0
 }
@@ -294,66 +324,97 @@ tpack_header_k :: proc(data: []u8, w, h: u32) -> (k: u32, ok: bool) {
 	return
 }
 
-// Texture e's replacement, at its first bind (t its texels in local memory):
-// offset and k, or TPACK_NONE / TPACK_FULL.
+// Texture e (texs entry at)'s replacement, at its first bind (t its texels
+// in local memory): TPACK_NONE, or TPACK_WAIT with its files handed to the
+// pack's threads (tpack_job), the game's texels standing until tpack_poll
+// uploads it.
 @(private)
-tpack_load :: proc(e: ^Tdump_Tex, t: ^Tex) -> (off, k: u32) {
+tpack_load :: proc(e: ^Tdump_Tex, at: int, t: ^Tex) -> u32 {
 	n, ok := &tpack.names[{e.image, e.clut}]
-	if !ok {return TPACK_NONE, 0}
-	t0 := time.tick_now()
-	defer {
-		tpack.cost += time.tick_since(t0)
-		tpack.loads += 1
-	}
+	if !ok {return TPACK_NONE}
 	if n.psm != e.psm || n.w != e.w || n.h != e.h {
 		// The image hash covers psm, w and h: a file renamed by hand.
 		tpack_skip(n.full != "" ? n.full : "(patches)", "names a texture of another psm or size")
-		return TPACK_NONE, 0
+		return TPACK_NONE
 	}
-	// Every file read, its size checked; the full file first.
+	t0 := tdump_now()
+	defer tpack.cost += tdump_now() - t0
+	context.allocator = tpack.alloc
+	j := new(Tpack_Job)
+	j.at, j.w, j.h, j.seq = at, e.w, e.h, tpack.sent
+	tpack.sent += 1
+	// The paths stay in tpack.names until quit.
+	j.srcs = make([]Tpack_Src, (n.full != "" ? 1 : 0) + len(n.patches))
+	i := 0
+	if n.full != "" {
+		j.srcs[0] = {n.full, {0, 0, e.w, e.h}}
+		i = 1
+	}
+	copy(j.srcs[i:], n.patches[:])
+	// Patches lie on the game's texels, read now: the threads read no
+	// local memory.
+	if len(n.patches) != 0 {
+		tdump_rgba(t)
+		j.game = slice.clone(tdump.rgba[:])
+	}
+	thread.pool_add_task(&tpack.pool, tpack.alloc, tpack_job, j)
+	tpack.waiting += 1
+	return TPACK_WAIT
+}
+
+// A texture's files to read and decode on one of the pack's threads, and
+// what that made: all levels in out, each 2^k times its texels a side, ok
+// false for none usable; skips, the files skipped and why. Only the thread
+// touches it until it is done.
+@(private)
+Tpack_Job :: struct {
+	at:    int, // its tdump.texs entry
+	seq:   int, // its number (tpack.sent)
+	w, h:  u32,
+	srcs:  []Tpack_Src, // the full file first, then the patches
+	game:  []u32, // the game's texels (RGBA, dump alpha) under patches, or nil
+	out:   []u32,
+	k:     u32,
+	ok:    bool,
+	skips: [dynamic]string,
+}
+
+// On a pack thread: read, check and decode job j's files and build its
+// levels. Every file is read and its size checked from its header before
+// any is decoded; the full file first.
+@(private)
+tpack_job :: proc(task: thread.Task) {
+	j := (^Tpack_Job)(task.data)
+	skip :: proc(j: ^Tpack_Job, path, why: string) {append(&j.skips, fmt.aprint(path, why))}
 	Got :: struct {
 		src:  Tpack_Src,
 		data: []u8,
 	}
-	got := make([dynamic]Got, context.temp_allocator)
-	defer for g in got {delete(g.data)}
+	got := make([dynamic]Got)
+	defer {
+		for g in got {delete(g.data)}
+		delete(got)
+	}
+	k: u32
 	have_k := false
-	srcs := make([dynamic]Tpack_Src, context.temp_allocator)
-	if n.full != "" {append(&srcs, Tpack_Src{n.full, {0, 0, e.w, e.h}})}
-	append(&srcs, ..n.patches[:])
-	for s in srcs {
+	for s in j.srcs {
 		data, err := os.read_entire_file_from_path(s.path, context.allocator)
 		if err != nil {
-			tpack_skip(s.path, "cannot be read")
+			skip(j, s.path, "cannot be read")
 			continue
 		}
 		fk, fok := tpack_header_k(data, s.rect[2], s.rect[3])
 		if !fok || (have_k && fk != k) {
-			tpack_skip(s.path, fok ? "is not at the scale of its texture's other files" : "is not a PNG 1, 2, 4 or 8 times its texture's size")
+			skip(j, s.path, fok ? "is not at the scale of its texture's other files" : "is not a PNG 1, 2, 4 or 8 times its texture's size")
 			delete(data)
 			continue
 		}
 		k, have_k = fk, true
 		append(&got, Got{s, data})
 	}
-	if len(got) == 0 {return TPACK_NONE, 0}
-	// All levels, each 2^k times its texels a side.
-	dims: [TPACK_LEVELS][2]u32
-	need: u32
-	for j in 0 ..< TPACK_LEVELS {
-		dims[j] = {max(e.w >> u32(j), 1) << k, max(e.h >> u32(j), 1) << k}
-		need += dims[j].x * dims[j].y
-	}
-	if tpack.cap - tpack.top < need {
-		if !tpack.full_logged {
-			fmt.eprintf("texture pack: no room left (PS_TEXTURE_PACK_MB=%d): %s and textures after it stay as the game has them\n", tpack.mb, got[0].src.path)
-			tpack.full_logged = true
-		}
-		tpack.full += 1
-		return TPACK_FULL, 0
-	}
+	if len(got) == 0 {return}
+	dims, need := tpack_levels(j.w, j.h, k)
 	out := make([]u32, need)
-	defer delete(out)
 	w0, h0 := dims[0].x, dims[0].y
 	base := out[:w0 * h0]
 	// Level 0: the game's texels, nearest-upscaled, under the files; a full
@@ -364,13 +425,12 @@ tpack_load :: proc(e: ^Tdump_Tex, t: ^Tex) -> (off, k: u32) {
 		defer if px != nil {delete(px)}
 		r := g.src.rect
 		if !dok || pw != r[2] << k || ph != r[3] << k {
-			tpack_skip(g.src.path, "does not decode to an 8-bit RGB or RGBA image of its size")
+			skip(j, g.src.path, "does not decode to an 8-bit RGB or RGBA image of its size")
 			continue
 		}
 		if empty && pw * ph != w0 * h0 {
-			tdump_rgba(t)
 			for y in 0 ..< h0 {
-				for x in 0 ..< w0 {base[y * w0 + x] = tdump.rgba[(y >> k) * e.w + (x >> k)]}
+				for x in 0 ..< w0 {base[y * w0 + x] = j.game[(y >> k) * j.w + (x >> k)]}
 			}
 		}
 		empty = false
@@ -378,14 +438,17 @@ tpack_load :: proc(e: ^Tdump_Tex, t: ^Tex) -> (off, k: u32) {
 			copy(base[((r[1] << k) + y) * w0 + (r[0] << k):][:pw], px[y * pw:][:pw])
 		}
 	}
-	if empty {return TPACK_NONE, 0}
+	if empty {
+		delete(out)
+		return
+	}
 	for &c in base {c = c & 0xffffff | tex_pack_alpha_in(c >> 24) << 24}
 	// Levels 1 on: each the mean of the 2x2 (or 2x1, 1x2) texels of the
 	// level above.
 	at: u32
-	for j in 1 ..< TPACK_LEVELS {
-		sw, sh := dims[j - 1].x, dims[j - 1].y
-		dw, dh := dims[j].x, dims[j].y
+	for l in 1 ..< TPACK_LEVELS {
+		sw, sh := dims[l - 1].x, dims[l - 1].y
+		dw, dh := dims[l].x, dims[l].y
 		src := out[at:][:sw * sh]
 		at += sw * sh
 		dst := out[at:][:dw * dh]
@@ -405,11 +468,74 @@ tpack_load :: proc(e: ^Tdump_Tex, t: ^Tex) -> (off, k: u32) {
 			}
 		}
 	}
-	off = tpack.top
-	tpack.top += need
-	tpack_upload(off, out)
-	tpack.loaded += 1
-	return off, k
+	j.out, j.k, j.ok = out, k, true
+}
+
+// The size of each level of a w x h texture at 2^k times its texels a
+// side, and of all of them, in words.
+@(private)
+tpack_levels :: proc(w, h, k: u32) -> (dims: [TPACK_LEVELS][2]u32, need: u32) {
+	for l in 0 ..< TPACK_LEVELS {
+		dims[l] = {max(w >> u32(l), 1) << k, max(h >> u32(l), 1) << k}
+		need += dims[l].x * dims[l].y
+	}
+	return
+}
+
+// At each vblank: upload the textures the pack's threads have finished, in
+// the order they were handed out, and point their entries at them
+// (TPACK_NONE for none usable, TPACK_FULL for no room). The next draw state
+// looks its texture up again.
+@(private)
+tpack_poll :: proc() {
+	if tpack.waiting == 0 {return}
+	t0 := tdump_now()
+	defer tpack.cost += tdump_now() - t0
+	context.allocator = tpack.alloc
+	for {
+		task := thread.pool_pop_done(&tpack.pool) or_break
+		append(&tpack.done, (^Tpack_Job)(task.data))
+	}
+	for {
+		next := -1
+		for d, i in tpack.done {
+			if d.seq == tpack.placed {next = i}
+		}
+		if next < 0 {break}
+		j := tpack.done[next]
+		unordered_remove(&tpack.done, next)
+		tpack.placed += 1
+		tpack.waiting -= 1
+		for s in j.skips {
+			fmt.eprintln("texture pack: skipped", s)
+			tpack.skipped += 1
+			delete(s)
+		}
+		e := &tdump.texs[j.at]
+		e.pack, e.shift = TPACK_NONE, 0
+		if j.ok {
+			if tpack.cap - tpack.top < u32(len(j.out)) {
+				if !tpack.full_logged {
+					fmt.eprintf("texture pack: no room left (PS_TEXTURE_PACK_MB=%d): %s and textures after it stay as the game has them\n", tpack.mb, j.srcs[0].path)
+					tpack.full_logged = true
+				}
+				tpack.full += 1
+				e.pack = TPACK_FULL
+			} else {
+				e.pack, e.shift = tpack.top, j.k
+				tpack.top += u32(len(j.out))
+				tpack_upload(e.pack, j.out)
+				tpack.loaded += 1
+				tpack.loads += 1
+			}
+		}
+		delete(j.skips)
+		delete(j.srcs)
+		delete(j.game)
+		delete(j.out)
+		free(j)
+		hw.state_ok = false
+	}
 }
 
 // A PNG's pixels as RGBA words (R in the low byte), or false: only 8-bit

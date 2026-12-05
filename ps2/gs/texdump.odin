@@ -76,7 +76,8 @@ Tdump_Tex :: struct {
 	new:          bool,
 	done:         bool, // the dump has written it or found its file
 	// The pack's replacement: its offset in tpack.buf, or 0 until its first
-	// bind looks, TPACK_NONE for none, TPACK_FULL for one with no room; and
+	// bind looks, TPACK_WAIT while its files decode, TPACK_NONE for none,
+	// TPACK_FULL for one with no room; and
 	// k of its 2^k scale.
 	pack, shift:  u32,
 }
@@ -558,8 +559,12 @@ tdump_found :: proc(at: int, t: ^Tex, window: bool) -> (off, k: u32) {
 	}
 	if write {tdump_write(e, t)}
 	if !tex_pack_on {return}
-	if load {e.pack, e.shift = tpack_load(e, t)}
+	if load {e.pack = tpack_load(e, at, t)}
 	if e.pack == TPACK_FULL {tpack.full_binds += 1}
+	if e.pack == TPACK_WAIT {
+		tpack.wait_binds += 1
+		tpack.wait_last = tdump.frame
+	}
 	if e.pack < TPACK_FIRST {return}
 	return e.pack, e.shift
 }
