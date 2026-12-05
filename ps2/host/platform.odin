@@ -131,6 +131,14 @@ platform_init :: proc(title: cstring) -> bool {
 	core.snap_add(&frame)
 	core.snap_add(&next_shot)
 	core.snap_add(&vblank)
+	// next_shot indexes this run's SHOT list, which a state file's run may
+	// not share: from a file, the first shot not yet due (vblank is the one
+	// state_keys_frame loads at, its shots still to come).
+	append(&core.snap_hooks, core.Snap_Hook{save = proc(_: int) {}, load = proc(id: int) {
+		if id != core.STATE_HOOK_ID {return}
+		next_shot = 0
+		for next_shot < len(shots) && shots[next_shot] < vblank {next_shot += 1}
+	}})
 	// Headless runs take input from PRESS only, so they replay exactly, and
 	// open no audio device (a runner may have none).
 	subsystems := sdl.InitFlags{.VIDEO, .AUDIO, .GAMECONTROLLER}

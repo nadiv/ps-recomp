@@ -1934,4 +1934,14 @@ vu_snap :: proc() {
 	core.snap_add(&vu1_kick_addr)
 	core.snap_add(&vu1_kick_cycle)
 	core.snap_add(&vu1_kick_dropped)
+	// A state file's generations were handed out by the process that saved
+	// it, so they may name generations this one already used for other
+	// micro memory, and a pick cached under one would be taken for the
+	// loaded programs: both take new ones. A snapshot's came from this
+	// process and keep their picks.
+	append(&core.snap_hooks, core.Snap_Hook{save = proc(_: int) {}, load = proc(id: int) {
+		if id != core.STATE_HOOK_ID {return}
+		vu0_micro_touch()
+		vu1_micro_touch()
+	}})
 }
