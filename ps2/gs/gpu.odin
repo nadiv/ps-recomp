@@ -994,8 +994,10 @@ hw_snap :: proc(spans: [][2]u32) {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	}
 	// Runs of stale pages, first page and count; a run never wraps. A page
-	// in two spans is copied once: the first marks it current.
-	runs: [PAGES][2]u32
+	// in two spans is copied once: the first marks it current. Only
+	// runs[:nr] is read, each written first, so the 4 KiB is not cleared
+	// (most calls find no page and copy nothing).
+	runs: [PAGES][2]u32 = ---
 	nr := 0
 	for span in spans {
 		for i in 0 ..< span[1] {
