@@ -374,6 +374,7 @@ ipu_done :: proc() {
 @(private)
 ipu_exec :: proc() {
 	v := ipu_run.cmd
+	if (v >> 28) - 1 < 4 {mem.ipu_decode_left = mem.IPU_DECODE_VBLANKS} // IDEC, BDEC, VDEC, FDEC: the texture dump's window
 	switch v >> 28 {
 	case 1: // IDEC
 		ipu_idec(v)

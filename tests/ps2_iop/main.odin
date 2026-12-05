@@ -123,7 +123,10 @@
 // restored, the markers' other cases; copy, erase, fill; an unknown
 // command, one row. The image made at the first write, each changed block
 // in place; nothing with host writes off. A save state restores the card,
-// not the image; a rollback rewind writes the image back. A new card:
+// not the image; after it the card is not the image's, so a write goes to a
+// side copy, a whole image, the image's bytes unchanged; a save state whose
+// card is the image's sends writes to the image again. A rollback rewind
+// writes the image back. A new card:
 // until 13 acknowledges it, 2, a stale push, no 0x2080, seq not counted;
 // then commands taken. Images read in at init, one of
 // the wrong size refused and kept.
@@ -8145,7 +8148,7 @@ test_card_dirty :: proc() {
 }
 
 mc2_snap: core.Snapshot
-mc2_loaded, mc2_rb_loaded, mc2_rb2_loaded: bool // not emulated state
+mc2_loaded, mc2_rb_loaded, mc2_rb2_loaded, mc2_side_loaded: bool // not emulated state
 
 Mc2_P :: struct {
 	start, count, size, ppb, total, bk1, bk2, src, dst, ecc: i32,
@@ -8370,6 +8373,23 @@ test_mc2 :: proc() {
 		core.snap_yield()
 	}
 	check(slice.equal(mc2_block(0, 5)[:512], pat[:]) && slice.equal(mc2_image(path0, 5)[:512], ab[:]), "mc2 snapshot: block 5 the old bytes; a save state leaves the image")
+	user, _ := os.read_entire_file(path0, context.temp_allocator)
+	side := strings.clone(iop.mcraw_path(0), context.temp_allocator)
+	check(strings.has_prefix(side, strings.concatenate({path0, ".state-"}, context.temp_allocator)), "mc2 side: the save state's card is not the image's, a side path")
+	check(mc2_cmd(buf[:], 0, 2, mc2_pages(9 * 16, 1), ab[:]) == 1, "mc2 side: block 9 written after the load")
+	now, _ := os.read_entire_file(path0, context.temp_allocator)
+	check(user != nil && slice.equal(now, user), "mc2 side: the image's bytes unchanged")
+	check(slice.equal(mc2_image(side, 9)[:512], ab[:]) && slice.equal(mc2_image(side, 5), mc2_block(0, 5)), "mc2 side: the side copy a whole image, block 9 written, block 5 the card's")
+	check(os.rename(side, path0) == nil, "mc2 side: the side copy taken as the image")
+	mc2_snap.id = 0
+	core.snap_op, core.snap_target = .Save, &mc2_snap
+	core.snap_yield()
+	if !mc2_side_loaded {
+		mc2_side_loaded = true
+		core.snap_op, core.snap_target = .Load, &mc2_snap
+		core.snap_yield()
+	}
+	check(iop.mcraw_path(0) == path0, "mc2 side: a save state whose card is the image's, writes to the image")
 	mc2_snap.id = core.RB_HOOK_ID
 	core.snap_op, core.snap_target = .Save, &mc2_snap
 	core.snap_yield()

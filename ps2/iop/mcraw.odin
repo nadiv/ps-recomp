@@ -19,7 +19,12 @@
 // and at exit (one write per block, then one sync), so no fsync lands on a
 // command. A write that fails keeps its blocks pending for the next flush,
 // logged once until one succeeds. Changes are also kept in Card_Dirty for
-// rollback. Under FLAT and on wasi the image goes
+// rollback.
+//
+// A save state's card is the guest's, not the user's: after one whose card
+// is not the image's, the port's writes go to a side copy,
+// memcard<N>.ps2.state-<vblank> (a whole image, made at the first flush),
+// never to the image, until a save state whose card is the image's again. Under FLAT and on wasi the image goes
 // through the same core:os calls; web/wasi.js keeps it in the page's memory,
 // lost when the page goes, as mcserv's directories are.
 package ps2_iop
@@ -40,7 +45,7 @@ Mcraw_Block :: [MCRAW_BLOCK]u8
 
 Mcraw_Card :: struct {
 	present: bool,
-	blocks:  [MCRAW_BLOCKS]^Mcraw_Block, // nil: erased
+	blocks:  [MCRAW_BLOCKS]^Mcraw_Block `snap:"own"`, // nil: erased
 }
 
 mcraw: [MCRAW_PORTS]Mcraw_Card
@@ -55,6 +60,9 @@ mcraw_any_pending: [MCRAW_PORTS]bool
 mcraw_failed: [MCRAW_PORTS]bool
 @(private = "file")
 mcraw_dirty: [MCRAW_PORTS]Card_Dirty(u32)
+// The side copy's suffix, "" for the image itself (host allocator).
+@(private = "file")
+mcraw_side: [MCRAW_PORTS]string
 
 mcraw_snap :: proc() {core.snap_add(&mcraw)}
 
@@ -68,6 +76,7 @@ mcraw_init :: proc() {
 		mcraw_pending[port] = {}
 		mcraw_any_pending[port] = false
 		mcraw_failed[port] = false
+		mcraw_side_set(port, "")
 		mcraw_load(port)
 	}
 	if !mcraw_hooked {
@@ -80,9 +89,39 @@ mcraw_init :: proc() {
 @(private = "file")
 mcraw_hooked: bool
 
-// The host path of port `port`'s image.
+// The host path of port `port`'s image, or of its side copy after a save
+// state whose card is not the image's.
 mcraw_path :: proc(port: int) -> string {
-	return fmt.tprintf("%s/memcard%d.ps2", mc_host_root(), port)
+	return fmt.tprintf("%s/memcard%d.ps2%s", mc_host_root(), port, mcraw_side[port])
+}
+
+@(private = "file")
+mcraw_side_set :: proc(port: int, side: string) {
+	delete(mcraw_side[port], core.host_allocator)
+	mcraw_side[port] = side
+}
+
+// Whether port `port`'s card is what its image holds (no image: a blank
+// card in port 0, none in port 1).
+@(private = "file")
+mcraw_same_as_image :: proc(port: int) -> bool {
+	c := &mcraw[port]
+	path := mcraw_path(port)
+	if !os.exists(path) {
+		if c.present != (port == 0) {return false}
+		for b in c.blocks {if b != nil {return false}}
+		return true
+	}
+	data, err := os.read_entire_file(path, core.host_allocator)
+	defer delete(data, core.host_allocator)
+	if err != nil || len(data) != MCRAW_SIZE {return !c.present}
+	if !c.present {return false}
+	for b in 0 ..< MCRAW_BLOCKS {
+		src := data[b * MCRAW_BLOCK:][:MCRAW_BLOCK]
+		same := mcraw_erased(src) if c.blocks[b] == nil else string(src) == string(c.blocks[b][:])
+		if !same {return false}
+	}
+	return true
 }
 
 // Whether port `port` has a card.
@@ -244,12 +283,20 @@ mcraw_committed :: proc(id: int) {
 
 // After a snapshot is restored. A rollback: each block changed within reach
 // of a rewind is pending, to be rewritten from the restored card at the next
-// flush. A save state: leave the image alone, as mcserv does.
+// flush. A save state: leave the image alone, as mcserv does, and send the
+// port's writes to a side copy if the card is not the image's.
 @(private = "file")
 mcraw_rewound :: proc(id: int) {
 	for port in 0 ..< MCRAW_PORTS {
 		mcraw_pending[port] = {}
 		mcraw_any_pending[port] = false
+		if id < core.RB_HOOK_ID && !core.host_writes_off {
+			mcraw_side_set(port, "")
+			if !mcraw_same_as_image(port) {
+				mcraw_side_set(port, card_side_suffix(mcraw_path(port)))
+				fmt.eprintfln("mc2: the save state's card %d is not its image; its writes go to %s", port, mcraw_path(port))
+			}
+		}
 		for b in card_dirty_rewound(&mcraw_dirty[port], id) {
 			mcraw_pending[port][b] = true
 			mcraw_any_pending[port] = true

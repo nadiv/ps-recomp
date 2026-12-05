@@ -82,8 +82,9 @@ Vu :: struct {
 	fbrst:  u32,
 	tpc:    u32,
 	cmsar:  u32,
-	mem:    []u8,
-	micro:  []u8,
+	// Set at init to the vu*_mem and vu*_micro globals, saved apart.
+	mem:    []u8 `snap:"keep"`,
+	micro:  []u8 `snap:"keep"`,
 }
 
 vu0, vu1: Vu

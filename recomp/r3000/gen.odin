@@ -124,7 +124,6 @@ load_overlays :: proc(o: mips.Options) -> []Overlay {
 
 generate :: proc(o: mips.Options) {
 	p: Program
-	p.exe = mips.load_psx_exe(o)
 	p.out = mips.option_or(o, "out", "")
 	p.runtime = mips.option_or(o, "runtime", "ps:psx")
 	p.cycles = mips.parse_int(mips.option_or(o, "cycles_per_insn", fmt.tprint(CYCLES_PER_INSN)))
@@ -137,39 +136,7 @@ generate :: proc(o: mips.Options) {
 		p.code = new(native.Asm)
 		p.code^ = native_asm(arch)
 	}
-	p.overlays = load_overlays(o)
-	if path := mips.option_or(o, "funcs", ""); path != "" {
-		t := mips.load_table(path, "space", "entry")
-		for r in t.rows {
-			space := mips.cell(t, r, "space")
-			list := p.listed[space]
-			append(&list, mips.parse_hex(mips.cell(t, r, "entry")))
-			p.listed[space] = list
-		}
-	}
-	if path := mips.option_or(o, "patches", ""); path != "" {
-		t := mips.load_table(path, "at", "cond", "target")
-		patches: [dynamic]Patch
-		for r in t.rows {
-			at, target := mips.parse_hex(mips.cell(t, r, "at")), mips.parse_hex(mips.cell(t, r, "target"))
-			append(&patches, Patch{at, mips.cell(t, r, "cond"), target})
-		}
-		p.patches = patches[:]
-	}
-	code_lo, code_hi := mips.image_range(p.exe)
-	if s := mips.option_or(o, "code_lo", ""); s != "" {
-		code_lo, code_hi = mips.parse_hex(s), mips.parse_hex(mips.option(o, "code_hi"))
-	}
-	// References into any module's code: data words and lui pairs anywhere.
-	lo, hi := code_lo, code_hi
-	for ov in p.overlays {
-		a, b := mips.image_range(ov.img)
-		lo, hi = min(lo, a), max(hi, b)
-	}
-	program_refs(&p.refs, p.exe, lo, hi)
-	for ov in p.overlays {
-		program_refs(&p.refs, ov.img, lo, hi)
-	}
+	code_lo, code_hi, lo, hi := program_load(&p, o)
 	package_insns := mips.parse_int(mips.option_or(o, "package_insns", fmt.tprint(PACKAGE_INSNS)))
 	mods := make([][]^Func, 1 + len(p.overlays))
 	mods[0] = exe_funcs(&p, code_lo, code_hi)
@@ -228,6 +195,55 @@ generate :: proc(o: mips.Options) {
 		}
 		fmt.printfln("native: %d bytes", size)
 	}
+}
+
+// The executable functions as generate finds them, for recomp --asm.
+exe_discover :: proc(o: mips.Options) -> (img: mips.Image, funcs: []^Func) {
+	p: Program
+	code_lo, code_hi, _, _ := program_load(&p, o)
+	return p.exe, exe_funcs(&p, code_lo, code_hi)
+}
+
+// The executable, overlays, listed entries and patches the options name into
+// p, and every module's references into code; the executable's code range
+// and the span of every module's.
+@(private = "file")
+program_load :: proc(p: ^Program, o: mips.Options) -> (code_lo, code_hi, lo, hi: u32) {
+	p.exe = mips.load_psx_exe(o)
+	p.overlays = load_overlays(o)
+	if path := mips.option_or(o, "funcs", ""); path != "" {
+		t := mips.load_table(path, "space", "entry")
+		for r in t.rows {
+			space := mips.cell(t, r, "space")
+			list := p.listed[space]
+			append(&list, mips.parse_hex(mips.cell(t, r, "entry")))
+			p.listed[space] = list
+		}
+	}
+	if path := mips.option_or(o, "patches", ""); path != "" {
+		t := mips.load_table(path, "at", "cond", "target")
+		patches: [dynamic]Patch
+		for r in t.rows {
+			at, target := mips.parse_hex(mips.cell(t, r, "at")), mips.parse_hex(mips.cell(t, r, "target"))
+			append(&patches, Patch{at, mips.cell(t, r, "cond"), target})
+		}
+		p.patches = patches[:]
+	}
+	code_lo, code_hi = mips.image_range(p.exe)
+	if s := mips.option_or(o, "code_lo", ""); s != "" {
+		code_lo, code_hi = mips.parse_hex(s), mips.parse_hex(mips.option(o, "code_hi"))
+	}
+	// References into any module's code: data words and lui pairs anywhere.
+	lo, hi = code_lo, code_hi
+	for ov in p.overlays {
+		a, b := mips.image_range(ov.img)
+		lo, hi = min(lo, a), max(hi, b)
+	}
+	program_refs(&p.refs, p.exe, lo, hi)
+	for ov in p.overlays {
+		program_refs(&p.refs, ov.img, lo, hi)
+	}
+	return code_lo, code_hi, lo, hi
 }
 
 @(private = "file")

@@ -85,6 +85,7 @@ PRESS_FRAMES :: 6
 // Open the window (titled title) or set up a headless run, and take over the
 // vblank. Returns false, after saying why, when the host cannot run.
 platform_init :: proc(title: cstring) -> bool {
+	core.state_serial = string(title) // the disc serial (or name) a state file must match
 	// Map Switch-style pads by position (south face button = cross), not label.
 	sdl.SetHint(sdl.HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0")
 	sdl.SetHint(sdl.HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1")
@@ -113,6 +114,12 @@ platform_init :: proc(title: cstring) -> bool {
 	if v, ok := core.env_lookup("SNAPTEST"); ok {
 		a, _, b := strings.partition(v, ",")
 		snaptest = {strconv.parse_int(a) or_else 0, strconv.parse_int(b) or_else 0}
+	}
+	if v, ok := core.env_lookup("STATE"); ok {
+		a, _, rest := strings.partition(v, ",")
+		b, _, path := strings.partition(rest, ",")
+		statetest = {strconv.parse_int(a) or_else 0, strconv.parse_int(b) or_else 0}
+		core.state_path = strings.clone(path) // env strings last one vblank
 	}
 	if v, ok := core.env_lookup("RBTEST"); ok {
 		for f, i in strings.split(v, ",", context.temp_allocator) {
@@ -174,7 +181,13 @@ platform_init :: proc(title: cstring) -> bool {
 		}
 	}
 	gs.snap_regions(core.snap_add_bytes)
-	if hw {append(&core.snap_hooks, core.Snap_Hook{gs.hw_snap_save, gs.hw_snap_load})}
+	core.state_scale = hw ? scale : 1
+	if hw {append(&core.snap_hooks, core.Snap_Hook{gs.hw_snap_save, gs.hw_snap_load, gs.hw_state_put, gs.hw_state_get})}
+	// PS_TEXTURE_DUMP=<dir>: write the textures draws sample (gs/texdump.odin).
+	if dir := core.env("TEXTURE_DUMP"); dir != "" && !gs.tex_dump_init(dir) {return false}
+	// PS_TEXTURE_PACK=<dir>: replace them with PNGs named as the dump names
+	// them (gs/texpack.odin).
+	if dir := core.env("TEXTURE_PACK"); dir != "" && !gs.tex_pack_init(dir) {return false}
 	// Also loads community mappings for pads SDL does not know
 	// (gamecontrollerdb.txt).
 	core.input_init(false)
@@ -186,7 +199,7 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	if !net_init() {return false}
 	// Snapshot and rollback runs draw every frame (gs.replays).
-	gs.replays = snaptest != {} || rbtest[1] > 0 || net_on
+	gs.replays = snaptest != {} || statetest != {} || rbtest[1] > 0 || net_on
 	gs.state.write = gs.write
 	gs.state.transfer = gs.transfer
 	// The boot chains Boot.vblank after this (ps2/boot.odin): set here
@@ -239,6 +252,7 @@ quit :: proc(code: int) -> ! {
 	cpu.unmapped_print()
 	cpu.learned_print()
 	mem.mod_print()
+	gs.tex_dump_print()
 	cpu.flat_print()
 	core.learn_report()
 	core.compat_report()
@@ -251,6 +265,7 @@ vblank_frame :: proc() {
 	// with every DMA transfer gathered into it.
 	free_all(context.temp_allocator)
 	vblank += 1
+	if gs.tex_hook_on {gs.tex_dump_frame()}
 	ev: sdl.Event
 	for sdl.PollEvent(&ev) {
 		if ev.type == .QUIT {quit(0)}
@@ -301,6 +316,7 @@ vblank_frame :: proc() {
 		if stats || core.gamedata.on {stats_frame()}
 		core.input_script_frame(u64(frame), mem.ram)
 		snaptest_frame()
+		if statetest != {} {statetest_frame()}
 		if rbtest[1] > 0 {rbtest_frame()}
 		if stats && frame % STATS_FRAMES == 0 {print_stats()}
 		if frame % STATS_FRAMES == 0 {vu.vu_stats_window(frame)}
@@ -329,7 +345,8 @@ vblank_frame :: proc() {
 		next_shot += 1
 		// A headless run without FRAMES is done once its last shot is
 		// taken; with FRAMES it runs on to FRAMES.
-		if core.headless && core.frames == 0 && next_shot == len(shots) && (snaptest[1] == 0 || snaptest_loaded) {
+		if core.headless && core.frames == 0 && next_shot == len(shots) && (snaptest[1] == 0 || snaptest_loaded) &&
+		   (statetest[1] == 0 || statetest_loaded) {
 			// A netplay peer may still need this host's input to get here.
 			if !net_on {quit(0)}
 			if quit_at == 0 {quit_at = vblank + NET_LINGER}
@@ -539,6 +556,26 @@ snaptest_frame :: proc() {
 	if op != .None {
 		core.snap_op, core.snap_target = op, &snaptest_snap
 		snaptest_t = time.tick_now()
+	}
+}
+
+// STATE=<save>,<load>,<path>: write a state file to <path> at presented
+// frame <save>, and load it once at frame <load>, in this process (the file
+// holds state only the process that wrote it can load). The frames after
+// the load must match a plain run's, as SNAPTEST's do.
+@(private)
+statetest: [2]int
+@(private)
+statetest_loaded: bool
+
+@(private)
+statetest_frame :: proc() {
+	op: core.Snap_Op
+	if frame == statetest[0] && !statetest_loaded {op = .State_Save}
+	if frame == statetest[1] && !statetest_loaded {op = .State_Load; statetest_loaded = true}
+	if op != .None {
+		core.snap_op = op
+		core.state_frame = u64(frame)
 	}
 }
 

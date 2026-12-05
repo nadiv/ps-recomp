@@ -43,6 +43,8 @@ Snap_Op :: enum {
 	Load,
 	Commit, // rollback: record this frame
 	Rewind, // rollback: go back rb_back frames
+	State_Save, // write a state file to state_path (state_file.odin)
+	State_Load, // load the state file at state_path
 }
 
 // Set by the host at a frame boundary: the operation done (at the
@@ -64,8 +66,15 @@ snap_quiet :: proc() {
 	for q in snap_quiesce {q()}
 }
 
+// save and load take the snapshot's id (RB_HOOK_ID and up for rollback
+// records). A hook whose GPU-side state a state file carries has put and
+// get: a state file's save appends that state to the file in place of
+// save, and its load reads it back from pos in place of load. A hook
+// without them gets save and load with STATE_HOOK_ID (state_file.odin).
 Snap_Hook :: struct {
 	save, load: proc(id: int),
+	put:        proc(d: ^[dynamic]u8),
+	get:        proc(d: []u8, pos: ^int),
 }
 
 // The allocator in use before snap_init: snapshot buffers and other host
@@ -75,9 +84,24 @@ host_allocator: runtime.Allocator
 @(private)
 snap_regions: [dynamic][]u8
 
-// Memory from snap_area.
+// Per snap_regions entry: its name, its type (a region of bytes: the type
+// of its elements, or nil for bytes), and whether it is plain (holds no host
+// pointer, so a state file carries it as bytes).
+@(private)
+Snap_Region_Info :: struct {
+	name:  string,
+	ti:    ^runtime.Type_Info,
+	plain: bool,
+	own:   bool, // snap_add_own: a state file encodes it as "own"
+}
+@(private)
+snap_region_info: [dynamic]Snap_Region_Info
+
+// Memory from snap_area, and the name of each.
 @(private)
 snap_areas: [dynamic][]u8
+@(private)
+snap_area_names: [dynamic]string
 
 // FLAT: the console's check, set at init, that no host frame above
 // snap_yield keeps state a snapshot would miss (a guest call the host made).
@@ -96,20 +120,86 @@ emu_heap: mem.Buddy_Allocator
 @(private)
 emu_heap_mem: []u8
 
-// Register a global as emulated state.
-snap_add :: proc(p: ^$T) {
+// With PS_STATE_CENSUS=1: the call site of each live heap allocation (host
+// memory), so a state census can name what no encoded region reaches.
+@(private)
+heap_sites: map[rawptr]runtime.Source_Code_Location
+@(private)
+heap_sites_on: bool
+
+// Register a global as emulated state, named for state files by the
+// caller's file and expression.
+snap_add :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
 	append(&snap_regions, mem.ptr_to_bytes(p))
+	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), type_plain(type_info_of(T)), false})
 }
 
-snap_add_bytes :: proc(b: []u8) {
+// snap_add of a global whose pointers own their objects, as a struct
+// field tagged `snap:"own"` (state_codec.odin): a table of pointers.
+snap_add_own :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
+	append(&snap_regions, mem.ptr_to_bytes(p))
+	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), false, true})
+}
+
+// Register bytes of emulated state, elements of type elem when it is given
+// (for a state file's layout check and encoding). Bytes holding a host
+// pointer must be one value of type elem, which a state file encodes.
+snap_add_bytes :: proc(b: []u8, name: string, elem: ^runtime.Type_Info = nil) {
+	plain := elem == nil || type_plain(elem)
+	assert(elem == nil || (plain ? len(b) % elem.size == 0 : len(b) == elem.size), "snap_add_bytes: bytes are not of type elem")
 	append(&snap_regions, b)
+	append(&snap_region_info, Snap_Region_Info{name, elem, plain, false})
 }
 
 // Map `n` bytes (a multiple of the page size) of zeroed emulated memory.
-snap_area :: proc(n: int) -> []u8 {
+snap_area :: proc(n: int, name: string) -> []u8 {
 	b := snap_map(n)
 	append(&snap_areas, b)
+	append(&snap_area_names, name)
 	return b
+}
+
+// "<dir>/<file>:<expr>" of a registration, so regions of the same
+// expression in two packages differ.
+@(private = "file")
+snap_name :: proc(loc: runtime.Source_Code_Location, expr: string) -> string {
+	path := loc.file_path
+	cut := 0
+	for slashes, i := 0, len(path) - 1; i >= 0 && slashes < 2; i -= 1 {
+		if path[i] == '/' || path[i] == '\\' {
+			slashes += 1
+			cut = i + 1
+		}
+	}
+	// Never the emulated heap: a name there would be saved state.
+	a := host_allocator if host_allocator.procedure != nil else context.allocator
+	return fmt.aprintf("%s:%s", path[cut:], expr, allocator = a)
+}
+
+// Whether a value of the type holds nothing that names host memory: no
+// pointer, slice, container, string, procedure, any or typeid at any depth.
+type_plain :: proc(ti: ^runtime.Type_Info) -> bool {
+	#partial switch v in runtime.type_info_base(ti).variant {
+	case runtime.Type_Info_Pointer, runtime.Type_Info_Multi_Pointer, runtime.Type_Info_Slice,
+	     runtime.Type_Info_Dynamic_Array, runtime.Type_Info_Map, runtime.Type_Info_String,
+	     runtime.Type_Info_Procedure, runtime.Type_Info_Any, runtime.Type_Info_Type_Id,
+	     runtime.Type_Info_Soa_Pointer:
+		return false
+	case runtime.Type_Info_Struct:
+		for i in 0 ..< int(v.field_count) {
+			if !type_plain(v.types[i]) {return false}
+		}
+	case runtime.Type_Info_Union:
+		for t in v.variants {
+			if !type_plain(t) {return false}
+		}
+	case runtime.Type_Info_Array: return type_plain(v.elem)
+	case runtime.Type_Info_Enumerated_Array: return type_plain(v.elem)
+	case runtime.Type_Info_Simd_Vector: return type_plain(v.elem)
+	case runtime.Type_Info_Matrix: return type_plain(v.elem)
+	case runtime.Type_Info_Fixed_Capacity_Dynamic_Array: return type_plain(v.elem)
+	}
+	return true
 }
 
 // Reserve the emulated heap, `heap` bytes (a power of two). Rollback scans
@@ -122,6 +212,7 @@ snap_init :: proc(heap: int) {
 	host_allocator = context.allocator
 	emu_heap_mem = snap_map(heap)
 	mem.buddy_allocator_init(&emu_heap, emu_heap_mem, 64) // maps want cache-line alignment
+	heap_sites_on = env("STATE_CENSUS") == "1"
 	when !FLAT {
 		snap_add(&snap_resume)
 		snap_add(&co_stack_owner)
@@ -149,6 +240,7 @@ emu_alloc :: proc(
 	runtime.Allocator_Error,
 ) {
 	b, err := mem.buddy_allocator_proc(data, mode, size, alignment, old, old_size, loc)
+	if heap_sites_on && err == nil {heap_site_note(mode, raw_data(b), old, loc)}
 	if err == .Out_Of_Memory {
 		used := 0
 		for k := emu_heap.head; k < emu_heap.tail; k = mem.buddy_block_next(k) {
@@ -158,6 +250,19 @@ emu_alloc :: proc(
 		panic("snapshot heap full")
 	}
 	return b, err
+}
+
+@(private = "file")
+heap_site_note :: proc(mode: runtime.Allocator_Mode, p, old: rawptr, loc: runtime.Source_Code_Location) {
+	context.allocator = host_allocator
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed: heap_sites[p] = loc
+	case .Resize, .Resize_Non_Zeroed:
+		delete_key(&heap_sites, old)
+		if p != nil {heap_sites[p] = loc}
+	case .Free: delete_key(&heap_sites, old)
+	case .Free_All: clear(&heap_sites)
+	}
 }
 
 when !FLAT {
@@ -198,6 +303,8 @@ snap_serve :: proc() {
 	case .Load: snap_load(snap_target)
 	case .Commit: rb_commit()
 	case .Rewind: rb_rewind(rb_back)
+	case .State_Save: state_save(state_path)
+	case .State_Load: state_load(state_path)
 	}
 	snap_op = .None
 }
@@ -222,12 +329,7 @@ snap_save :: proc(s: ^Snapshot) {
 	append(&s.data, SNAP_FLAT)
 	put_regions(&s.data)
 	for a in snap_areas {append(&s.data, ..a)}
-	// Heap blocks in address order: whole used blocks, free ones' headers.
-	h := &emu_heap
-	for b := h.head; b < h.tail; b = mem.buddy_block_next(b) {
-		n := b.is_free ? size_of(mem.Buddy_Block) : int(b.size)
-		append(&s.data, ..([^]u8)(b)[:n])
-	}
+	put_heap(&s.data)
 	when !FLAT {co_stacks_put(&s.data)}
 	for h in snap_hooks {h.save(s.id)}
 }
@@ -242,12 +344,7 @@ snap_load :: proc(s: ^Snapshot) {
 	pos := 1
 	take_regions(s.data[:], &pos)
 	for a in snap_areas {copy(a, take(s.data[:], &pos, len(a)))}
-	h := &emu_heap
-	for b := h.head; b < h.tail; b = mem.buddy_block_next(b) {
-		hdr := take(s.data[:], &pos, size_of(mem.Buddy_Block))
-		copy(([^]u8)(b)[:len(hdr)], hdr)
-		if !b.is_free {copy(([^]u8)(b)[len(hdr):b.size], take(s.data[:], &pos, int(b.size) - len(hdr)))}
-	}
+	take_heap(s.data[:], &pos)
 	when !FLAT {co_stacks_take(s.data[:], &pos)}
 	assert(pos == len(s.data), "snapshot: size mismatch")
 	// The frames rollback holds belong to the run before the load. Netplay
@@ -265,4 +362,26 @@ put_regions :: proc(d: ^[dynamic]u8) {
 @(private)
 take_regions :: proc(d: []u8, pos: ^int) {
 	for r in snap_regions {copy(r, take(d, pos, len(r)))}
+}
+
+// Heap blocks in address order: whole used blocks, free ones' headers.
+@(private)
+put_heap :: proc(d: ^[dynamic]u8) {
+	h := &emu_heap
+	for b := h.head; b < h.tail; b = mem.buddy_block_next(b) {
+		n := b.is_free ? size_of(mem.Buddy_Block) : int(b.size)
+		append(d, ..([^]u8)(b)[:n])
+	}
+}
+
+// Each header is restored before its block is read, so the walk follows
+// the saved layout.
+@(private)
+take_heap :: proc(d: []u8, pos: ^int) {
+	h := &emu_heap
+	for b := h.head; b < h.tail; b = mem.buddy_block_next(b) {
+		hdr := take(d, pos, size_of(mem.Buddy_Block))
+		copy(([^]u8)(b)[:len(hdr)], hdr)
+		if !b.is_free {copy(([^]u8)(b)[len(hdr):b.size], take(d, pos, int(b.size) - len(hdr)))}
+	}
 }

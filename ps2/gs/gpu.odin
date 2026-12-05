@@ -71,15 +71,22 @@ Hw_State :: struct {
 // SNAP: the texture is read from hw.snap (see hw_snap).
 @(private)
 Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP}
+// Hw_State.flags bits 16-18, past Hw_Flag: bit 16 is set when the texture
+// is a texture pack's replacement (texpack.odin), read from tpack.buf at
+// dec; bits 17-18 are its k, 2^k times the texture's size a side.
+@(private)
+PACK_SHIFT :: 16
+@(private)
+PACK_MASK :: 7 << PACK_SHIFT
 
 // Push constants, as declared by each shader.
 @(private)
 Draw_PC :: struct {
-	vram, states, cluts, verts, dec, snap: vk.DeviceAddress,
-	scale:                                 u32,
+	vram, states, cluts, verts, dec, snap, pack: vk.DeviceAddress,
+	scale:                                       u32,
 }
 // The layouts shaders/draw.glsl declares: State, and PC after it.
-#assert(size_of(Hw_State) == 160 && offset_of(Draw_PC, scale) == 48)
+#assert(size_of(Hw_State) == 160 && offset_of(Draw_PC, scale) == 56)
 @(private)
 Upload_PC :: struct {
 	vram, data:                                vk.DeviceAddress,
@@ -105,8 +112,9 @@ Decode_PC :: struct {
 }
 @(private)
 Scan_PC :: struct {
-	vram, outp:                         vk.DeviceAddress,
+	vram, outp, last, pres:             vk.DeviceAddress,
 	psm, fbp, fbw, dbx, dby, w, h, scale: u32,
+	blend:                              u32, // scanout.comp
 }
 @(private)
 Fsr_PC :: struct {
@@ -127,6 +135,7 @@ Slot :: struct {
 	fsr_a, fsr_b:                  core.Vk_Buf,
 	nverts, nstates, ncluts, nup:  int,
 	scan_w, scan_h:                int,
+	pres_on:                       bool, // present shows hw.pres, not scan
 }
 
 // A decoded texture: the texels decode.comp writes, Decode_PC's fields.
@@ -161,6 +170,10 @@ hw: struct {
 	prim, upload, copy:  vk.Pipeline,
 	scan, clut, decode, fsr: vk.Pipeline,
 	fsr_on:              bool,
+	// Window only, for interlaced frame mode (frame_fields): the last
+	// scanout, and the picture shown, the average of it and the one before.
+	last, pres:          core.Vk_Buf,
+	last_wh:             [2]int, // size of the picture in last; 0 when none
 	clut_cur:            core.Vk_Buf, // the CLUT as the last load left it
 	out_img:             vk.Image,
 	out_mem:             vk.DeviceMemory,
@@ -196,9 +209,17 @@ hw: struct {
 	owner:               [PAGES]u32,
 	fb_key, z_key:       u32,
 	fb_marked:           bool, // the current state's frame/depth pages are in dirty
-	tex_ok:              bool, // the current state's texture misses dirty
+	// Pages textures read straight from local memory since the last barrier.
+	// Fragments of different primitives at different pixels run in no fixed
+	// order, so a primitive writing one of them could land before an earlier
+	// primitive's read: the write waits for the barrier.
+	tex_read:            Page_Set,
+	tex_reads:           [7][2]u32, // the current state's levels read from local memory
+	tex_nreads:          int,
+	tex_ok:              bool, // the current state's levels read from local memory miss dirty
 	fb_pages, z_pages:   [2]u32, // first page, count
-	tex_pages:           [2]u32,
+	tex_meet:            bool, // a level of the current state's texture shares a page with its frame or depth buffer
+	snap_pages:          u64, // pages hw_snap has copied, one layer each (tests/gs_hw)
 	// Writes to local memory in command order: seq counts them and page_seq
 	// holds the last to write each page. A decoded texture is valid while no
 	// page of its span has been written since it was decoded.
@@ -256,7 +277,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 		s.verts = core.vk_buf_create(VERT_CAP * size_of(Hw_Vert), {.STORAGE_BUFFER}, RING)
 		s.states = core.vk_buf_create(STATE_CAP * size_of(Hw_State), {.STORAGE_BUFFER}, RING)
 		s.cluts = core.vk_buf_create(CLUT_CAP * 512 * 4, {.STORAGE_BUFFER}, RING)
-		s.up = core.vk_buf_create(UP_CAP * 4, {.STORAGE_BUFFER}, RING)
+		s.up = core.vk_buf_create(UP_CAP * 4, {.STORAGE_BUFFER, .TRANSFER_SRC}, RING) // also tpack_upload's source
 		s.scan = core.vk_buf_create(scan_size, {.STORAGE_BUFFER, .TRANSFER_SRC}, {.DEVICE_LOCAL})
 		s.cmd, s.fence = core.vk_cmd_create()
 		sinfo := vk.SemaphoreCreateInfo {
@@ -266,6 +287,8 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	}
 	if win != nil {
 		hw.out_img, hw.out_mem = core.vk_image_create(DISP_W * scale, DISP_H * scale, .R8G8B8A8_UNORM, {.TRANSFER_SRC, .TRANSFER_DST})
+		hw.last = core.vk_buf_create(scan_size, {.STORAGE_BUFFER}, {.DEVICE_LOCAL})
+		hw.pres = core.vk_buf_create(scan_size, {.STORAGE_BUFFER, .TRANSFER_SRC}, {.DEVICE_LOCAL})
 	}
 
 	props: vk.PhysicalDeviceProperties
@@ -311,11 +334,10 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 		vk.UpdateDescriptorSets(core.vkc.device, 1, &write, 0, nil)
 		sets := [1]vk.DescriptorSetLayout{hw.draw_set_layout}
 		hw.draw_layout = core.vk_layout_create({.VERTEX, .FRAGMENT}, size_of(Draw_PC), sets[:])
-		hw.prim = core.vk_draw_pipeline(#load("shaders/prim.vert.spv"), #load("shaders/prim_nvidia.frag.spv"), hw.draw_layout)
 	} else {
 		hw.draw_layout = core.vk_layout_create({.VERTEX, .FRAGMENT}, size_of(Draw_PC))
-		hw.prim = core.vk_draw_pipeline(#load("shaders/prim.vert.spv"), #load("shaders/prim.frag.spv"), hw.draw_layout)
 	}
+	hw_prim_create(false)
 	hw.comp_layout = core.vk_layout_create({.COMPUTE}, 128)
 	hw.upload = core.vk_compute_pipeline(#load("shaders/upload.comp.spv"), hw.comp_layout)
 	hw.copy = core.vk_compute_pipeline(#load("shaders/copy.comp.spv"), hw.comp_layout)
@@ -339,12 +361,24 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	return true
 }
 
+// The draw pipeline, its pack path (prim.frag PACK) compiled in only when a
+// texture pack is loaded (tex_pack_init, before any draw), so a run without
+// one pays nothing for it on the GPU.
+hw_prim_create :: proc(pack: bool) {
+	if hw.prim != 0 {vk.DestroyPipeline(core.vkc.device, hw.prim, nil)}
+	on := b32(pack)
+	entry := vk.SpecializationMapEntry{constantID = 0, offset = 0, size = size_of(b32)}
+	spec := vk.SpecializationInfo{mapEntryCount = 1, pMapEntries = &entry, dataSize = size_of(b32), pData = &on}
+	frag := hw.descriptor_vram ? #load("shaders/prim_nvidia.frag.spv") : #load("shaders/prim.frag.spv")
+	hw.prim = core.vk_draw_pipeline(#load("shaders/prim.vert.spv"), frag, hw.draw_layout, spec = &spec)
+}
+
 // ------------------------------------------------------------- commands
 
 @(private)
 hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	core.vk_barrier(cmd)
-	hw.dirty = {}
+	hw.dirty, hw.tex_read = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
@@ -394,7 +428,7 @@ hw_flush_draws :: proc() {
 		}
 		vp := vk.Viewport{0, 0, f32(size), f32(size), 0, 1}
 		vk.CmdSetViewport(s.cmd, 0, 1, &vp)
-		pc := Draw_PC{hw.vram.addr, s.states.addr, s.cluts.addr, s.verts.addr, hw.dec.addr, hw.snap.addr, hw.scale}
+		pc := Draw_PC{hw.vram.addr, s.states.addr, s.cluts.addr, s.verts.addr, hw.dec.addr, hw.snap.addr, tpack.buf.addr, hw.scale}
 		vk.CmdPushConstants(s.cmd, hw.draw_layout, {.VERTEX, .FRAGMENT}, 0, size_of(pc), &pc)
 		hw.rendering = true
 	}
@@ -426,7 +460,7 @@ hw_split :: proc() {
 	hw_flush_draws()
 	hw_end_render()
 	hw.barrier_due = true
-	hw.dirty = {}
+	hw.dirty, hw.tex_read = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
@@ -461,7 +495,9 @@ hw_flush_upload :: proc() {
 		count  = u.count,
 		layers = hw.scale * hw.scale,
 	}
-	pages_write(rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1))
+	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
+	pages_write(span)
+	if tex_hook_on {tdump_flushed(span)}
 	hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1)
 }
 
@@ -511,6 +547,7 @@ hw_download :: proc() {
 // w), already unpacked to one word each.
 @(private)
 hw_upload :: proc(psm, bp, bw, x0, y0, w, start: u32, px: []u32) {
+	if tex_hook_on {tdump_upload(psm, bp, bw, x0, y0, w, start, px)}
 	px, start := px, start
 	for len(px) > 0 {
 		s := &hw.slots[hw.cur]
@@ -747,17 +784,24 @@ probe_hw_tex_span :: proc(psm, bp, bw, x1, y1: u32) -> [2]u32 {
 	return tex_level_span(psm, bp, bw, x1, y1)
 }
 
+// Test hook for tests/gs_hw: the current state reads its texture from the
+// copy hw_snap made, and the pages copied so far.
+probe_hw_snapped :: proc() -> (snapped: bool, pages: u64) {
+	return hw.state_ok && hw.state.flags & (1 << u32(Hw_Flag.SNAP)) != 0, hw.snap_pages
+}
+
 // Test hook for tests/gs_hw: the current state's texture lookup stands, so
 // the next primitive at the same context takes hw_state's fast path.
 probe_hw_dec_fresh :: proc() -> bool {
 	return hw.dec_seq == hw.seq
 }
 
-// Pages of every level the texture can sample, as one span. Region wrap
+// Pages each level of the texture can sample, a span a level. Region wrap
 // samples texels outside w x h, and a texel past the buffer's width lies in
-// the pages of a later row.
+// the pages of a later row. Levels apart in local memory leave the pages
+// between them out: a frame there is no page of the texture.
 @(private)
-tex_span :: proc(t: ^Tex) -> [2]u32 {
+tex_spans :: proc(t: ^Tex) -> (spans: [7][2]u32, n: int) {
 	// The last texel of level n along an axis (wrap_coord in prim.frag).
 	last :: proc(wm, size, lo, hi, n: u32) -> u32 {
 		l := max(size >> n, 1) - 1
@@ -767,15 +811,61 @@ tex_span :: proc(t: ^Tex) -> [2]u32 {
 		}
 		return l
 	}
-	lo, hi := u32(max(u32)), u32(0)
-	for n in 0 ..= (t.mmin < 2 ? 0 : t.mxl) {
+	for l in 0 ..= (t.mmin < 2 ? 0 : t.mxl) {
 		bp, bw := t.tbp, t.tbw
-		if n > 0 {bp, bw = t.mtbp[n], t.mtbw[n]}
-		x1, y1 := last(t.wms, t.w, t.minu, t.maxu, n), last(t.wmt, t.h, t.minv, t.maxv, n)
-		l := tex_level_span(t.psm, bp, bw, x1, y1)
-		lo, hi = min(lo, l[0]), max(hi, l[0] + l[1])
+		if l > 0 {bp, bw = t.mtbp[l], t.mtbw[l]}
+		x1, y1 := last(t.wms, t.w, t.minu, t.maxu, l), last(t.wmt, t.h, t.minv, t.maxv, l)
+		spans[n] = tex_level_span(t.psm, bp, bw, x1, y1)
+		n += 1
 	}
+	return
+}
+
+// The pages from the first of spans to the last, as one span.
+@(private)
+spans_union :: proc(spans: [][2]u32) -> [2]u32 {
+	lo, hi := u32(max(u32)), u32(0)
+	for s in spans {lo, hi = min(lo, s[0]), max(hi, s[0] + s[1])}
 	return {lo, min(hi - lo, PAGES)}
+}
+
+// Mark pixels (x0, y0)..(x1, y1) of a buffer at block bp, bw 64-pixel units
+// wide, written at hw.seq: in each row of pages, the pages its columns
+// reach (one more when bp is not page-aligned, as in page_span), or every
+// page of the rows when it runs past the buffer's width.
+@(private)
+box_write :: proc(psm, bp, bw, x0, y0, x1, y1: u32) {
+	pw, ph := page_dims(psm)
+	per_row := bw * 64 / pw
+	if x1 >= bw * 64 || per_row == 0 {
+		s := page_span(psm, bp, bw, y0, y1)
+		for i in 0 ..< s[1] {hw.page_seq[(s[0] + i) % PAGES] = hw.seq}
+		return
+	}
+	n := x1 / pw - x0 / pw + 1 + (bp % 32 != 0 ? 1 : 0)
+	for py in y0 / ph ..= y1 / ph {
+		first := bp / 32 + py * per_row + x0 / pw
+		for i in 0 ..< n {hw.page_seq[(first + i) % PAGES] = hw.seq}
+	}
+}
+
+// Mark the pages a primitive (its final vertices) writes, at a new seq: its
+// bounding box a pixel wider each way (a superset at any scale), inside the
+// scissor, in the frame and, when the state writes depth, the depth buffer.
+// A NaN bound keeps the scissor's.
+@(private)
+prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
+	lo, hi := [2]f32{vs[0].x, vs[0].y}, [2]f32{vs[0].x, vs[0].y}
+	for v in vs[1:] {lo, hi = linalg.min(lo, [2]f32{v.x, v.y}), linalg.max(hi, [2]f32{v.x, v.y})}
+	x0, y0, x1, y1 := f32(c.sx0), f32(c.sy0), f32(c.sx1), f32(c.sy1)
+	if lo.x - 1 > x0 {x0 = math.floor(lo.x - 1)}
+	if lo.y - 1 > y0 {y0 = math.floor(lo.y - 1)}
+	if hi.x + 1 < x1 {x1 = math.ceil(hi.x + 1)}
+	if hi.y + 1 < y1 {y1 = math.ceil(hi.y + 1)}
+	hw.seq += 1
+	if x0 > x1 || y0 > y1 {return}
+	box_write(c.fpsm, c.fbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1))
+	if hw.z_pages[1] != 0 {box_write(c.zpsm, c.zbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1))}
 }
 
 // Pages a transfer of h rows from (x0, y0), w wide, writes; every page when
@@ -853,24 +943,28 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 // after every command before and ahead of every command after. Only pages
 // written since their last copy are copied; none written records nothing.
 @(private)
-hw_snap :: proc(span: [2]u32) {
+hw_snap :: proc(spans: [][2]u32) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
 	layers := hw.scale * hw.scale
 	if hw.snap.buf == 0 {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	}
-	// Runs of stale pages, first page and count; a run never wraps.
-	runs: [PAGES / 2 + 1][2]u32
+	// Runs of stale pages, first page and count; a run never wraps. A page
+	// in two spans is copied once: the first marks it current.
+	runs: [PAGES][2]u32
 	nr := 0
-	for i in 0 ..< span[1] {
-		p := (span[0] + i) % PAGES
-		if hw.page_seq[p] < hw.snap_seq[p] {continue}
-		hw.snap_seq[p] = hw.seq + 1
-		if nr > 0 && runs[nr - 1][0] + runs[nr - 1][1] == p {
-			runs[nr - 1][1] += 1
-		} else {
-			runs[nr] = {p, 1}
-			nr += 1
+	for span in spans {
+		for i in 0 ..< span[1] {
+			p := (span[0] + i) % PAGES
+			if hw.page_seq[p] < hw.snap_seq[p] {continue}
+			hw.snap_seq[p] = hw.seq + 1
+			hw.snap_pages += 1
+			if nr > 0 && runs[nr - 1][0] + runs[nr - 1][1] == p {
+				runs[nr - 1][1] += 1
+			} else {
+				runs[nr] = {p, 1}
+				nr += 1
+			}
 		}
 	}
 	if nr == 0 {return}
@@ -899,14 +993,14 @@ hw_snap :: proc(span: [2]u32) {
 // The decoded copy of a state's texture, decoding it now when there is no
 // valid one: its offset in hw.dec and words per layer, or offset 0 to read
 // local memory. Only direct-colour textures that repeat or clamp, whose
-// sampled texels all lie inside each level's w x h. A texture sharing a page
-// with the state's frame or depth buffer is decoded too, before each
-// primitive (each one writes its pages and so outdates the copy): read
-// straight from local memory, a fragment would race the same primitive's
-// writes to the texels it samples, which tiles of the screen win in no
-// fixed order. A texture read straight from local memory there (a CLUT
-// format, region wrap, or too big to decode at this scale) is read from a
-// copy of its pages instead (hw_snap in hw_state).
+// sampled texels all lie inside each level's w x h. hw_state never asks for
+// a texture sharing a page with the state's frame or depth buffer: each
+// primitive writes its pages, so a decoded copy would be decoded again,
+// every layer of the union of its levels, before each one. Read straight
+// from local memory, a fragment would race the same primitive's writes to
+// the texels it samples, which tiles of the screen win in no fixed order:
+// such a texture is read from a copy of its pages instead, which takes only
+// the pages written since (hw_snap in hw_state).
 @(private)
 hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 	switch t.psm {
@@ -1035,19 +1129,39 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 		}
 	}
 	st.flags = transmute(u32)f
-	// The texture's decoded copy stands until a page is written.
-	if c.tme {st.dec, st.dec_ls = hw.state.dec, hw.state.dec_ls}
+	// The texture's decoded copy (or pack replacement) stands until a page
+	// is written.
+	if c.tme {
+		st.dec, st.dec_ls = hw.state.dec, hw.state.dec_ls
+		st.flags |= hw.state.flags & PACK_MASK
+	}
 	if hw.state_ok && st == hw.state && (!c.tme || hw.dec_seq == hw.seq) {return hw.state_idx}
 	fb := page_span(c.fpsm, c.fbp, c.fbw, st.sy0, st.sy1)
 	z := c.zte && !c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
-	tex := c.tme ? tex_span(t) : {}
+	levels: [7][2]u32
+	nl := 0
+	if c.tme {levels, nl = tex_spans(t)}
+	tex := c.tme ? spans_union(levels[:nl]) : {}
+	meet := false
+	for l in levels[:nl] {meet ||= spans_meet(l, fb) || spans_meet(l, z)}
 	if c.tme {
-		st.dec, st.dec_ls = hw_dec(t, &st, tex)
+		st.flags &~= PACK_MASK
+		// A texture pack's replacement, read in place of local memory.
+		pack, k: u32
+		if tex_hook_on {pack, k = tdump_bind(c, tex)}
+		if pack != 0 {
+			st.dec, st.dec_ls = pack, 0
+			st.flags |= (1 | k << 1) << PACK_SHIFT
+		} else if meet {
+			st.dec, st.dec_ls = 0, 0
+		} else {
+			st.dec, st.dec_ls = hw_dec(t, &st, tex)
+		}
 		hw.dec_seq = hw.seq
-		// Not decoded but sharing a page with the frame or depth buffer: the
-		// pages as they stand before the primitive, as hw_dec takes them.
-		if st.dec == 0 && (spans_meet(tex, fb) || spans_meet(tex, z)) {
-			hw_snap(tex)
+		// Not decoded and sharing a page with the frame or depth buffer: the
+		// pages as they stand before the primitive.
+		if st.dec == 0 && meet {
+			hw_snap(levels[:nl])
 			f += {.SNAP}
 			st.flags = transmute(u32)f
 		}
@@ -1059,7 +1173,10 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	hw.state_idx = u32(s.nstates)
 	([^]Hw_State)(s.states.ptr)[s.nstates] = st
 	s.nstates += 1
-	hw.fb_pages, hw.z_pages, hw.tex_pages = fb, z, tex
+	hw.fb_pages, hw.z_pages, hw.tex_meet = fb, z, meet
+	// A decoded texture reads hw.dec, a snapped one hw.snap: neither reads
+	// the pages a later primitive writes.
+	hw.tex_reads, hw.tex_nreads = levels, c.tme && st.dec == 0 && !meet ? nl : 0
 	hw.fb_key, hw.z_key = layout_key(c.fpsm, c.fbp, c.fbw), layout_key(c.zpsm, c.zbp, c.fbw)
 	hw.fb_marked, hw.tex_ok = false, false
 	return hw.state_idx
@@ -1146,23 +1263,26 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	}
 	hw_flush_upload()
 	st := hw_state(c)
-	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key)) {
+	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key) || pages_hit(&hw.tex_read, hw.fb_pages) || pages_hit(&hw.tex_read, hw.z_pages)) {
 		hw_split()
 	}
+	// Only a level read straight from local memory can miss a write queued in
+	// the open pass. A decoded texture reads hw.dec, which only the decode
+	// dispatch writes, after ending the pass; a snapped one reads hw.snap,
+	// which hw_snap (in hw_state, before this primitive) has brought up to
+	// date, ending the pass when it copies. Levels apart: the pages between
+	// two levels are not read.
 	if c.tme && !hw.tex_ok {
-		if pages_hit(&hw.dirty, hw.tex_pages) {hw_split()}
+		for l in hw.tex_reads[:hw.tex_nreads] {
+			if pages_hit(&hw.dirty, l) {hw_split(); break}
+		}
 		hw.tex_ok = true
 	}
 	if !hw.fb_marked {
-		dec_ok := c.tme && hw.dec_seq == hw.seq
 		pages_mark_owner(hw.fb_pages, hw.fb_key)
 		pages_mark_owner(hw.z_pages, hw.z_key)
-		pages_write(hw.fb_pages)
-		pages_write(hw.z_pages)
+		for l in hw.tex_reads[:hw.tex_nreads] {pages_mark(&hw.tex_read, l)}
 		hw.fb_marked, hw.tex_ok = true, false
-		// The state's own writes outdate its texture's copy only when they
-		// meet its pages: else the next primitive keeps the fast path.
-		if dec_ok && !spans_meet(hw.tex_pages, hw.fb_pages) && !spans_meet(hw.tex_pages, hw.z_pages) {hw.dec_seq = hw.seq}
 	}
 
 	// Built here and copied once: s.verts is mapped write-combined memory,
@@ -1216,8 +1336,16 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		out[3], out[4], out[5] = r, rd, d
 		n = 6
 	}
+	if tex_dump_on && c.tme {tdump_uv(out[:n], c.fst)}
 	if c.tme && c.tex.bilinear && hw.scale > 1 && kind >= 3 {uv_clamp(out[:n], c.fst, c.tex.w, c.tex.h)}
 	if kind == 6 && hw.scale > 1 {sprite_snap(out[:n], c.tme && !c.tex.bilinear, c.fst, c.tex.w, c.tex.h)}
+	// The pages it writes: a later primitive whose texture shares a page with
+	// this state's buffers copies the ones written since their last copy.
+	// They outdate the texture's lookup only when they can meet its pages:
+	// else the next primitive keeps the fast path.
+	dec_ok := c.tme && hw.dec_seq == hw.seq
+	prim_write(c, out[:n])
+	if dec_ok && !hw.tex_meet {hw.dec_seq = hw.seq}
 	copy(([^]Hw_Vert)(s.verts.ptr)[s.nverts:][:n], out[:n])
 	s.nverts += n
 	hw.clip = {min(hw.clip[0], c.sx0), min(hw.clip[1], c.sy0), max(hw.clip[2], c.sx1), max(hw.clip[3], c.sy1)}
@@ -1233,8 +1361,18 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
 	s := &hw.slots[hw.cur]
 	sc := int(hw.scale)
 	s.scan_w, s.scan_h = w * sc, h * sc
+	s.pres_on = false
 	if w > 0 && h > 0 {
-		pc := Scan_PC{hw.vram.addr, s.scan.addr, psm, fbp, fbw, dbx, dby, u32(s.scan_w), u32(s.scan_h), hw.scale}
+		blend: u32
+		if frame_fields && hw.pres.buf != 0 {
+			wh := [2]int{s.scan_w, s.scan_h}
+			blend = hw.last_wh == wh ? 2 : 1
+			hw.last_wh = wh
+			s.pres_on = true
+		} else {
+			hw.last_wh = {}
+		}
+		pc := Scan_PC{hw.vram.addr, s.scan.addr, hw.last.addr, hw.pres.addr, psm, fbp, fbw, dbx, dby, u32(s.scan_w), u32(s.scan_h), hw.scale, blend}
 		hw_dispatch(hw.scan, &pc, (u32(s.scan_w) + 7) / 8, (u32(s.scan_h) + 7) / 8)
 	}
 	hw_flush_draws()
@@ -1312,7 +1450,7 @@ hw_fsr_record :: proc(s: ^Slot, dst: vk.Image, ox, oy, dw, dh: i32) {
 	size := int(dw * dh * 4)
 	hw_fsr_buffers(s, size)
 	pc := Fsr_PC {
-		input_data = s.scan.addr,
+		input_data = s.pres_on ? hw.pres.addr : s.scan.addr,
 		output_data = s.fsr_a.addr,
 		input_size = {u32(s.scan_w), u32(s.scan_h)},
 		output_size = {u32(dw), u32(dh)},
@@ -1360,7 +1498,7 @@ hw_present_record :: proc(s: ^Slot, dst: vk.Image) {
 			imageSubresource = {aspectMask = {.COLOR}, layerCount = 1},
 			imageExtent      = {sw, sh, 1},
 		}
-		vk.CmdCopyBufferToImage(cmd, s.scan.buf, hw.out_img, .TRANSFER_DST_OPTIMAL, 1, &region)
+		vk.CmdCopyBufferToImage(cmd, s.pres_on ? hw.pres.buf : s.scan.buf, hw.out_img, .TRANSFER_DST_OPTIMAL, 1, &region)
 		image_barrier(cmd, hw.out_img, .TRANSFER_DST_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
 		blit := vk.ImageBlit {
 			srcSubresource = {aspectMask = {.COLOR}, layerCount = 1},
@@ -1438,4 +1576,66 @@ hw_snap_copy :: proc(b: core.Vk_Buf, save: bool) {
 	hw.barrier_due = true
 	hw.clut_ok = false // the slot's ring copy is of the CLUT before
 	if !save {pages_write({0, PAGES})}
+}
+
+// Host copy of local memory's first sample layer and the CLUT, for state
+// files.
+@(private)
+hw_state_buf: core.Vk_Buf
+
+@(private)
+hw_state_staging :: proc() -> core.Vk_Buf {
+	if hw_state_buf.size == 0 {
+		hw_state_buf = core.vk_buf_create(VRAM_WORDS * 4 + hw.clut_cur.size, {.TRANSFER_SRC, .TRANSFER_DST},
+			{.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
+	}
+	return hw_state_buf
+}
+
+// A state file's save (core/state_file.odin): append local memory's first
+// sample layer and the CLUT, read back at this point of the command stream.
+hw_state_put :: proc(d: ^[dynamic]u8) {
+	b := hw_state_staging()
+	hw_flush_upload()
+	// As a snapshot save: clut_cur with the hits in it.
+	if hw.clut_npend != 0 {hw_clut_dispatch(0, 0, 0, 0, 0, false, 0, 0, false)}
+	hw.clut_pend, hw.clut_npend = {}, 0
+	hw_flush_draws()
+	hw_end_render()
+	s := &hw.slots[hw.cur]
+	hw_barrier(s.cmd)
+	vsize, csize := vk.DeviceSize(VRAM_WORDS * 4), vk.DeviceSize(hw.clut_cur.size)
+	r := [2]vk.BufferCopy{{0, 0, vsize}, {0, vsize, csize}}
+	vk.CmdCopyBuffer(s.cmd, hw.vram.buf, b.buf, 1, &r[0])
+	vk.CmdCopyBuffer(s.cmd, hw.clut_cur.buf, b.buf, 1, &r[1])
+	hw_submit(0, 0)
+	vk.WaitForFences(core.vkc.device, 1, &s.fence, true, max(u64))
+	append(d, ..b.ptr[:vsize + csize])
+	hw_begin_slot()
+	hw.clut_ok = false
+}
+
+// A state file's load: what hw_state_put appended, from pos. The first
+// layer goes to every sample layer, so upscaled detail (scale > 1) is lost
+// until the game draws it again.
+hw_state_get :: proc(d: []u8, pos: ^int) {
+	vsize, csize := VRAM_WORDS * 4, hw.clut_cur.size
+	assert(len(d) - pos^ >= vsize + csize, "GS state missing from the state file")
+	b := hw_state_staging()
+	copy(b.ptr[:vsize + csize], d[pos^:][:vsize + csize])
+	pos^ += vsize + csize
+	hw_flush_upload()
+	hw.clut_pend, hw.clut_npend = {}, 0
+	hw_split()
+	cmd := hw.slots[hw.cur].cmd
+	hw_barrier(cmd)
+	for l in 0 ..< vk.DeviceSize(hw.scale * hw.scale) {
+		r := vk.BufferCopy{0, l * vk.DeviceSize(vsize), vk.DeviceSize(vsize)}
+		vk.CmdCopyBuffer(cmd, b.buf, hw.vram.buf, 1, &r)
+	}
+	r := vk.BufferCopy{vk.DeviceSize(vsize), 0, vk.DeviceSize(csize)}
+	vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r)
+	hw.barrier_due = true
+	hw.clut_ok = false
+	pages_write({0, PAGES})
 }

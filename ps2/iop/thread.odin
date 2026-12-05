@@ -180,7 +180,7 @@ Iop_Thread :: struct {
 // A thread's flat run under FLAT, and what its resume owes; empty otherwise.
 when core.FLAT {
 	Iop_Flat :: struct {
-		run:  ^r3000.Flat_Ctx, // emu heap; nil until it first runs
+		run:  ^r3000.Flat_Ctx `snap:"own"`, // emu heap; nil until it first runs
 		wait: bool, // it stopped in th_wait
 		v0:   bool, // its resume puts the wait's wake in v0 (th_flat_stopped)
 		post: bool, // its resume owes an HLE call's yield to a better thread
@@ -268,20 +268,22 @@ when core.FLAT {
 	th_loader: ^core.Coroutine
 }
 
-// FLAT: the handlers' flat run (th_intr), emu heap.
+// FLAT: the handlers' flat run (th_intr_flat), emu heap.
 when core.FLAT {
 	@(private = "file")
-	th_intr_run: ^r3000.Flat_Ctx
+	th_intr_flat: struct {
+		run: ^r3000.Flat_Ctx `snap:"own"`,
+	}
 
 	// Drops the handlers' run, as co_kill drops the handler coroutine: the
 	// calls still on it never return (r3000.flat_free). The next handler
 	// makes a new one.
 	@(private = "file")
 	th_intr_drop :: proc() {
-		if th_intr_run == nil {return}
-		r3000.flat_free(th_intr_run)
-		free(th_intr_run, core.emu_allocator())
-		th_intr_run = nil
+		if th_intr_flat.run == nil {return}
+		r3000.flat_free(th_intr_flat.run)
+		free(th_intr_flat.run, core.emu_allocator())
+		th_intr_flat.run = nil
 	}
 }
 
@@ -289,17 +291,17 @@ when core.FLAT {
 // run is its Iop_Flat, in iop_sched; the runs themselves are on the emu
 // heap.
 th_snap :: proc() {
-	when core.FLAT {core.snap_add(&th_intr_run)}
+	when core.FLAT {core.snap_add(&th_intr_flat)}
 }
 
-// Test-facing (tests/ps2_iop's coroutines), as th_intr_run is file
+// Test-facing (tests/ps2_iop's coroutines), as th_intr_flat.run is file
 // private: under FLAT the live flat runs, each thread's and the
 // handlers', which stand for what core.co_stack_owner counts otherwise.
 // 0 when !FLAT.
 th_flat_runs :: proc() -> (n: int) {
 	when core.FLAT {
 		for t in iop_sched.threads {if t.flat.run != nil {n += 1}}
-		if th_intr_run != nil {n += 1}
+		if th_intr_flat.run != nil {n += 1}
 	}
 	return
 }
@@ -1004,12 +1006,12 @@ th_intr :: proc(handler, a0, a1: u32) -> Intr_Stop {
 	when core.FLAT {
 		// th_intr_main's one handler, on the handlers' run: a stopped one
 		// is dropped after (th_intr_drop), the next making a new one.
-		if th_intr_run == nil {th_intr_run = new(r3000.Flat_Ctx, core.emu_allocator())}
+		if th_intr_flat.run == nil {th_intr_flat.run = new(r3000.Flat_Ctx, core.emu_allocator())}
 		r := &r3000.state.r
 		r[4], r[5] = a0, a1
 		r[29] = IOP_INTR_STACK - 16
-		r3000.flat_start(th_intr_run, handler)
-		if r3000.flat_run(th_intr_run) {s.intr_v0 = r[2]}
+		r3000.flat_start(th_intr_flat.run, handler)
+		if r3000.flat_run(th_intr_flat.run) {s.intr_v0 = r[2]}
 	} else {
 		core.co_switch(s.intr_co)
 	}

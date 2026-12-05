@@ -8,7 +8,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(push_constant) uniform PC {
 	Words vram;
 	Words outp;
+	Words last; // blend != 0: the last blended scanout's outp, then this one's
+	Words pres; // blend != 0: the window's picture, outp averaged with last
 	uint psm, fbp, fbw, dbx, dby, w, h, scale;
+	uint blend; // 0 off; 1 last holds no picture of this size (pres = outp); 2 on
 } pc;
 
 void main() {
@@ -21,5 +24,11 @@ void main() {
 	if (pc.psm == PSMCT16 || pc.psm == PSMCT16S) {
 		c = (c & 0x1fu) << 3 | (c & 0x3e0u) << 6 | (c & 0x7c00u) << 9;
 	}
-	pc.outp.w[p.y * pc.w + p.x] = c | 0xff000000u;
+	c |= 0xff000000u;
+	uint i = p.y * pc.w + p.x;
+	pc.outp.w[i] = c;
+	if (pc.blend == 0u) return;
+	uint prev = pc.blend == 2u ? pc.last.w[i] : c;
+	pc.last.w[i] = c;
+	pc.pres.w[i] = (c & prev) + (((c ^ prev) & 0xfefefefeu) >> 1);
 }
