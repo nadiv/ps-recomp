@@ -9,7 +9,9 @@
 // cannot be encoded yet, the emulated heap, coroutine stacks) is only valid
 // in the process that wrote it: it goes in the "local" section, stamped with
 // a per-process nonce, and a load from another process refuses the file.
-// Hooks with put/get add their GPU-side state ("hooks").
+// Hooks with put/get add their GPU-side state ("hooks"). The "types"
+// section holds each typed region's type table (state_xlate.odin): a region
+// whose layout changed since the file loads its fields matched by name.
 //
 // A save or load runs from snap_serve like a snapshot (snap_op State_Save
 // or State_Load, with state_path set), so it sees the same machine state at
@@ -32,9 +34,9 @@ state_serial: string
 state_scale: int
 state_frame: u64
 
-// 2: records carry a layout hash; the codec section.
+// 2: records carry a layout hash; the codec section. 4: the types section.
 @(private = "file")
-STATE_FORMAT :: u32(3)
+STATE_FORMAT :: u32(4)
 
 @(private = "file")
 State_Header :: struct #packed {
@@ -60,7 +62,7 @@ State_Section :: struct #packed {
 
 // In file order; a load wants exactly these.
 @(private = "file")
-STATE_SECTIONS :: [5]string{"plain", "areas", "codec", "local", "hooks"}
+STATE_SECTIONS :: [6]string{"plain", "areas", "codec", "local", "hooks", "types"}
 
 @(private = "file")
 SEC_PLAIN :: 0
@@ -72,6 +74,13 @@ SEC_CODEC :: 2
 SEC_LOCAL :: 3
 @(private = "file")
 SEC_HOOKS :: 4
+@(private = "file")
+SEC_TYPES :: 5
+
+// Each region's type table, by region index: types are fixed, so built at
+// the first save.
+@(private = "file")
+state_descs: [dynamic][]u8
 
 // Names this process's local sections (0 until the first save or load).
 @(private = "file")
@@ -201,6 +210,15 @@ state_save :: proc(path: string) {
 	s = state_section_begin(d, "hooks")
 	for hk in snap_hooks {
 		if hk.put != nil {hk.put(d)} else {hk.save(STATE_HOOK_ID)}
+	}
+	state_section_end(d, s)
+	s = state_section_begin(d, "types")
+	for len(state_descs) < len(snap_regions) {
+		info := snap_region_info[len(state_descs)]
+		append(&state_descs, desc_build(info.ti, region_mode(len(state_descs))) if info.ti != nil else nil)
+	}
+	for i in 0 ..< len(snap_regions) {
+		if snap_region_info[i].ti != nil {put_record(d, snap_region_info[i].name, region_hash(i), state_descs[i])}
 	}
 	state_section_end(d, s)
 	if err := os.write_entire_file(path, d[:]); err != nil {
@@ -418,8 +436,11 @@ state_census :: proc(coded, coded_bytes: int, local: []int) {
 // A state file's sections, located and checked against this build.
 @(private = "file")
 State_Parts :: struct {
-	sec:  [len(STATE_SECTIONS)][]u8,
-	heap: int, // where the heap starts in the local section
+	sec:   [len(STATE_SECTIONS)][]u8,
+	heap:  int, // where the heap starts in the local section
+	// The fields added and dropped by regions whose layout changed
+	// (temp allocator).
+	notes: [dynamic]string,
 }
 
 // Why the file cannot load here, or "" when it can.
@@ -446,8 +467,9 @@ state_check :: proc(data: []u8, parts: ^State_Parts) -> string {
 		pos += int(s.bytes)
 	}
 	if pos != len(data) {return "bytes after the last section"}
-	if why := state_check_plain(parts.sec[SEC_PLAIN], true); why != "" {return why}
-	if why := state_check_plain(parts.sec[SEC_AREAS], false); why != "" {return why}
+	parts.notes = make([dynamic]string, context.temp_allocator)
+	if why := state_check_plain(parts, parts.sec[SEC_PLAIN], true); why != "" {return why}
+	if why := state_check_plain(parts, parts.sec[SEC_AREAS], false); why != "" {return why}
 	if why := state_check_pointers(parts); why != "" {return why}
 	if len(parts.sec[SEC_LOCAL]) > 4 && h.nonce != want.nonce {
 		return "its local section (regions not encoded, heap, stacks) is from another process (PS_STATE_CENSUS=1 at save lists the regions)"
@@ -456,39 +478,109 @@ state_check :: proc(data: []u8, parts: ^State_Parts) -> string {
 }
 
 // The records must be this build's plain regions (or areas) in order,
-// with the same names, layouts and sizes.
+// with the same names; a typed region whose layout or size changed must
+// translate (state_plain_xlate), an area must be the same size.
 @(private = "file")
-state_check_plain :: proc(sec: []u8, regions: bool) -> string {
+state_check_plain :: proc(parts: ^State_Parts, sec: []u8, regions: bool) -> string {
 	pos, i := 0, 0
 	for pos < len(sec) {
 		r, ok := take_record(sec, &pos)
 		if !ok {return "a record runs past its section"}
-		want, found := state_nth(regions, i)
+		want, j, found := state_nth(regions, i)
 		if !found {return fmt.tprintf("file has %s, this build does not", r.name)}
-		if r.name != want.name || len(r.b) != len(want.b) {
-			return fmt.tprintf("record %d: file %s %d bytes, build %s %d bytes", i, r.name, len(r.b), want.name, len(want.b))
-		}
-		if r.hash != want.hash {return fmt.tprintf("%s: its layout changed", r.name)}
 		i += 1
+		if r.name == want.name && r.hash == want.hash && len(r.b) == len(want.b) {continue}
+		if r.name != want.name || j < 0 || snap_region_info[j].ti == nil {
+			if r.name != want.name || len(r.b) != len(want.b) {
+				return fmt.tprintf("record %d: file %s %d bytes, build %s %d bytes", i - 1, r.name, len(r.b), want.name, len(want.b))
+			}
+			return fmt.tprintf("%s: its layout changed", r.name)
+		}
+		if why := state_plain_xlate(parts, r, j, nil); why != "" {return why}
 	}
-	if want, found := state_nth(regions, i); found {return fmt.tprintf("file lacks %s", want.name)}
+	if want, _, found := state_nth(regions, i); found {return fmt.tprintf("file lacks %s", want.name)}
 	return ""
 }
 
-// The i-th plain region or area of this build, as a record would hold it.
+// The i-th plain region or area of this build, as a record would hold it,
+// and the region's index (-1 for an area).
 @(private = "file")
-state_nth :: proc(regions: bool, i: int) -> (r: State_Record, found: bool) {
+state_nth :: proc(regions: bool, i: int) -> (r: State_Record, j: int, found: bool) {
 	if !regions {
 		if i >= len(snap_areas) {return}
-		return {snap_area_names[i], 0, snap_areas[i]}, true
+		return {snap_area_names[i], 0, snap_areas[i]}, -1, true
 	}
 	n := 0
-	for b, j in snap_regions {
-		if !snap_region_info[j].plain {continue}
-		if n == i {return {snap_region_info[j].name, region_hash(j), b}, true}
+	for b, k in snap_regions {
+		if !snap_region_info[k].plain {continue}
+		if n == i {return {snap_region_info[k].name, region_hash(k), b}, k, true}
 		n += 1
 	}
 	return
+}
+
+// The file's type table for the region named name.
+@(private = "file")
+state_desc_of :: proc(parts: ^State_Parts, name: string) -> (d: Desc, ok: bool) {
+	sec := parts.sec[SEC_TYPES]
+	pos := 0
+	for pos < len(sec) {
+		r := take_record(sec, &pos) or_return
+		if r.name == name {return desc_parse(r.b)}
+	}
+	return
+}
+
+// Plain region j from record r, whose layout changed, into dst (nil: only
+// check it, listing the fields added and dropped in parts.notes). Why it
+// cannot, or "".
+@(private = "file")
+state_plain_xlate :: proc(parts: ^State_Parts, r: State_Record, j: int, dst: []u8) -> string {
+	info := snap_region_info[j]
+	d, ok := state_desc_of(parts, r.name)
+	if !ok {return fmt.tprintf("%s: its layout changed", r.name)}
+	if d.mode != region_mode(j) {return fmt.tprintf("%s: its snap tag changed", r.name)}
+	// A region of bytes holds whole elements of its type: as many as before.
+	fsz, bsz := int(d.types[0].size), info.ti.size
+	if fsz == 0 || len(r.b) % fsz != 0 {return fmt.tprintf("%s: its record does not decode", r.name)}
+	if len(r.b) / fsz != len(snap_regions[j]) / bsz {
+		return fmt.tprintf("%s: its length changed (%d, build %d)", r.name, len(r.b) / fsz, len(snap_regions[j]) / bsz)
+	}
+	x := Xlate {
+		types = d.types,
+		rec   = r.name,
+	}
+	if dst == nil {
+		x.notes = &parts.notes
+		xlate_list(&x, 0, info.ti, false, "")
+	}
+	for e in 0 ..< len(r.b) / fsz {
+		to := rawptr(nil) if dst == nil else rawptr(&dst[e * bsz])
+		if !xlate_plain(&x, r.b[e * fsz:][:fsz], 0, to, info.ti, "") {return x.why}
+	}
+	return ""
+}
+
+// Encoded region j from record c, whose layout changed, through g (dry:
+// only check it, listing the fields added and dropped in parts.notes).
+@(private = "file")
+state_codec_xlate :: proc(parts: ^State_Parts, c: State_Record, j: int, g: ^Codec_Get) -> string {
+	d, ok := state_desc_of(parts, c.name)
+	if !ok {return fmt.tprintf("%s: its layout changed", c.name)}
+	if d.mode != region_mode(j) {return fmt.tprintf("%s: its snap tag changed", c.name)}
+	x := Xlate {
+		types = d.types,
+		rec   = c.name,
+	}
+	if g.dry {
+		x.notes = &parts.notes
+		xlate_list(&x, 0, snap_region_info[j].ti, d.mode == .Own, "")
+	}
+	g.src, g.pos = c.b, 0
+	dst := rawptr(nil) if g.dry else rawptr(raw_data(snap_regions[j]))
+	if !xlate(&x, g, 0, dst, snap_region_info[j].ti, d.mode, "") {return x.why}
+	if g.pos != len(c.b) {return fmt.tprintf("%s: its record does not decode", c.name)}
+	return ""
 }
 
 // Every region holding pointers, in build order, must be in the codec
@@ -508,7 +600,10 @@ state_check_pointers :: proc(parts: ^State_Parts) -> string {
 		if info.plain {continue}
 		at := cpos
 		if c, ok := take_record(codec, &cpos); ok && c.name == info.name {
-			if c.hash != region_hash(j) {return fmt.tprintf("%s: its layout changed", c.name)}
+			if c.hash != region_hash(j) {
+				if why := state_codec_xlate(parts, c, j, &g); why != "" {return why}
+				continue
+			}
 			g.src, g.pos = c.b, 0
 			ok = codec_get(&g, nil, info.ti, region_mode(j)) && g.pos == len(c.b)
 			if !ok {return fmt.tprintf("%s: its record does not decode", c.name)}
@@ -541,6 +636,7 @@ state_load :: proc(path: string) {
 		fmt.eprintfln("state: %s not loaded: %s", path, why)
 		return
 	}
+	for n in parts.notes {fmt.eprintfln("state: %s", n)}
 	state_apply(&parts)
 	fmt.eprintfln("state: loaded %s, %d KiB in %.2f ms", path, len(data) >> 10,
 		time.duration_milliseconds(time.tick_since(t)))
@@ -555,7 +651,12 @@ state_apply :: proc(parts: ^State_Parts) {
 	for r, j in snap_regions {
 		if !snap_region_info[j].plain {continue}
 		rec, _ := take_record(parts.sec[SEC_PLAIN], &pos)
-		copy(r, rec.b)
+		if rec.hash == region_hash(j) && len(rec.b) == len(r) {
+			copy(r, rec.b)
+			continue
+		}
+		why := state_plain_xlate(parts, rec, j, r)
+		assert(why == "", "state file: a plain region changed after its check")
 	}
 	pos = 0
 	for a in snap_areas {
@@ -602,6 +703,11 @@ state_apply_pointers :: proc(parts: ^State_Parts) {
 		c, _ := take_record(codec, &cpos)
 		if c.name != info.name {
 			cpos = at
+			continue
+		}
+		if c.hash != region_hash(j) {
+			why := state_codec_xlate(parts, c, j, &g)
+			assert(why == "", "state file: an encoded region changed after its check")
 			continue
 		}
 		g.src, g.pos = c.b, 0

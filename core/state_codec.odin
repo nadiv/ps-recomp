@@ -21,8 +21,9 @@
 //   saved and a load zeroes it.
 //
 // state_layout_hash names a type's layout (field names, offsets, tags,
-// sizes, at any depth), so a load refuses a region whose layout changed
-// even when its size did not.
+// sizes, at any depth), so a load sees a region whose layout changed even
+// when its size did not, and translates it field by field
+// (state_xlate.odin).
 package core
 
 import "base:runtime"
@@ -81,15 +82,15 @@ Codec_Get :: struct {
 }
 
 // Bounds a decoded length: more elements than this is a corrupt record.
-@(private = "file")
+@(private)
 CODEC_LEN_MAX :: 1 << 26
 
-@(private = "file")
+@(private)
 OWN_NIL :: i32(-1)
-@(private = "file")
+@(private)
 OWN_NEW :: i32(-2)
 
-@(private = "file")
+@(private)
 codec_mode :: proc(tag: string) -> Codec_Mode {
 	switch reflect.struct_tag_get(reflect.Struct_Tag(tag), "snap") {
 	case "own": return .Own
@@ -209,7 +210,7 @@ join_path :: proc(field, rest: string) -> string {
 	return concat(field, ".", rest)
 }
 
-@(private = "file")
+@(private)
 concat :: proc(parts: ..string) -> string {
 	n := 0
 	for s in parts {n += len(s)}
@@ -477,7 +478,7 @@ layout_mix_type :: proc(h: ^u64, ti: ^runtime.Type_Info, depth: int) {
 
 // A number per kind of type, fixed here so it does not follow the order of
 // runtime.Type_Info's variants.
-@(private = "file")
+@(private)
 layout_kind :: proc(b: ^runtime.Type_Info) -> int {
 	#partial switch v in b.variant {
 	case runtime.Type_Info_Integer: return 1 if v.signed else 2
