@@ -119,6 +119,13 @@ emu_heap: mem.Buddy_Allocator
 @(private)
 emu_heap_mem: []u8
 
+// With PS_STATE_CENSUS=1: the call site of each live heap allocation (host
+// memory), so a state census can name what no encoded region reaches.
+@(private)
+heap_sites: map[rawptr]runtime.Source_Code_Location
+@(private)
+heap_sites_on: bool
+
 // Register a global as emulated state, named for state files by the
 // caller's file and expression.
 snap_add :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
@@ -197,6 +204,7 @@ snap_init :: proc(heap: int) {
 	host_allocator = context.allocator
 	emu_heap_mem = snap_map(heap)
 	mem.buddy_allocator_init(&emu_heap, emu_heap_mem, 64) // maps want cache-line alignment
+	heap_sites_on = env("STATE_CENSUS") == "1"
 	when !FLAT {
 		snap_add(&snap_resume)
 		snap_add(&co_stack_owner)
@@ -224,6 +232,7 @@ emu_alloc :: proc(
 	runtime.Allocator_Error,
 ) {
 	b, err := mem.buddy_allocator_proc(data, mode, size, alignment, old, old_size, loc)
+	if heap_sites_on && err == nil {heap_site_note(mode, raw_data(b), old, loc)}
 	if err == .Out_Of_Memory {
 		used := 0
 		for k := emu_heap.head; k < emu_heap.tail; k = mem.buddy_block_next(k) {
@@ -233,6 +242,19 @@ emu_alloc :: proc(
 		panic("snapshot heap full")
 	}
 	return b, err
+}
+
+@(private = "file")
+heap_site_note :: proc(mode: runtime.Allocator_Mode, p, old: rawptr, loc: runtime.Source_Code_Location) {
+	context.allocator = host_allocator
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed: heap_sites[p] = loc
+	case .Resize, .Resize_Non_Zeroed:
+		delete_key(&heap_sites, old)
+		if p != nil {heap_sites[p] = loc}
+	case .Free: delete_key(&heap_sites, old)
+	case .Free_All: clear(&heap_sites)
+	}
 }
 
 when !FLAT {

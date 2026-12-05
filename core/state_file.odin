@@ -34,7 +34,7 @@ state_frame: u64
 
 // 2: records carry a layout hash; the codec section.
 @(private = "file")
-STATE_FORMAT :: u32(2)
+STATE_FORMAT :: u32(3)
 
 @(private = "file")
 State_Header :: struct #packed {
@@ -210,8 +210,17 @@ state_put_codec :: proc(d: ^[dynamic]u8) -> (local: [dynamic]int) {
 	census := env("STATE_CENSUS") == "1"
 	s := state_section_begin(d, "codec")
 	coded, coded_bytes := 0, 0
+	reach, kept: [dynamic]rawptr
+	defer {
+		delete(reach)
+		delete(kept)
+	}
 	c := Codec_Put {
 		d = &state_tmp,
+	}
+	if census {
+		c.reach = &reach
+		c.kept = &kept
 	}
 	defer {
 		delete(c.seen)
@@ -235,21 +244,125 @@ state_put_codec :: proc(d: ^[dynamic]u8) -> (local: [dynamic]int) {
 		coded_bytes += len(state_tmp)
 	}
 	state_section_end(d, s)
-	if census {state_census(coded, coded_bytes, local[:])}
+	if census {
+		state_census(coded, coded_bytes, local[:])
+		state_heap_census(reach[:], kept[:])
+	}
 	return
 }
 
 // The local section: a count of raw region records, then the emulated heap
-// and the coroutine stacks as snap_save writes them.
+// and the coroutine stacks as snap_save writes them. Under FLAT with every
+// region encoded it is the count alone: the heap's state is the encoded
+// regions' objects, and another process can load the file.
 @(private = "file")
 state_put_local :: proc(d: ^[dynamic]u8, local: []int) {
 	s := state_section_begin(d, "local")
 	n := u32(len(local))
 	put_value(d, &n)
 	for i in local {put_record(d, snap_region_info[i].name, 0, snap_regions[i])}
-	put_heap(d)
+	if state_has_heap(n) {put_heap(d)}
 	when !FLAT {co_stacks_put(d)}
 	state_section_end(d, s)
+}
+
+// Whether a local section of n raw regions carries the heap.
+@(private = "file")
+state_has_heap :: proc(n: u32) -> bool {
+	return !FLAT || n > 0
+}
+
+// Each used block of the emulated heap, by address, and its data's start.
+@(private = "file")
+heap_blocks :: proc() -> (blocks: [dynamic]^mem.Buddy_Block) {
+	for b := emu_heap.head; b < emu_heap.tail; b = mem.buddy_block_next(b) {
+		if !b.is_free {append(&blocks, b)}
+	}
+	return
+}
+
+@(private = "file")
+block_data :: proc(b: ^mem.Buddy_Block) -> rawptr {
+	return rawptr(uintptr(b) + uintptr(emu_heap.alignment))
+}
+
+// The heap blocks the encoded regions reach (data start or inside), those
+// only a "keep" or "drop" word points into, and the rest by call site.
+@(private = "file")
+state_heap_census :: proc(reach, kept: []rawptr) {
+	blocks := heap_blocks()
+	defer delete(blocks)
+	mark := make([]u8, len(blocks)) // 1 reached, 2 kept
+	defer delete(mark)
+	find :: proc(blocks: []^mem.Buddy_Block, p: rawptr) -> int {
+		lo, hi := 0, len(blocks)
+		for lo < hi {
+			m := (lo + hi) / 2
+			if uintptr(blocks[m]) + uintptr(blocks[m].size) <= uintptr(p) {lo = m + 1} else {hi = m}
+		}
+		if lo < len(blocks) && uintptr(p) >= uintptr(blocks[lo]) {return lo}
+		return -1
+	}
+	for p in reach {
+		if i := find(blocks[:], p); i >= 0 {mark[i] = 1}
+	}
+	for p in kept {
+		if i := find(blocks[:], p); i >= 0 && mark[i] == 0 {mark[i] = 2}
+	}
+	n, bytes: [3]int
+	Site :: struct {
+		n, bytes: int,
+	}
+	sites: map[string]Site
+	defer delete(sites)
+	for b, i in blocks {
+		n[mark[i]] += 1
+		bytes[mark[i]] += int(b.size)
+		if mark[i] == 1 {continue}
+		loc, ok := heap_sites[block_data(b)]
+		key := ok ? fmt.tprintf("%s:%d %s", loc.file_path, loc.line, loc.procedure) : "(before census)"
+		if mark[i] == 2 {key = fmt.tprintf("kept %s", key)}
+		s := sites[key]
+		sites[key] = {s.n + 1, s.bytes + int(b.size)}
+	}
+	fmt.eprintfln("state census heap: %d blocks reached (%d bytes), %d kept (%d bytes), %d unreached (%d bytes)",
+		n[1], bytes[1], n[2], bytes[2], n[0], bytes[0])
+	for key, s in sites {fmt.eprintfln("  heap %s: %d blocks, %d bytes", key, s.n, s.bytes)}
+}
+
+// Before a load decodes the file's regions into new objects: free this
+// process's objects they replace, found by walking its regions as a save
+// does. A block reached only part way in (a slice of it) stays, as its
+// start is held elsewhere.
+@(private = "file")
+state_free_reached :: proc() {
+	reach: [dynamic]rawptr
+	defer delete(reach)
+	c := Codec_Put {
+		d     = &state_tmp,
+		reach = &reach,
+	}
+	defer {
+		delete(c.seen)
+		delete(c.order)
+	}
+	for r, i in snap_regions {
+		info := snap_region_info[i]
+		if info.plain {continue}
+		clear(&state_tmp)
+		_ = codec_put(&c, raw_data(r), info.ti, .None)
+	}
+	starts: map[rawptr]struct{}
+	defer delete(starts)
+	for p in reach {starts[p] = {}}
+	blocks := heap_blocks()
+	defer delete(blocks)
+	free_list: [dynamic]rawptr
+	defer delete(free_list)
+	for b in blocks {
+		if block_data(b) in starts {append(&free_list, block_data(b))}
+	}
+	for p in free_list {free(p, emu_allocator())}
 }
 
 // The regions a state file carries as bytes, encoded, and the ones only
@@ -439,7 +552,11 @@ state_apply_pointers :: proc(parts: ^State_Parts) {
 		l, _ := take_record(local, &lpos)
 		if l.name == snap_region_info[j].name {copy(r, l.b)} else {lpos = at}
 	}
-	take_heap(local, &lpos)
+	if state_has_heap(u32((^u32le)(raw_data(local))^)) {
+		take_heap(local, &lpos)
+	} else {
+		state_free_reached()
+	}
 	when !FLAT {co_stacks_take(local, &lpos)}
 	assert(lpos == len(local), "state file: local section size mismatch")
 	context.allocator = emu_allocator()

@@ -828,17 +828,27 @@ fileio_seek :: proc(fd: u32, offset: i32, whence: u32) -> i32 {
 }
 
 // Disc files stay open for the life of the process, one handle per path: a
-// snapshot may hold a handle the game closed after it was taken.
+// snapshot may hold a file the game closed after it was taken. Emulated
+// state holds the path (the key here, host memory), never the handle, so a
+// state file opens it again in another process.
 @(private)
-disc_files: map[string]^os.File
+disc_files: map[string]Disc_Host
+
+// An open host file and its path, the map's key: what a Disc_File holds.
+@(private = "file")
+Disc_Host :: struct {
+	f:    ^os.File,
+	path: string,
+}
 
 @(private)
-disc_open :: proc(path: string) -> (f: ^os.File, err: os.Error) {
+disc_open :: proc(path: string) -> (f: ^os.File, held: string, err: os.Error) {
 	context.allocator = core.host_allocator
-	if cached, ok := disc_files[path]; ok {return cached, nil}
+	if h, ok := disc_files[path]; ok {return h.f, h.path, nil}
 	f = os.open(path) or_return
-	disc_files[strings.clone(path)] = f
-	return f, nil
+	held = strings.clone(path)
+	disc_files[held] = {f, held}
+	return f, held, nil
 }
 
 // The iox_stat_t of a disc file or directory, as the cdrom device of the
@@ -888,7 +898,7 @@ disc_entry :: proc(name: string, layer: u8 = 0) -> (e: disc.Entry, ok: bool) {
 	path := disc_dir
 	if p, sub := host_path(name); sub {path = p} else if !root {return {}, false}
 	if os.is_dir(path) {return {dir = true}, true}
-	f, err := disc_open(path)
+	f, _, err := disc_open(path)
 	if err != nil {return {}, false}
 	size, _ := os.file_size(f)
 	return {size = u32(size)}, true
@@ -942,12 +952,13 @@ fileio_open :: proc(name: string, flags: u32) -> i32 {
 	return i32(len(fileio.files) - 1)
 }
 
-// A file of the disc: the host file holding it, its first LBA on the disc
-// image (0 under disc_dir) and its size. A file of the IOP's ROM (rom_file)
-// has no host file and no LBA: its bytes are `rom`.
+// A file of the disc: its host path under disc_dir ("" on the disc image),
+// its first LBA on the image (0 under disc_dir) and its size. A file of the
+// IOP's ROM (rom_file) has no host file and no LBA: its bytes are `rom`.
 @(private)
 Disc_File :: struct {
-	f:    ^os.File,
+	disc: bool, // a file of the disc, not the ROM
+	path: string,
 	lba:  u32,
 	size: i64,
 	rom:  []u8,
@@ -956,7 +967,7 @@ Disc_File :: struct {
 // Whether an fd slot holds a file, of the disc or the ROM.
 @(private)
 file_in_use :: proc(file: Disc_File) -> bool {
-	return file.f != nil || file.rom != nil
+	return file.disc || file.rom != nil
 }
 
 // The ROM's version, which rom0:ROMVER holds: 4 digits of version, the
@@ -1023,15 +1034,15 @@ disc_find :: proc(name: string, layer: u8 = 0) -> (file: Disc_File, path: string
 		if layer != 0 {return {}, "", false}
 		path = host_path(name) or_return
 		if os.is_dir(path) {return {}, "", false}
-		f, err := disc_open(path)
+		f, held, err := disc_open(path)
 		if err != nil {return {}, "", false}
 		size, _ := os.file_size(f)
-		return {f = f, size = size}, path, true
+		return {disc = true, path = held, size = size}, path, true
 	}
 	e := disc_lookup(name, layer) or_return
 	t := disc.track_of(&image, e.lba)
 	if e.dir || t == nil {return {}, "", false}
-	return {f = t.file, lba = e.lba, size = i64(e.size)}, "", true
+	return {disc = true, lba = e.lba, size = i64(e.size)}, "", true
 }
 
 // Read len(buf) bytes from byte pos of a disc file; the count read. The
@@ -1044,7 +1055,14 @@ disc_file_read :: proc(file: Disc_File, pos: i64, buf: []u8, spin := true) -> in
 	if image.volume != 0 {
 		return disc.read_at(&image, file.lba, pos, buf)
 	}
-	n, _ := os.read_at(file.f, buf, pos)
+	h, open := disc_files[file.path]
+	f := h.f
+	if !open {
+		err: os.Error
+		f, _, err = disc_open(file.path) // a state file's, from another process
+		if err != nil {return 0}
+	}
+	n, _ := os.read_at(f, buf, pos)
 	return max(n, 0)
 }
 
@@ -1270,7 +1288,7 @@ disc_sectors :: proc(lsn: u32, buf: []u8) {
 	found := false
 	for e in disc_extents {
 		if lsn < e.lsn || lsn >= e.lsn + e.sectors {continue}
-		if f, err := disc_open(e.path); err == nil {
+		if f, _, err := disc_open(e.path); err == nil {
 			_, _ = os.read_at(f, buf, i64(lsn - e.lsn) * DISC_SECTOR) // past the end stays zero
 		}
 		found = true

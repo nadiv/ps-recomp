@@ -11,8 +11,8 @@ import "ps:core"
 
 @(private = "file")
 Gd_File_Key :: struct {
-	f:   rawptr,
-	lba: u32,
+	path: string,
+	lba:  u32,
 }
 
 @(private = "file")
@@ -34,7 +34,7 @@ gd_extents: [dynamic]Gd_Extent
 gd_note :: proc(file: Disc_File, lsn: u32, name: string) {
 	if !core.gamedata.on || file.rom != nil {return}
 	context.allocator = core.long_allocator()
-	key := Gd_File_Key{file.f, file.lba}
+	key := Gd_File_Key{file.path, file.lba}
 	if key not_in gd_files {gd_files[key] = strings.clone(core.gamedata_disc_path(name))}
 	if lsn == 0 {return}
 	for e in gd_extents {
@@ -49,7 +49,7 @@ gd_note :: proc(file: Disc_File, lsn: u32, name: string) {
 @(private)
 gd_file_load :: proc(cpu: core.Gamedata_Cpu, file: Disc_File, pos: i64, dest: u32, data: []u8) {
 	if !core.gamedata.on || file.rom != nil {return}
-	name := gd_files[{file.f, file.lba}] or_else fmt.tprintf("lsn:%08x", file.lba)
+	name := gd_files[{file.path, file.lba}] or_else fmt.tprintf("lsn:%08x", file.lba)
 	core.gamedata_load(cpu, name, u64(pos), dest, data)
 }
 

@@ -44,6 +44,18 @@ Codec_Put :: struct {
 	seen:  map[rawptr]i32,
 	order: [dynamic]rawptr, // seen's objects by index
 	why:   string, // the path to what could not be encoded
+	// When set: the start of each piece of memory the walk read through a
+	// slice, dynamic array, string, map or owned pointer (a load frees the
+	// heap blocks these start, as the decoded copies replace them).
+	reach: ^[dynamic]rawptr,
+	// When set (census): the non-zero words of "keep" and "drop" fields,
+	// which may point into the heap without the walk reaching it.
+	kept:  ^[dynamic]rawptr,
+}
+
+@(private = "file")
+codec_reach :: proc(c: ^Codec_Put, p: rawptr) {
+	if c.reach != nil && p != nil {append(c.reach, p)}
 }
 
 // A region that does not encode leaves no owned object behind (from the
@@ -134,7 +146,14 @@ codec_fail :: proc(c: ^Codec_Put, what: string) -> bool {
 @(private)
 codec_put :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info, mode: Codec_Mode) -> bool {
 	switch mode {
-	case .Keep, .Drop: return true
+	case .Keep, .Drop:
+		if c.kept != nil {
+			words := ([^]rawptr)(p)[:ti.size / size_of(rawptr)]
+			for w in words {
+				if w != nil {append(c.kept, w)}
+			}
+		}
+		return true
 	case .Own: return codec_put_own(c, p, ti)
 	case .None:
 	}
@@ -159,15 +178,18 @@ codec_put :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info, mode: Codec_
 	case runtime.Type_Info_Slice:
 		s := (^runtime.Raw_Slice)(p)^
 		put_u64(c, u64(s.len))
+		codec_reach(c, s.data)
 		return codec_put_elems(c, s.data, v.elem, s.len)
 	case runtime.Type_Info_Dynamic_Array:
 		a := (^runtime.Raw_Dynamic_Array)(p)^
 		put_u64(c, u64(a.len))
+		codec_reach(c, a.data)
 		return codec_put_elems(c, a.data, v.elem, a.len)
 	case runtime.Type_Info_String:
 		if v.is_cstring {break}
 		s := (^runtime.Raw_String)(p)^
 		put_u64(c, u64(s.len))
+		codec_reach(c, s.data)
 		put_raw(c, s.data, s.len)
 		return true
 	case runtime.Type_Info_Map: return codec_put_map(c, p, ti, v)
@@ -229,6 +251,7 @@ codec_put_own :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info) -> bool 
 		if v.elem == nil {return codec_fail(c, "an owned rawptr")}
 		c.seen[obj] = i32(len(c.order))
 		append(&c.order, obj)
+		codec_reach(c, obj)
 		tag := OWN_NEW
 		put_raw(c, &tag, 4)
 		return codec_put(c, obj, v.elem, .None)
@@ -240,6 +263,7 @@ codec_put_own :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info) -> bool 
 codec_put_map :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info, v: runtime.Type_Info_Map) -> bool {
 	m := any{p, ti.id}
 	put_u64(c, u64(reflect.length(m)))
+	codec_reach(c, rawptr(runtime.map_data((^runtime.Raw_Map)(p)^)))
 	it := 0
 	for i := 0; i < CODEC_LEN_MAX; i += 1 {
 		key, val, ok := reflect.iterate_map(m, &it)
