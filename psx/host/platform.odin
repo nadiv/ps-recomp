@@ -734,6 +734,12 @@ widescreen_on :: proc() -> bool {
 	return render.wide_margin() > 0 && gpu.display.w == render.WIDE_COLS && gpu.display.x == 0 && !gpu.display.depth24
 }
 
+// Whether a pass's picture of the frame buffer at column x is taken from the
+// wide target (capture_extra_frame).
+extra_frame_wide :: proc(x: i32) -> bool {
+	return widescreen_on() && x & (render.VRAM_W - 1) == 0
+}
+
 // The wide target's area a wide picture of the frame buffer at row y shows.
 @(private)
 widescreen_area :: proc(y, h: i32) -> (i32, i32, i32, i32) {
@@ -1159,7 +1165,7 @@ capture_extra_frame :: proc(x, y: i32, step: int) {
 	render.extra.w, render.extra.h = gpu.display.w, gpu.display.h
 	render.hi_touch(render.extra.x, render.extra.y, render.extra.w, render.extra.h)
 	x, y, w, h := render.extra.x, render.extra.y, render.extra.w, render.extra.h
-	host.extra_wide = widescreen_on() && x == 0
+	host.extra_wide = extra_frame_wide(x)
 	if host.extra_wide {
 		x, y, w, h = widescreen_area(y, h)
 	}

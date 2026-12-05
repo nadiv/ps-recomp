@@ -312,7 +312,7 @@ raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
 				sync_cause = .Other
 			}
 			texture_cells(&raster.reads, &d.env.st, &d.m, add = true)
-			if hi_only.on && !hi_only.missed && texture_cells(&hi_only.cells, &d.env.st, &d.m) {
+			if hi_only.on && !hi_only.missed && !d.m.from_wide && texture_cells(&hi_only.cells, &d.env.st, &d.m) {
 				hi_only.missed = true
 			}
 		}
