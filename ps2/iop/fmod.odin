@@ -125,7 +125,7 @@ streams: [dynamic]^Stream
 // One per EE channel slot in the update block.
 @(private = "file")
 Voice :: struct {
-	sample:   ^Sample,
+	sample:   ^Sample `snap:"own"`, // one of samples' objects
 	pos:      u64, // 32.32 frames
 	freq:     i32,
 	vol:      u8,
@@ -604,7 +604,7 @@ stream_play :: proc(p: [^]u32) -> u32 {
 // An FSB3 bank: header, sample headers, then the sample data back to back.
 @(private = "file")
 Fsb_Entry :: struct {
-	sample: ^Sample, // header fields; no PCM yet
+	sample: ^Sample `snap:"own"`, // header fields; no PCM yet
 	offset: u32, // data position in the bank
 	bytes:  u32,
 }
@@ -846,9 +846,9 @@ fmod_mix :: proc(out: []i32) {
 // Emulated state, saved and restored by snapshots (snap.odin).
 fmod_snap :: proc() {
 	core.snap_add(&heap)
-	core.snap_add(&samples)
-	core.snap_add(&songs)
-	core.snap_add(&streams)
+	core.snap_add_own(&samples)
+	core.snap_add_own(&songs)
+	core.snap_add_own(&streams)
 	core.snap_add(&voices)
 	core.snap_add(&num_voices)
 	core.snap_add(&sfx_volume)

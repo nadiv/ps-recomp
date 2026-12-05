@@ -59,6 +59,7 @@ odin run tests/ps2_iop -collection:ps=.
 odin run tests/iop_thread_grow -collection:ps=.
 odin run tests/iop_thread_grow -collection:ps=. -define:PS_FLAT=true
 odin run tests/rollback -collection:ps=. -define:PS_FLAT=true
+odin run tests/state_flat -collection:ps=. -define:PS_FLAT=true
 odin run tests/ps2_interp -collection:ps=.
 odin run tests/ps2_interp -collection:ps=. -define:FALLBACK_COUNT=true
 odin run tests/ee_syscall_handler -collection:ps=.

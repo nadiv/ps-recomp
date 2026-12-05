@@ -92,6 +92,7 @@ Snap_Region_Info :: struct {
 	name:  string,
 	ti:    ^runtime.Type_Info,
 	plain: bool,
+	own:   bool, // snap_add_own: a state file encodes it as "own"
 }
 @(private)
 snap_region_info: [dynamic]Snap_Region_Info
@@ -130,7 +131,14 @@ heap_sites_on: bool
 // caller's file and expression.
 snap_add :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
 	append(&snap_regions, mem.ptr_to_bytes(p))
-	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), type_plain(type_info_of(T))})
+	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), type_plain(type_info_of(T)), false})
+}
+
+// snap_add of a global whose pointers own their objects, as a struct
+// field tagged `snap:"own"` (state_codec.odin): a table of pointers.
+snap_add_own :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
+	append(&snap_regions, mem.ptr_to_bytes(p))
+	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), false, true})
 }
 
 // Register bytes of emulated state, elements of type elem when it is given
@@ -140,7 +148,7 @@ snap_add_bytes :: proc(b: []u8, name: string, elem: ^runtime.Type_Info = nil) {
 	plain := elem == nil || type_plain(elem)
 	assert(elem == nil || (plain ? len(b) % elem.size == 0 : len(b) == elem.size), "snap_add_bytes: bytes are not of type elem")
 	append(&snap_regions, b)
-	append(&snap_region_info, Snap_Region_Info{name, elem, plain})
+	append(&snap_region_info, Snap_Region_Info{name, elem, plain, false})
 }
 
 // Map `n` bytes (a multiple of the page size) of zeroed emulated memory.

@@ -40,7 +40,7 @@ Mcraw_Block :: [MCRAW_BLOCK]u8
 
 Mcraw_Card :: struct {
 	present: bool,
-	blocks:  [MCRAW_BLOCKS]^Mcraw_Block, // nil: erased
+	blocks:  [MCRAW_BLOCKS]^Mcraw_Block `snap:"own"`, // nil: erased
 }
 
 mcraw: [MCRAW_PORTS]Mcraw_Card

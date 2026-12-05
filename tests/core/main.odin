@@ -42,10 +42,13 @@ Coded :: struct {
 	a:    ^Coded_Obj `snap:"own"`,
 	b:    ^Coded_Obj `snap:"own"`, // the same object as a
 	none: ^Coded_Obj `snap:"own"`,
+	objs: [dynamic]^Coded_Obj `snap:"own"`, // a, then one of its own
 	keep: rawptr `snap:"keep"`,
 	drop: rawptr `snap:"drop"`,
 }
 coded: Coded
+// A table of owned pointers (snap_add_own): a, then nil.
+coded_table: [dynamic]^Coded_Obj
 
 STATE_PATH :: "core_test_state.bin"
 STATE_BAD :: "core_test_state_bad.bin"
@@ -185,6 +188,11 @@ coded_set :: proc(x: int) {
 	coded.a = new(Coded_Obj)
 	coded.a^ = {x, "obj"}
 	coded.b = coded.a
+	coded.objs = make([dynamic]^Coded_Obj)
+	append(&coded.objs, coded.a, new(Coded_Obj))
+	coded.objs[1]^ = {x + 1, "own"}
+	coded_table = make([dynamic]^Coded_Obj)
+	append(&coded_table, coded.a, nil)
 	coded.keep = rawptr(uintptr(0x1000 + x))
 	coded.drop = rawptr(uintptr(0x2000 + x))
 }
@@ -196,9 +204,11 @@ coded_check :: proc() {
 	ok := len(c.vals) == 3 && c.vals[2] == 202 && len(c.list) == 1 && c.list[0] == -20
 	ok &&= len(c.tags) == 2 && c.tags[20] == "at" && c.tags[21] == "after"
 	ok &&= c.a != nil && c.a == c.b && c.a.n == 20 && c.a.name == "obj" && c.none == nil
+	ok &&= len(c.objs) == 2 && c.objs[0] == c.a && c.objs[1] != nil && c.objs[1].n == 21 && c.objs[1].name == "own"
+	ok &&= len(coded_table) == 2 && coded_table[0] == c.a && coded_table[1] == nil
 	ok &&= c.keep == rawptr(uintptr(0x1000 + 49)) && c.drop == nil
 	if !ok {
-		fmt.eprintln("FAIL state file codec:", c.vals, c.list, c.tags, c.a, c.b == c.a, c.keep, c.drop)
+		fmt.eprintln("FAIL state file codec:", c.vals, c.list, c.tags, c.a, c.b == c.a, c.objs, coded_table, c.keep, c.drop)
 		os.exit(1)
 	}
 	fmt.println("ok state file codec")
@@ -245,6 +255,7 @@ main :: proc() {
 	core.snap_init(1 << 20)
 	core.snap_add(&frame)
 	core.snap_add(&coded)
+	core.snap_add_own(&coded_table)
 	ram = core.snap_area(32 * 4096, "ram")
 	os.set_env(core.env_name("PRESS"), PRESS)
 	if !core.input_script_load(2, u32(len(ram))) || len(core.input.script) != 4 {

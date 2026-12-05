@@ -11,7 +11,9 @@
 // A struct field's `snap` tag says otherwise:
 // - "own": a pointer whose object the state owns: the object goes by value
 //   the first time the region reaches it, and by its index after, so two
-//   pointers to one object load as two pointers to one new object.
+//   pointers to one object load as two pointers to one new object. On an
+//   array, slice or dynamic array it applies to each element. A region
+//   registered with snap_add_own is "own" as a whole.
 // - "keep": a binding made at init that every process makes the same (a
 //   slice of a fixed buffer, a renderer's entry point): nothing is saved
 //   and a load leaves it as it is.
@@ -48,8 +50,9 @@ Codec_Put :: struct {
 	// slice, dynamic array, string, map or owned pointer (a load frees the
 	// heap blocks these start, as the decoded copies replace them).
 	reach: ^[dynamic]rawptr,
-	// When set (census): the non-zero words of "keep" and "drop" fields,
-	// which may point into the heap without the walk reaching it.
+	// When set: the non-zero words of "keep" fields, which may point into
+	// the heap without the walk reaching it, and which a load leaves as
+	// they are. ("drop" fields load zeroed, so none of theirs is kept.)
 	kept:  ^[dynamic]rawptr,
 }
 
@@ -146,7 +149,7 @@ codec_fail :: proc(c: ^Codec_Put, what: string) -> bool {
 @(private)
 codec_put :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info, mode: Codec_Mode) -> bool {
 	switch mode {
-	case .Keep, .Drop:
+	case .Keep:
 		if c.kept != nil {
 			words := ([^]rawptr)(p)[:ti.size / size_of(rawptr)]
 			for w in words {
@@ -154,6 +157,7 @@ codec_put :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info, mode: Codec_
 			}
 		}
 		return true
+	case .Drop: return true
 	case .Own: return codec_put_own(c, p, ti)
 	case .None:
 	}
@@ -232,11 +236,21 @@ codec_put_elems :: proc(c: ^Codec_Put, p: rawptr, elem: ^runtime.Type_Info, n: i
 }
 
 // An owned pointer: nil, an index of an object written before, or the
-// object itself.
+// object itself. Owned pointers in an array, slice or dynamic array: each.
 @(private = "file")
 codec_put_own :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info) -> bool {
 	#partial switch v in runtime.type_info_base(ti).variant {
 	case runtime.Type_Info_Array: return codec_put_elems(c, p, v.elem, v.count, .Own)
+	case runtime.Type_Info_Slice:
+		s := (^runtime.Raw_Slice)(p)^
+		put_u64(c, u64(s.len))
+		codec_reach(c, s.data)
+		return codec_put_elems(c, s.data, v.elem, s.len, .Own)
+	case runtime.Type_Info_Dynamic_Array:
+		a := (^runtime.Raw_Dynamic_Array)(p)^
+		put_u64(c, u64(a.len))
+		codec_reach(c, a.data)
+		return codec_put_elems(c, a.data, v.elem, a.len, .Own)
 	case runtime.Type_Info_Pointer:
 		obj := (^rawptr)(p)^
 		if obj == nil {
@@ -331,7 +345,7 @@ codec_get_elems :: proc(c: ^Codec_Get, p: rawptr, elem: ^runtime.Type_Info, n: i
 
 // A length and that many elements, in new memory (nil when dry or empty).
 @(private = "file")
-codec_get_block :: proc(c: ^Codec_Get, elem: ^runtime.Type_Info) -> (n: int, data: rawptr, ok: bool) {
+codec_get_block :: proc(c: ^Codec_Get, elem: ^runtime.Type_Info, mode := Codec_Mode.None) -> (n: int, data: rawptr, ok: bool) {
 	n = get_len(c) or_return
 	if n == 0 {return 0, nil, true}
 	if !c.dry {
@@ -339,13 +353,21 @@ codec_get_block :: proc(c: ^Codec_Get, elem: ^runtime.Type_Info) -> (n: int, dat
 		data, err = mem.alloc(elem.size * n, elem.align)
 		if err != nil {return}
 	}
-	return n, data, codec_get_elems(c, data, elem, n)
+	return n, data, codec_get_elems(c, data, elem, n, mode)
 }
 
 @(private = "file")
 codec_get_own :: proc(c: ^Codec_Get, p: rawptr, ti: ^runtime.Type_Info) -> bool {
 	#partial switch v in runtime.type_info_base(ti).variant {
 	case runtime.Type_Info_Array: return codec_get_elems(c, p, v.elem, v.count, .Own)
+	case runtime.Type_Info_Slice:
+		n, data, ok := codec_get_block(c, v.elem, .Own)
+		if ok && !c.dry {(^runtime.Raw_Slice)(p)^ = {data, n}}
+		return ok
+	case runtime.Type_Info_Dynamic_Array:
+		n, data, ok := codec_get_block(c, v.elem, .Own)
+		if ok && !c.dry {(^runtime.Raw_Dynamic_Array)(p)^ = {data, n, n, context.allocator}}
+		return ok
 	case runtime.Type_Info_Pointer:
 		tag: i32
 		dry := c.dry

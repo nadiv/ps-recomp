@@ -109,8 +109,16 @@ state_header :: proc() -> State_Header {
 // The layout hash of region i (0 for bytes of no stated type).
 @(private = "file")
 region_hash :: proc(i: int) -> u64 {
-	ti := snap_region_info[i].ti
-	return ti == nil ? 0 : state_layout_hash(ti)
+	info := snap_region_info[i]
+	if info.ti == nil {return 0}
+	h := state_layout_hash(info.ti)
+	return info.own ? h ~ 0x6f776e : h // "own"
+}
+
+// How a state file encodes region i as a whole.
+@(private = "file")
+region_mode :: proc(i: int) -> Codec_Mode {
+	return snap_region_info[i].own ? .Own : .None
 }
 
 @(private = "file")
@@ -232,7 +240,7 @@ state_put_codec :: proc(d: ^[dynamic]u8) -> (local: [dynamic]int) {
 		clear(&state_tmp)
 		c.why = ""
 		at := len(c.order)
-		if !codec_put(&c, raw_data(r), info.ti, .None) {
+		if !codec_put(&c, raw_data(r), info.ti, region_mode(i)) {
 			codec_put_undo(&c, at)
 			append(&local, i)
 			if census {fmt.eprintfln("  local %s %d: %s", info.name, len(r), c.why)}
@@ -286,30 +294,35 @@ block_data :: proc(b: ^mem.Buddy_Block) -> rawptr {
 	return rawptr(uintptr(b) + uintptr(emu_heap.alignment))
 }
 
+// The index in blocks (by address) of the block p points into, or -1.
+@(private = "file")
+block_find :: proc(blocks: []^mem.Buddy_Block, p: rawptr) -> int {
+	lo, hi := 0, len(blocks)
+	for lo < hi {
+		m := (lo + hi) / 2
+		if uintptr(blocks[m]) + uintptr(blocks[m].size) <= uintptr(p) {lo = m + 1} else {hi = m}
+	}
+	if lo < len(blocks) && uintptr(p) >= uintptr(blocks[lo]) {return lo}
+	return -1
+}
+
 // The heap blocks the encoded regions reach (data start or inside), those
-// only a "keep" or "drop" word points into, and the rest by call site.
+// only a "keep" word points into, those both reach (a load would free them
+// under the keep word: state_free_reached leaves them, and says so), and
+// the rest, by call site.
 @(private = "file")
 state_heap_census :: proc(reach, kept: []rawptr) {
 	blocks := heap_blocks()
 	defer delete(blocks)
-	mark := make([]u8, len(blocks)) // 1 reached, 2 kept
+	mark := make([]u8, len(blocks)) // bit 0 reached, bit 1 kept
 	defer delete(mark)
-	find :: proc(blocks: []^mem.Buddy_Block, p: rawptr) -> int {
-		lo, hi := 0, len(blocks)
-		for lo < hi {
-			m := (lo + hi) / 2
-			if uintptr(blocks[m]) + uintptr(blocks[m].size) <= uintptr(p) {lo = m + 1} else {hi = m}
-		}
-		if lo < len(blocks) && uintptr(p) >= uintptr(blocks[lo]) {return lo}
-		return -1
-	}
 	for p in reach {
-		if i := find(blocks[:], p); i >= 0 {mark[i] = 1}
+		if i := block_find(blocks[:], p); i >= 0 {mark[i] |= 1}
 	}
 	for p in kept {
-		if i := find(blocks[:], p); i >= 0 && mark[i] == 0 {mark[i] = 2}
+		if i := block_find(blocks[:], p); i >= 0 {mark[i] |= 2}
 	}
-	n, bytes: [3]int
+	n, bytes: [4]int
 	Site :: struct {
 		n, bytes: int,
 	}
@@ -322,25 +335,32 @@ state_heap_census :: proc(reach, kept: []rawptr) {
 		loc, ok := heap_sites[block_data(b)]
 		key := ok ? fmt.tprintf("%s:%d %s", loc.file_path, loc.line, loc.procedure) : "(before census)"
 		if mark[i] == 2 {key = fmt.tprintf("kept %s", key)}
+		if mark[i] == 3 {key = fmt.tprintf("REACHED AND KEPT %s", key)}
 		s := sites[key]
 		sites[key] = {s.n + 1, s.bytes + int(b.size)}
 	}
-	fmt.eprintfln("state census heap: %d blocks reached (%d bytes), %d kept (%d bytes), %d unreached (%d bytes)",
-		n[1], bytes[1], n[2], bytes[2], n[0], bytes[0])
+	fmt.eprintfln("state census heap: %d blocks reached (%d bytes), %d kept (%d bytes), %d both (%d bytes), %d unreached (%d bytes)",
+		n[1], bytes[1], n[2], bytes[2], n[3], bytes[3], n[0], bytes[0])
 	for key, s in sites {fmt.eprintfln("  heap %s: %d blocks, %d bytes", key, s.n, s.bytes)}
 }
 
 // Before a load decodes the file's regions into new objects: free this
 // process's objects they replace, found by walking its regions as a save
 // does. A block reached only part way in (a slice of it) stays, as its
-// start is held elsewhere.
+// start is held elsewhere; so does one a "keep" word points into, as the
+// load leaves that word as it is (said on stderr: the keep field then holds
+// this process's object, not the file's).
 @(private = "file")
 state_free_reached :: proc() {
-	reach: [dynamic]rawptr
-	defer delete(reach)
+	reach, kept: [dynamic]rawptr
+	defer {
+		delete(reach)
+		delete(kept)
+	}
 	c := Codec_Put {
 		d     = &state_tmp,
 		reach = &reach,
+		kept  = &kept,
 	}
 	defer {
 		delete(c.seen)
@@ -350,17 +370,29 @@ state_free_reached :: proc() {
 		info := snap_region_info[i]
 		if info.plain {continue}
 		clear(&state_tmp)
-		_ = codec_put(&c, raw_data(r), info.ti, .None)
+		_ = codec_put(&c, raw_data(r), info.ti, region_mode(i))
 	}
 	starts: map[rawptr]struct{}
 	defer delete(starts)
 	for p in reach {starts[p] = {}}
 	blocks := heap_blocks()
 	defer delete(blocks)
+	held := make([]bool, len(blocks))
+	defer delete(held)
+	for p in kept {
+		if i := block_find(blocks[:], p); i >= 0 {held[i] = true}
+	}
 	free_list: [dynamic]rawptr
 	defer delete(free_list)
-	for b in blocks {
-		if block_data(b) in starts {append(&free_list, block_data(b))}
+	for b, i in blocks {
+		if block_data(b) not_in starts {continue}
+		if held[i] {
+			loc, _ := heap_sites[block_data(b)]
+			fmt.eprintfln("state load: a keep field points into a heap block the file replaces (%p, %d bytes, %s:%d); left unfreed",
+				block_data(b), b.size, loc.file_path, loc.line)
+			continue
+		}
+		append(&free_list, block_data(b))
 	}
 	for p in free_list {free(p, emu_allocator())}
 }
@@ -478,7 +510,7 @@ state_check_pointers :: proc(parts: ^State_Parts) -> string {
 		if c, ok := take_record(codec, &cpos); ok && c.name == info.name {
 			if c.hash != region_hash(j) {return fmt.tprintf("%s: its layout changed", c.name)}
 			g.src, g.pos = c.b, 0
-			ok = codec_get(&g, nil, info.ti, .None) && g.pos == len(c.b)
+			ok = codec_get(&g, nil, info.ti, region_mode(j)) && g.pos == len(c.b)
 			if !ok {return fmt.tprintf("%s: its record does not decode", c.name)}
 			continue
 		}
@@ -573,7 +605,7 @@ state_apply_pointers :: proc(parts: ^State_Parts) {
 			continue
 		}
 		g.src, g.pos = c.b, 0
-		ok := codec_get(&g, raw_data(r), info.ti, .None)
+		ok := codec_get(&g, raw_data(r), info.ti, region_mode(j))
 		assert(ok && g.pos == len(c.b), "state file: an encoded region changed after its check")
 	}
 }
