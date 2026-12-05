@@ -21,6 +21,16 @@ import "ps:core"
 // This build has the GPU GS (a wasm build has none: gpu_wasi.odin).
 HW :: true
 
+// hw_draw's vertices, before they are copied to the slot. Static, not on the
+// stack: prim_write reads them back right after box_write's stores to
+// hw.page_seq, and a load whose address matches a store's in the low 12 bits
+// waits for it (4K aliasing). On the stack, the call depth decided whether
+// they matched: a game resumed from a FLAT state (ps2/kernel cross.odin) ran
+// hw_draw 0x280 bytes deeper, and Jak took 27.5 ms a frame there against
+// 21.6 from boot. Here the distance is fixed by the link.
+@(private)
+hw_out: [6]Hw_Vert
+
 @(private)
 VERT_CAP :: 1 << 18 // vertices per slot (20 MiB)
 @(private)
@@ -1286,8 +1296,9 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	}
 
 	// Built here and copied once: s.verts is mapped write-combined memory,
-	// and reading it back (uv_clamp) stalls on every load.
-	out: [6]Hw_Vert
+	// and reading it back (uv_clamp) stalls on every load. Off the stack
+	// (hw_out), so the stack depth hw_draw is called at cannot move it.
+	out := &hw_out
 	n := 0
 	switch kind {
 	case 3, 4, 5: // triangles
