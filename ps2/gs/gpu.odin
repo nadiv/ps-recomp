@@ -461,7 +461,9 @@ hw_flush_upload :: proc() {
 		count  = u.count,
 		layers = hw.scale * hw.scale,
 	}
-	pages_write(rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1))
+	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
+	pages_write(span)
+	if tex_dump_on {tdump_flushed(span)}
 	hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1)
 }
 
@@ -511,6 +513,7 @@ hw_download :: proc() {
 // w), already unpacked to one word each.
 @(private)
 hw_upload :: proc(psm, bp, bw, x0, y0, w, start: u32, px: []u32) {
+	if tex_dump_on {tdump_upload(psm, bp, bw, x0, y0, w, start, px)}
 	px, start := px, start
 	for len(px) > 0 {
 		s := &hw.slots[hw.cur]
@@ -1044,6 +1047,7 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	if c.tme {
 		st.dec, st.dec_ls = hw_dec(t, &st, tex)
 		hw.dec_seq = hw.seq
+		if tex_dump_on {tdump_bind(c, tex)}
 		// Not decoded but sharing a page with the frame or depth buffer: the
 		// pages as they stand before the primitive, as hw_dec takes them.
 		if st.dec == 0 && (spans_meet(tex, fb) || spans_meet(tex, z)) {
@@ -1216,6 +1220,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		out[3], out[4], out[5] = r, rd, d
 		n = 6
 	}
+	if tex_dump_on && c.tme {tdump_uv(out[:n], c.fst)}
 	if c.tme && c.tex.bilinear && hw.scale > 1 && kind >= 3 {uv_clamp(out[:n], c.fst, c.tex.w, c.tex.h)}
 	if kind == 6 && hw.scale > 1 {sprite_snap(out[:n], c.tme && !c.tex.bilinear, c.fst, c.tex.w, c.tex.h)}
 	copy(([^]Hw_Vert)(s.verts.ptr)[s.nverts:][:n], out[:n])

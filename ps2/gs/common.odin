@@ -8,6 +8,10 @@ import "core:mem"
 // Set by hw_init: draws, transfers and scanout go to the GPU.
 hw_on: bool
 
+// Set by tex_dump_init (texdump.odin): PS_TEXTURE_DUMP writes the textures
+// draws sample.
+tex_dump_on: bool
+
 @(private)
 PAGES :: 512 // 8 KiB pages of local memory
 
