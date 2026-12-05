@@ -196,6 +196,13 @@ hw: struct {
 	owner:               [PAGES]u32,
 	fb_key, z_key:       u32,
 	fb_marked:           bool, // the current state's frame/depth pages are in dirty
+	// Pages textures read straight from local memory since the last barrier.
+	// Fragments of different primitives at different pixels run in no fixed
+	// order, so a primitive writing one of them could land before an earlier
+	// primitive's read: the write waits for the barrier.
+	tex_read:            Page_Set,
+	tex_reads:           [7][2]u32, // the current state's levels read from local memory
+	tex_nreads:          int,
 	tex_ok:              bool, // the current state's texture misses dirty
 	fb_pages, z_pages:   [2]u32, // first page, count
 	tex_pages:           [2]u32,
@@ -346,7 +353,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 @(private)
 hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	core.vk_barrier(cmd)
-	hw.dirty = {}
+	hw.dirty, hw.tex_read = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
@@ -428,7 +435,7 @@ hw_split :: proc() {
 	hw_flush_draws()
 	hw_end_render()
 	hw.barrier_due = true
-	hw.dirty = {}
+	hw.dirty, hw.tex_read = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
@@ -1128,6 +1135,9 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	([^]Hw_State)(s.states.ptr)[s.nstates] = st
 	s.nstates += 1
 	hw.fb_pages, hw.z_pages, hw.tex_pages, hw.tex_meet = fb, z, tex, meet
+	// A decoded texture reads hw.dec, a snapped one hw.snap: neither reads
+	// the pages a later primitive writes.
+	hw.tex_reads, hw.tex_nreads = levels, c.tme && st.dec == 0 && !meet ? nl : 0
 	hw.fb_key, hw.z_key = layout_key(c.fpsm, c.fbp, c.fbw), layout_key(c.zpsm, c.zbp, c.fbw)
 	hw.fb_marked, hw.tex_ok = false, false
 	return hw.state_idx
@@ -1214,7 +1224,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	}
 	hw_flush_upload()
 	st := hw_state(c)
-	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key)) {
+	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key) || pages_hit(&hw.tex_read, hw.fb_pages) || pages_hit(&hw.tex_read, hw.z_pages)) {
 		hw_split()
 	}
 	if c.tme && !hw.tex_ok {
@@ -1224,6 +1234,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	if !hw.fb_marked {
 		pages_mark_owner(hw.fb_pages, hw.fb_key)
 		pages_mark_owner(hw.z_pages, hw.z_key)
+		for l in hw.tex_reads[:hw.tex_nreads] {pages_mark(&hw.tex_read, l)}
 		hw.fb_marked, hw.tex_ok = true, false
 	}
 

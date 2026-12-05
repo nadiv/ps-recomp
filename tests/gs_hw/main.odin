@@ -8,8 +8,10 @@
 // own (the GPU GS starts once a process). Two cases instead upload over a
 // decoded texture between two samples of it, for the pages a transfer
 // writes, one of them a single page; one draws two sprites per state, the
-// second sampling what the first wrote. The clut cases repeat a CLUT load,
-// CSM1 and CT16 CSM2, with nothing, an upload, a draw, a depth-only draw,
+// second sampling what the first wrote; one samples a texture apart from
+// its frame and then writes over the texture with another draw in the same
+// pass. The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
+// nothing, an upload, a draw, a depth-only draw,
 // or a partial load of another key between (the GPU GS skips a repeat
 // whose source pages nobody wrote), and draw with no load after a save
 // state is loaded back and in the next frame. The clut hit cases reload an
@@ -79,6 +81,7 @@ CASES := [?]Case {
 	{"t8 odd width", t8_odd_width},
 	{"one page", one_page},
 	{"halves", halves},
+	{"read then write", read_then_write},
 	{"earlier draw", earlier_draw},
 	{"untouched", untouched},
 	{"mip on frame", mip_frame},
@@ -404,6 +407,34 @@ mip_frame :: proc() {
 mip_apart :: proc() {
 	mip_setup(64 * 32)
 	for p in 1 ..= u64(PASSES) {mip_pass(p)}
+}
+
+@(private = "file")
+WAR_PASSES :: 14
+
+// Per pass a sprite samples a picture apart from its frame (region clamp,
+// so undecoded: read from local memory as it stands), bottom row first,
+// then an untextured sprite writes over the picture, top row first. Fragments of different
+// primitives run in no fixed order on the GPU, so the second must wait for
+// the first's reads: each pass draws into a frame of its own, keeping what
+// its first sprite saw, the picture as the pass before left it.
+@(private = "file")
+read_then_write :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(WAR_PASSES) {
+		setup(32 + 28 * p | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, 8 | ((H + 31) << 4 + 8) << 16) // UV: rows 255 down to 32
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x03, W << 4 + 8 | (31 << 4 + 8) << 16)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+		gs.gs_write(0x4c, 4 << 16) // FRAME_1: the picture
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x405060 + p * 0x030507)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+	}
 }
 
 // The frame as a texture, region clamp, undecoded: per pass two sprites on
