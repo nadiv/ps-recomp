@@ -84,11 +84,13 @@ host_allocator: runtime.Allocator
 @(private)
 snap_regions: [dynamic][]u8
 
-// Per snap_regions entry: its name, and whether it is plain (holds no host
-// pointer, so a state file can carry it to another process).
+// Per snap_regions entry: its name, its type (a region of bytes: the type
+// of its elements, or nil for bytes), and whether it is plain (holds no host
+// pointer, so a state file carries it as bytes).
 @(private)
 Snap_Region_Info :: struct {
 	name:  string,
+	ti:    ^runtime.Type_Info,
 	plain: bool,
 }
 @(private)
@@ -120,13 +122,18 @@ emu_heap_mem: []u8
 // Register a global as emulated state, named for state files by the
 // caller's file and expression.
 snap_add :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
-	snap_add_bytes(mem.ptr_to_bytes(p), snap_name(loc, expr), type_plain(type_info_of(T)))
+	append(&snap_regions, mem.ptr_to_bytes(p))
+	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), type_plain(type_info_of(T))})
 }
 
-// Register bytes of emulated state; plain when they hold no host pointer.
-snap_add_bytes :: proc(b: []u8, name: string, plain: bool) {
+// Register bytes of emulated state, elements of type elem when it is given
+// (for a state file's layout check and encoding). Bytes holding a host
+// pointer must be one value of type elem, which a state file encodes.
+snap_add_bytes :: proc(b: []u8, name: string, elem: ^runtime.Type_Info = nil) {
+	plain := elem == nil || type_plain(elem)
+	assert(elem == nil || (plain ? len(b) % elem.size == 0 : len(b) == elem.size), "snap_add_bytes: bytes are not of type elem")
 	append(&snap_regions, b)
-	append(&snap_region_info, Snap_Region_Info{name, plain})
+	append(&snap_region_info, Snap_Region_Info{name, elem, plain})
 }
 
 // Map `n` bytes (a multiple of the page size) of zeroed emulated memory.

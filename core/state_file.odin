@@ -1,12 +1,15 @@
 // State files: a save state written to disk, in named sections.
 //
-// The part of a snapshot that names no host memory (plain regions, which
-// type_plain finds pointer-free, and the snap_area memory) goes by name and
-// size, so a load checks that this build registers the same state. The rest
-// (regions holding pointers, the emulated heap, coroutine stacks) is only
-// valid in the process that wrote it: it goes in the "local" section,
-// stamped with a per-process nonce, and a load from another process refuses
-// the file. Hooks with put/get add their GPU-side state ("hooks").
+// Every region goes as a record of its name and its layout hash
+// (state_layout_hash), so a load checks that this build registers the same
+// state, laid out the same. Plain regions (type_plain finds them pointer-free)
+// and the snap_area memory go as their bytes ("plain", "areas"); a region
+// holding pointers goes encoded by its type ("codec", state_codec.odin) when
+// every pointer in it is one the encoding covers. The rest (regions that
+// cannot be encoded yet, the emulated heap, coroutine stacks) is only valid
+// in the process that wrote it: it goes in the "local" section, stamped with
+// a per-process nonce, and a load from another process refuses the file.
+// Hooks with put/get add their GPU-side state ("hooks").
 //
 // A save or load runs from snap_serve like a snapshot (snap_op State_Save
 // or State_Load, with state_path set), so it sees the same machine state at
@@ -29,8 +32,9 @@ state_serial: string
 state_scale: int
 state_frame: u64
 
+// 2: records carry a layout hash; the codec section.
 @(private = "file")
-STATE_FORMAT :: u32(1)
+STATE_FORMAT :: u32(2)
 
 @(private = "file")
 State_Header :: struct #packed {
@@ -56,7 +60,18 @@ State_Section :: struct #packed {
 
 // In file order; a load wants exactly these.
 @(private = "file")
-STATE_SECTIONS :: [4]string{"plain", "areas", "local", "hooks"}
+STATE_SECTIONS :: [5]string{"plain", "areas", "codec", "local", "hooks"}
+
+@(private = "file")
+SEC_PLAIN :: 0
+@(private = "file")
+SEC_AREAS :: 1
+@(private = "file")
+SEC_CODEC :: 2
+@(private = "file")
+SEC_LOCAL :: 3
+@(private = "file")
+SEC_HOOKS :: 4
 
 // Names this process's local sections (0 until the first save or load).
 @(private = "file")
@@ -64,6 +79,10 @@ state_nonce: u64
 
 @(private = "file")
 state_buf: [dynamic]u8
+
+// One region's encoding, before it is known to succeed.
+@(private = "file")
+state_tmp: [dynamic]u8
 
 @(private = "file")
 state_nonce_get :: proc() -> u64 {
@@ -87,19 +106,51 @@ state_header :: proc() -> State_Header {
 	return h
 }
 
+// The layout hash of region i (0 for bytes of no stated type).
+@(private = "file")
+region_hash :: proc(i: int) -> u64 {
+	ti := snap_region_info[i].ti
+	return ti == nil ? 0 : state_layout_hash(ti)
+}
+
 @(private = "file")
 put_value :: proc(d: ^[dynamic]u8, p: ^$T) {
 	append(d, ..mem.ptr_to_bytes(p))
 }
 
-// A named record: name length u16, name, size u64, bytes.
+// A named record: name length u16, name, layout hash u64, size u64, bytes.
 @(private = "file")
-put_record :: proc(d: ^[dynamic]u8, name: string, b: []u8) {
-	n, size := u16(len(name)), u64(len(b))
+put_record :: proc(d: ^[dynamic]u8, name: string, hash: u64, b: []u8) {
+	n, h, size := u16(len(name)), hash, u64(len(b))
 	put_value(d, &n)
 	append(d, name)
+	put_value(d, &h)
 	put_value(d, &size)
 	append(d, ..b)
+}
+
+@(private = "file")
+State_Record :: struct {
+	name: string,
+	hash: u64,
+	b:    []u8,
+}
+
+@(private = "file")
+take_record :: proc(sec: []u8, pos: ^int) -> (r: State_Record, ok: bool) {
+	if len(sec) - pos^ < 2 {return}
+	n := int((^u16le)(&sec[pos^])^)
+	pos^ += 2
+	if len(sec) - pos^ < n + 16 {return}
+	r.name = string(sec[pos^:][:n])
+	pos^ += n
+	r.hash = u64((^u64le)(&sec[pos^])^)
+	size := u64((^u64le)(&sec[pos^ + 8])^)
+	pos^ += 16
+	if u64(len(sec) - pos^) < size {return}
+	r.b = sec[pos^:][:size]
+	pos^ += int(size)
+	return r, true
 }
 
 // Start a section; returns where its header is, for state_section_end.
@@ -130,25 +181,20 @@ state_save :: proc(path: string) {
 	put_value(d, &h)
 	s := state_section_begin(d, "plain")
 	for r, i in snap_regions {
-		if snap_region_info[i].plain {put_record(d, snap_region_info[i].name, r)}
+		if snap_region_info[i].plain {put_record(d, snap_region_info[i].name, region_hash(i), r)}
 	}
 	state_section_end(d, s)
 	s = state_section_begin(d, "areas")
-	for a, i in snap_areas {put_record(d, snap_area_names[i], a)}
+	for a, i in snap_areas {put_record(d, snap_area_names[i], 0, a)}
 	state_section_end(d, s)
-	s = state_section_begin(d, "local")
-	for r, i in snap_regions {
-		if !snap_region_info[i].plain {append(d, ..r)}
-	}
-	put_heap(d)
-	when !FLAT {co_stacks_put(d)}
-	state_section_end(d, s)
+	local := state_put_codec(d)
+	defer delete(local)
+	state_put_local(d, local[:])
 	s = state_section_begin(d, "hooks")
 	for hk in snap_hooks {
 		if hk.put != nil {hk.put(d)} else {hk.save(STATE_HOOK_ID)}
 	}
 	state_section_end(d, s)
-	if env("STATE_CENSUS") == "1" {state_census()}
 	if err := os.write_entire_file(path, d[:]); err != nil {
 		fmt.eprintfln("state: cannot write %s: %v", path, err)
 		return
@@ -157,31 +203,72 @@ state_save :: proc(path: string) {
 		time.duration_milliseconds(time.tick_since(t)))
 }
 
-// The regions a state file carries and the ones only this process can load.
+// The codec section: every region that holds pointers and encodes. Returns
+// the ones that do not, for the local section.
 @(private = "file")
-state_census :: proc() {
-	plain, local, nplain := 0, 0, 0
+state_put_codec :: proc(d: ^[dynamic]u8) -> (local: [dynamic]int) {
+	census := env("STATE_CENSUS") == "1"
+	s := state_section_begin(d, "codec")
+	coded, coded_bytes := 0, 0
 	for r, i in snap_regions {
-		if snap_region_info[i].plain {
-			plain += len(r)
-			nplain += 1
-		} else {
-			local += len(r)
+		info := snap_region_info[i]
+		if info.plain {continue}
+		clear(&state_tmp)
+		c := Codec_Put {
+			d = &state_tmp,
 		}
+		ok := codec_put(&c, raw_data(r), info.ti, .None)
+		delete(c.seen)
+		if !ok {
+			append(&local, i)
+			if census {fmt.eprintfln("  local %s %d: %s", info.name, len(r), c.why)}
+			continue
+		}
+		put_record(d, info.name, region_hash(i), state_tmp[:])
+		coded += 1
+		coded_bytes += len(state_tmp)
 	}
+	state_section_end(d, s)
+	if census {state_census(coded, coded_bytes, local[:])}
+	return
+}
+
+// The local section: a count of raw region records, then the emulated heap
+// and the coroutine stacks as snap_save writes them.
+@(private = "file")
+state_put_local :: proc(d: ^[dynamic]u8, local: []int) {
+	s := state_section_begin(d, "local")
+	n := u32(len(local))
+	put_value(d, &n)
+	for i in local {put_record(d, snap_region_info[i].name, 0, snap_regions[i])}
+	put_heap(d)
+	when !FLAT {co_stacks_put(d)}
+	state_section_end(d, s)
+}
+
+// The regions a state file carries as bytes, encoded, and the ones only
+// this process can load (state_put_codec lists those with why).
+@(private = "file")
+state_census :: proc(coded, coded_bytes: int, local: []int) {
+	plain, nplain := 0, 0
+	for r, i in snap_regions {
+		if !snap_region_info[i].plain {continue}
+		plain += len(r)
+		nplain += 1
+	}
+	local_bytes := 0
+	for i in local {local_bytes += len(snap_regions[i])}
 	areas := 0
 	for a in snap_areas {areas += len(a)}
-	fmt.eprintfln("state census: %d regions, %d plain (%d bytes), %d local (%d bytes); %d areas (%d bytes)",
-		len(snap_regions), nplain, plain, len(snap_regions) - nplain, local, len(snap_areas), areas)
-	for r, i in snap_regions {
-		if !snap_region_info[i].plain {fmt.eprintfln("  local %s %d", snap_region_info[i].name, len(r))}
-	}
+	fmt.eprintfln("state census: %d regions, %d plain (%d bytes), %d encoded (%d bytes), %d local (%d bytes); %d areas (%d bytes)",
+		len(snap_regions), nplain, plain, coded, coded_bytes, len(local), local_bytes, len(snap_areas), areas)
 }
 
 // A state file's sections, located and checked against this build.
 @(private = "file")
 State_Parts :: struct {
-	sec: [len(STATE_SECTIONS)][]u8,
+	sec:  [len(STATE_SECTIONS)][]u8,
+	heap: int, // where the heap starts in the local section
 }
 
 // Why the file cannot load here, or "" when it can.
@@ -208,62 +295,83 @@ state_check :: proc(data: []u8, parts: ^State_Parts) -> string {
 		pos += int(s.bytes)
 	}
 	if pos != len(data) {return "bytes after the last section"}
-	if h.nonce != want.nonce {
-		return "its local section (pointer state, heap, stacks) is from another process (PS_STATE_CENSUS=1 at save lists its regions)"
+	if why := state_check_plain(parts.sec[SEC_PLAIN], true); why != "" {return why}
+	if why := state_check_plain(parts.sec[SEC_AREAS], false); why != "" {return why}
+	if why := state_check_pointers(parts); why != "" {return why}
+	if len(parts.sec[SEC_LOCAL]) > 4 && h.nonce != want.nonce {
+		return "its local section (regions not encoded, heap, stacks) is from another process (PS_STATE_CENSUS=1 at save lists the regions)"
 	}
-	if why := state_check_records(parts.sec[0], true); why != "" {return why}
-	return state_check_records(parts.sec[1], false)
-}
-
-// The records must be this build's plain regions (or areas) in order,
-// with the same names and sizes.
-@(private = "file")
-state_check_records :: proc(sec: []u8, regions: bool) -> string {
-	pos, i := 0, 0
-	for pos < len(sec) {
-		name, b, ok := take_record(sec, &pos)
-		if !ok {return "a record runs past its section"}
-		want_name, want_len, found := state_nth(regions, i)
-		if !found {return fmt.tprintf("file has %s, this build does not", name)}
-		if name != want_name || len(b) != want_len {
-			return fmt.tprintf("record %d: file %s %d bytes, build %s %d bytes", i, name, len(b), want_name, want_len)
-		}
-		i += 1
-	}
-	if name, _, found := state_nth(regions, i); found {return fmt.tprintf("file lacks %s", name)}
 	return ""
 }
 
-// The i-th plain region or area of this build.
+// The records must be this build's plain regions (or areas) in order,
+// with the same names, layouts and sizes.
 @(private = "file")
-state_nth :: proc(regions: bool, i: int) -> (name: string, size: int, found: bool) {
+state_check_plain :: proc(sec: []u8, regions: bool) -> string {
+	pos, i := 0, 0
+	for pos < len(sec) {
+		r, ok := take_record(sec, &pos)
+		if !ok {return "a record runs past its section"}
+		want, found := state_nth(regions, i)
+		if !found {return fmt.tprintf("file has %s, this build does not", r.name)}
+		if r.name != want.name || len(r.b) != len(want.b) {
+			return fmt.tprintf("record %d: file %s %d bytes, build %s %d bytes", i, r.name, len(r.b), want.name, len(want.b))
+		}
+		if r.hash != want.hash {return fmt.tprintf("%s: its layout changed", r.name)}
+		i += 1
+	}
+	if want, found := state_nth(regions, i); found {return fmt.tprintf("file lacks %s", want.name)}
+	return ""
+}
+
+// The i-th plain region or area of this build, as a record would hold it.
+@(private = "file")
+state_nth :: proc(regions: bool, i: int) -> (r: State_Record, found: bool) {
 	if !regions {
 		if i >= len(snap_areas) {return}
-		return snap_area_names[i], len(snap_areas[i]), true
+		return {snap_area_names[i], 0, snap_areas[i]}, true
 	}
 	n := 0
-	for r, j in snap_regions {
+	for b, j in snap_regions {
 		if !snap_region_info[j].plain {continue}
-		if n == i {return snap_region_info[j].name, len(r), true}
+		if n == i {return {snap_region_info[j].name, region_hash(j), b}, true}
 		n += 1
 	}
 	return
 }
 
+// Every region holding pointers, in build order, must be in the codec
+// section (same layout, a record that decodes) or the local one (same size).
 @(private = "file")
-take_record :: proc(sec: []u8, pos: ^int) -> (name: string, b: []u8, ok: bool) {
-	if len(sec) - pos^ < 2 {return}
-	n := int((^u16le)(&sec[pos^])^)
-	pos^ += 2
-	if len(sec) - pos^ < n + 8 {return}
-	name = string(sec[pos^:][:n])
-	pos^ += n
-	size := u64((^u64le)(&sec[pos^])^)
-	pos^ += 8
-	if u64(len(sec) - pos^) < size {return}
-	b = sec[pos^:][:size]
-	pos^ += int(size)
-	return name, b, true
+state_check_pointers :: proc(parts: ^State_Parts) -> string {
+	codec, local := parts.sec[SEC_CODEC], parts.sec[SEC_LOCAL]
+	if len(local) < 4 {return "local section truncated"}
+	nlocal := int((^u32le)(raw_data(local))^)
+	cpos, lpos := 0, 4
+	for r, j in snap_regions {
+		info := snap_region_info[j]
+		if info.plain {continue}
+		at := cpos
+		if c, ok := take_record(codec, &cpos); ok && c.name == info.name {
+			if c.hash != region_hash(j) {return fmt.tprintf("%s: its layout changed", c.name)}
+			g := Codec_Get {
+				src = c.b,
+				dry = true,
+			}
+			ok = codec_get(&g, nil, info.ti, .None) && g.pos == len(c.b)
+			delete(g.objs)
+			if !ok {return fmt.tprintf("%s: its record does not decode", c.name)}
+			continue
+		}
+		cpos = at
+		if nlocal == 0 {return fmt.tprintf("file lacks %s", info.name)}
+		l, ok := take_record(local, &lpos)
+		if !ok || l.name != info.name || len(l.b) != len(r) {return fmt.tprintf("file lacks %s, or it changed size", info.name)}
+		nlocal -= 1
+	}
+	if cpos != len(codec) || nlocal != 0 {return "file has a region holding pointers this build does not"}
+	parts.heap = lpos
+	return ""
 }
 
 // From snap_serve, with the host's allocator set.
@@ -288,33 +396,62 @@ state_load :: proc(path: string) {
 }
 
 // Put a checked file's state in place: records in build order (checked),
-// then the local section as snap_load reads a snapshot, then the hooks.
+// then the local section as snap_load reads a snapshot, then the encoded
+// regions (new objects, on the heap just put back), then the hooks.
 @(private = "file")
 state_apply :: proc(parts: ^State_Parts) {
 	pos := 0
 	for r, j in snap_regions {
 		if !snap_region_info[j].plain {continue}
-		_, b, _ := take_record(parts.sec[0], &pos)
-		copy(r, b)
+		rec, _ := take_record(parts.sec[SEC_PLAIN], &pos)
+		copy(r, rec.b)
 	}
 	pos = 0
 	for a in snap_areas {
-		_, b, _ := take_record(parts.sec[1], &pos)
-		copy(a, b)
+		rec, _ := take_record(parts.sec[SEC_AREAS], &pos)
+		copy(a, rec.b)
 	}
-	local := parts.sec[2]
-	pos = 0
-	for r, j in snap_regions {
-		if !snap_region_info[j].plain {copy(r, take(local, &pos, len(r)))}
-	}
-	take_heap(local, &pos)
-	when !FLAT {co_stacks_take(local, &pos)}
-	assert(pos == len(local), "state file: local section size mismatch")
+	state_apply_pointers(parts)
 	rb.count = 0 // as snap_load: the frames rollback holds are of the run before
-	hooks := parts.sec[3]
+	hooks := parts.sec[SEC_HOOKS]
 	pos = 0
 	for hk in snap_hooks {
 		if hk.get != nil {hk.get(hooks, &pos)} else {hk.load(STATE_HOOK_ID)}
 	}
 	assert(pos == len(hooks), "state file: hooks section size mismatch")
+}
+
+// The regions holding pointers: raw ones and the heap from the local
+// section, then the encoded ones, allocated on the emulated heap.
+@(private = "file")
+state_apply_pointers :: proc(parts: ^State_Parts) {
+	codec, local := parts.sec[SEC_CODEC], parts.sec[SEC_LOCAL]
+	lpos := 4
+	for r, j in snap_regions {
+		if snap_region_info[j].plain || lpos == parts.heap {continue}
+		at := lpos
+		l, _ := take_record(local, &lpos)
+		if l.name == snap_region_info[j].name {copy(r, l.b)} else {lpos = at}
+	}
+	take_heap(local, &lpos)
+	when !FLAT {co_stacks_take(local, &lpos)}
+	assert(lpos == len(local), "state file: local section size mismatch")
+	context.allocator = emu_allocator()
+	cpos := 0
+	for r, j in snap_regions {
+		info := snap_region_info[j]
+		if info.plain || cpos == len(codec) {continue}
+		at := cpos
+		c, _ := take_record(codec, &cpos)
+		if c.name != info.name {
+			cpos = at
+			continue
+		}
+		g := Codec_Get {
+			src = c.b,
+		}
+		ok := codec_get(&g, raw_data(r), info.ti, .None)
+		delete(g.objs)
+		assert(ok && g.pos == len(c.b), "state file: an encoded region changed after its check")
+	}
 }

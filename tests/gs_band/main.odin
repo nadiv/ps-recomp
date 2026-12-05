@@ -19,6 +19,7 @@
 // ends reached. Wrong spans (mutants) must fail the same check.
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -363,7 +364,7 @@ saved: [dynamic][]u8
 saved_regs: type_of(gs.state.regs)
 
 @(private = "file")
-add_region :: proc(b: []u8, _: string, _: bool) {append(&regions, b)}
+add_region :: proc(b: []u8, _: string, _: ^runtime.Type_Info) {append(&regions, b)}
 
 // Replay the stream from the saved state with n workers: local memory and
 // the readback bytes after.

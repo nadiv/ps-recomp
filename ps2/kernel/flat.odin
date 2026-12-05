@@ -63,7 +63,9 @@ Flat_Ctx :: struct {
 	// so its len reaches one past the depth. Grown only while LEARN is on,
 	// and on the emulated heap too: a handle a snapshot put back whose run
 	// ended since fails core.learn_frame's check.
-	learn: []Flat_Learn,
+	// A state file drops them (their handles are this process's): the runs
+	// begun before a load write no LEARN record.
+	learn: []Flat_Learn `snap:"drop"`,
 }
 
 // A run's LEARN frame: its handle (core.learn_handle, 0 for none) and the

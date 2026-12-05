@@ -39,8 +39,8 @@ state: struct {
 	siglbl:  u64,
 	// Renderer entry points: every register write, after it is stored, and
 	// host-to-local transfer data.
-	write:    proc(reg: u8, v: u64),
-	transfer: proc(data: []u8),
+	write:    proc(reg: u8, v: u64) `snap:"keep"`,
+	transfer: proc(data: []u8) `snap:"keep"`,
 }
 
 // Write a GS general register (GIF A+D, REGLIST, or decoded PACKED data).

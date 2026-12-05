@@ -784,7 +784,7 @@ script_snap :: proc() {
 	b := mem.slice_to_bytes(input.script[:])
 	if script_region == 0 {
 		snap_add(&input.watch)
-		snap_add_bytes(b, "core/input.odin:input.script", type_plain(type_info_of(Scripted_Press)))
+		snap_add_bytes(b, "core/input.odin:input.script", type_info_of(Scripted_Press))
 		script_region = len(snap_regions)
 	} else {
 		snap_regions[script_region - 1] = b

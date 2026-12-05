@@ -3,8 +3,8 @@
 // the save state regions.
 package ps2_gs
 
+import "base:runtime"
 import "core:mem"
-import "ps:core"
 
 // Set by hw_init: draws, transfers and scanout go to the GPU.
 hw_on: bool
@@ -40,10 +40,10 @@ snap_regions :: proc(add: Snap_Add) {
 	if !hw_on {snap_one(add, &vram, "gs:vram")}
 }
 
-// core.snap_add_bytes's shape: bytes, name, whether plain (core.type_plain).
-Snap_Add :: proc(b: []u8, name: string, plain: bool)
+// core.snap_add_bytes's shape: bytes, name, their elements' type.
+Snap_Add :: proc(b: []u8, name: string, elem: ^runtime.Type_Info)
 
 @(private = "file")
 snap_one :: proc(add: Snap_Add, p: ^$T, name: string) {
-	add(mem.ptr_to_bytes(p), name, core.type_plain(type_info_of(T)))
+	add(mem.ptr_to_bytes(p), name, type_info_of(T))
 }
