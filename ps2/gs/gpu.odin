@@ -105,8 +105,9 @@ Decode_PC :: struct {
 }
 @(private)
 Scan_PC :: struct {
-	vram, outp:                         vk.DeviceAddress,
+	vram, outp, last, pres:             vk.DeviceAddress,
 	psm, fbp, fbw, dbx, dby, w, h, scale: u32,
+	blend:                              u32, // scanout.comp
 }
 @(private)
 Fsr_PC :: struct {
@@ -127,6 +128,7 @@ Slot :: struct {
 	fsr_a, fsr_b:                  core.Vk_Buf,
 	nverts, nstates, ncluts, nup:  int,
 	scan_w, scan_h:                int,
+	pres_on:                       bool, // present shows hw.pres, not scan
 }
 
 // A decoded texture: the texels decode.comp writes, Decode_PC's fields.
@@ -161,6 +163,10 @@ hw: struct {
 	prim, upload, copy:  vk.Pipeline,
 	scan, clut, decode, fsr: vk.Pipeline,
 	fsr_on:              bool,
+	// Window only, for interlaced frame mode (frame_fields): the last
+	// scanout, and the picture shown, the average of it and the one before.
+	last, pres:          core.Vk_Buf,
+	last_wh:             [2]int, // size of the picture in last; 0 when none
 	clut_cur:            core.Vk_Buf, // the CLUT as the last load left it
 	out_img:             vk.Image,
 	out_mem:             vk.DeviceMemory,
@@ -275,6 +281,8 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	}
 	if win != nil {
 		hw.out_img, hw.out_mem = core.vk_image_create(DISP_W * scale, DISP_H * scale, .R8G8B8A8_UNORM, {.TRANSFER_SRC, .TRANSFER_DST})
+		hw.last = core.vk_buf_create(scan_size, {.STORAGE_BUFFER}, {.DEVICE_LOCAL})
+		hw.pres = core.vk_buf_create(scan_size, {.STORAGE_BUFFER, .TRANSFER_SRC}, {.DEVICE_LOCAL})
 	}
 
 	props: vk.PhysicalDeviceProperties
@@ -1314,8 +1322,18 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
 	s := &hw.slots[hw.cur]
 	sc := int(hw.scale)
 	s.scan_w, s.scan_h = w * sc, h * sc
+	s.pres_on = false
 	if w > 0 && h > 0 {
-		pc := Scan_PC{hw.vram.addr, s.scan.addr, psm, fbp, fbw, dbx, dby, u32(s.scan_w), u32(s.scan_h), hw.scale}
+		blend: u32
+		if frame_fields && hw.pres.buf != 0 {
+			wh := [2]int{s.scan_w, s.scan_h}
+			blend = hw.last_wh == wh ? 2 : 1
+			hw.last_wh = wh
+			s.pres_on = true
+		} else {
+			hw.last_wh = {}
+		}
+		pc := Scan_PC{hw.vram.addr, s.scan.addr, hw.last.addr, hw.pres.addr, psm, fbp, fbw, dbx, dby, u32(s.scan_w), u32(s.scan_h), hw.scale, blend}
 		hw_dispatch(hw.scan, &pc, (u32(s.scan_w) + 7) / 8, (u32(s.scan_h) + 7) / 8)
 	}
 	hw_flush_draws()
@@ -1393,7 +1411,7 @@ hw_fsr_record :: proc(s: ^Slot, dst: vk.Image, ox, oy, dw, dh: i32) {
 	size := int(dw * dh * 4)
 	hw_fsr_buffers(s, size)
 	pc := Fsr_PC {
-		input_data = s.scan.addr,
+		input_data = s.pres_on ? hw.pres.addr : s.scan.addr,
 		output_data = s.fsr_a.addr,
 		input_size = {u32(s.scan_w), u32(s.scan_h)},
 		output_size = {u32(dw), u32(dh)},
@@ -1441,7 +1459,7 @@ hw_present_record :: proc(s: ^Slot, dst: vk.Image) {
 			imageSubresource = {aspectMask = {.COLOR}, layerCount = 1},
 			imageExtent      = {sw, sh, 1},
 		}
-		vk.CmdCopyBufferToImage(cmd, s.scan.buf, hw.out_img, .TRANSFER_DST_OPTIMAL, 1, &region)
+		vk.CmdCopyBufferToImage(cmd, s.pres_on ? hw.pres.buf : s.scan.buf, hw.out_img, .TRANSFER_DST_OPTIMAL, 1, &region)
 		image_barrier(cmd, hw.out_img, .TRANSFER_DST_OPTIMAL, .TRANSFER_SRC_OPTIMAL)
 		blit := vk.ImageBlit {
 			srcSubresource = {aspectMask = {.COLOR}, layerCount = 1},
