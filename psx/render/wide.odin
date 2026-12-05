@@ -162,6 +162,10 @@ wide_polygon :: proc(e: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex, fan: []Vertex) {
 		}
 		return
 	}
+	if wide_feedback(m, &e.st, vs) {
+		wide_feed(&w, m, vs)
+		return
+	}
 	lo, hi := max(i32), min(i32)
 	for v in vs {
 		lo, hi = min(lo, v.x - e.st.off_x), max(hi, v.x - e.st.off_x)
@@ -179,6 +183,65 @@ wide_polygon :: proc(e: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex, fan: []Vertex) {
 	draw_triangle(&wide.t, &w, m, q[0], q[1], q[2])
 	if len(vs) == 4 {
 		draw_triangle(&wide.t, &w, m, q[1], q[2], q[3])
+	}
+}
+
+// Columns a frame buffer drawn over itself may be off its own place: a blur or
+// a haze moves it a few pixels.
+@(private = "file")
+FEEDBACK_SLACK :: 4
+
+// Whether quad vs lays a frame buffer over itself, as a game does to blur or
+// haze its last picture. Read from VRAM it can only cover the console's
+// columns; read from the wide buffers, the margins too. At the console's
+// resolution only, where the wide target holds VRAM's kind of pixel.
+@(private = "file")
+wide_feedback :: proc(m: ^Prim_Mode, st: ^Draw_State, vs: []Vertex) -> bool {
+	if wide.t.shift != 0 || !m.textured || len(vs) != 4 || st.tp != 2 || st.tex_x >= WIDE_COLS || st.x1 != 0 || st.x2 != WIDE_COLS - 1 {
+		return false
+	}
+	for v in vs {
+		if abs(st.tex_x + v.u - (v.x - st.off_x)) > FEEDBACK_SLACK {
+			return false
+		}
+	}
+	return true
+}
+
+// wide_polygon for a wide_feedback quad (corners top left, top right, bottom
+// left, bottom right) under wide state w: itself, and beside whichever of its
+// sides lies at the console's edge, a quad out to the wide picture's.
+@(private = "file")
+wide_feed :: proc(w: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex) {
+	n := wide.margin
+	wm := m^
+	wm.from_wide = true
+	// The buffer read must be drawn, and these drawn before it changes again.
+	raster_sync()
+	defer raster_sync()
+	off := w.st.off_x - n
+	page := w.st.tex_x
+	quad :: proc(w: ^Plot_Env, m: ^Prim_Mode, a, b, c, d: Vertex) {
+		draw_triangle(&wide.t, w, m, a, b, c)
+		draw_triangle(&wide.t, w, m, b, c, d)
+	}
+	// A column of VRAM is n further right in the wide buffers.
+	w.st.tex_x = page + n
+	quad(w, &wm, wide_vertex(vs[0], n), wide_vertex(vs[1], n), wide_vertex(vs[2], n), wide_vertex(vs[3], n))
+	if max(vs[1].x, vs[3].x) - off >= WIDE_COLS - FEEDBACK_SLACK {
+		// Out to the far edge, as far as the page's 256 columns reach.
+		d := min(n + WIDE_COLS - (vs[1].x - off), 255 - max(vs[1].u, vs[3].u))
+		b, e := wide_vertex(vs[1], n + d), wide_vertex(vs[3], n + d)
+		b.u, e.u = b.u + d, e.u + d
+		quad(w, &wm, wide_vertex(vs[1], n), b, wide_vertex(vs[3], n), e)
+	}
+	if min(vs[0].x, vs[2].x) - off <= FEEDBACK_SLACK {
+		// A texture coordinate cannot go below 0: the page stays, and the
+		// side moved out reads n columns less than the side it meets.
+		w.st.tex_x = page
+		b, e := wide_vertex(vs[0], n), wide_vertex(vs[2], n)
+		b.u, e.u = b.u + n, e.u + n
+		quad(w, &wm, wide_vertex(vs[0], 0), b, wide_vertex(vs[2], 0), e)
 	}
 }
 
