@@ -117,6 +117,10 @@ raster: struct {
 	// The hi-res target's queue and VRAM's.
 	draws:   [dynamic]Draw,
 	native:  [dynamic]Draw,
+	// The wide target's (wide.odin), drawn by the same bands as the hi-res
+	// target's, with its own passes.
+	wide:         [dynamic]Draw,
+	wide_passes:  [MAX_BANDS]Raster,
 	// VRAM cells the queued hi-res draws read textures and CLUTs from, and
 	// those the queued VRAM draws write.
 	reads:   Cells,
@@ -220,7 +224,7 @@ texture_cells :: proc(c: ^Cells, st: ^Draw_State, m: ^Prim_Mode, add := false) -
 
 // Start queuing the hi-res target's draws, for a walk.
 raster_begin :: proc() {
-	raster.on = target_count == 2
+	raster.on = target_count == 2 || wide.margin > 0
 }
 
 // Run job(band, bands, data) for every band at once, on the pool.
@@ -277,7 +281,15 @@ raster_end :: proc() {
 // VRAM's texels.
 @(private)
 raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
-	if t.shift > 0 {
+	// The wide target's draws read textures from VRAM, as the hi-res
+	// target's do, whatever its resolution.
+	wider := t == &wide.t
+	if wider && d.m.textured && stream_on() && texture_cells(&stream.writes, &d.env.st, &d.m) {
+		sync_cause = .Vram_Raw
+		raster_sync()
+		sync_cause = .Other
+	}
+	if wider || t.shift > 0 {
 		if d.m.textured {
 			if texture_cells(&raster.writes, &d.env.st, &d.m) {
 				sync_cause = .Hi_Raw
@@ -293,7 +305,7 @@ raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
 			queue_draw(t, d)
 			return
 		}
-		append(&raster.draws, d^)
+		append(wider ? &raster.wide : &raster.draws, d^)
 		return
 	}
 	if cells_hit(&raster.reads, x0, y0, x1 - x0 + 1, y1 - y0 + 1) {
@@ -438,7 +450,7 @@ stream_worker :: proc(th: ^thread.Thread) {
 
 // Draw the queues.
 raster_sync :: #force_inline proc() {
-	if len(raster.draws) > 0 || len(raster.native) > 0 || prim_queue.prim_n > 0 || stream.head != stream.synced {
+	if len(raster.draws) > 0 || len(raster.wide) > 0 || len(raster.native) > 0 || prim_queue.prim_n > 0 || stream.head != stream.synced {
 		raster_run()
 	}
 }
@@ -480,7 +492,7 @@ raster_run :: proc() {
 	}
 	bands := raster_pool()
 	n := bands
-	if len(raster.draws) == 0 {
+	if len(raster.draws) == 0 && len(raster.wide) == 0 {
 		raster_band(bands, bands, nil)
 	} else {
 		if len(raster.native) > 0 {
@@ -490,11 +502,17 @@ raster_run :: proc() {
 		for &p in raster.passes[:bands] {
 			raster_ghost_merge(&p)
 		}
+		if len(raster.wide) > 0 {
+			for &p in raster.wide_passes[:bands] {
+				raster_ghost_merge(&p)
+			}
+		}
 	}
 	if len(raster.native) > 0 {
 		raster_ghost_merge(&raster.passes[bands])
 	}
 	clear(&raster.draws)
+	clear(&raster.wide)
 	clear(&raster.native)
 	raster.reads, raster.writes = {}, {}
 }
@@ -522,6 +540,17 @@ raster_band :: proc(band, bands: i32, _: rawptr) {
 		ra^ = raster_make(&targets[1], nil, band, bands)
 		for &d in raster.draws {
 			raster_draw(u32, ra, &d)
+		}
+		if len(raster.wide) > 0 {
+			wa := &raster.wide_passes[band]
+			wa^ = raster_make(&wide.t, nil, band, bands)
+			for &d in raster.wide {
+				if wide.t.shift > 0 {
+					raster_draw(u32, wa, &d)
+				} else {
+					raster_draw(u16, wa, &d)
+				}
+			}
 		}
 	}
 }
