@@ -46,6 +46,10 @@ struct State {
 #define F_BILINEAR (1u << 13)
 #define F_AEM (1u << 14)
 #define F_SNAP (1u << 15) // the texture is read from pc.snap
+// The texture is a texture pack's replacement (../texpack.odin), read from
+// pc.pack at dec; bits 17-18 are its k, 2^k times the texture's size a side.
+#define F_PACK (1u << 16)
+#define PK_SHIFT 17u
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 	Vert v[];
@@ -54,8 +58,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer States {
 	State s[];
 };
-// Decoded textures and page copies: written only by decode.comp and
-// hw_snap's copy, before the barrier ahead of the draws that read them, so
+// Decoded textures, page copies and pack textures: written only by
+// decode.comp, hw_snap's copy and tpack_upload's copy, before the barrier ahead of the draws that read them, so
 // they need no coherent loads.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer Plain {
 	uint w[];
@@ -68,5 +72,6 @@ layout(push_constant) uniform PC {
 	Verts verts;
 	Plain dec;
 	Plain snap; // local memory's layout, the texture's pages before the primitive
+	Plain pack; // texture pack replacements (../texpack.odin)
 	uint scale;
 } pc;

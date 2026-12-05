@@ -71,15 +71,22 @@ Hw_State :: struct {
 // SNAP: the texture is read from hw.snap (see hw_snap).
 @(private)
 Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP}
+// Hw_State.flags bits 16-18, past Hw_Flag: bit 16 is set when the texture
+// is a texture pack's replacement (texpack.odin), read from tpack.buf at
+// dec; bits 17-18 are its k, 2^k times the texture's size a side.
+@(private)
+PACK_SHIFT :: 16
+@(private)
+PACK_MASK :: 7 << PACK_SHIFT
 
 // Push constants, as declared by each shader.
 @(private)
 Draw_PC :: struct {
-	vram, states, cluts, verts, dec, snap: vk.DeviceAddress,
-	scale:                                 u32,
+	vram, states, cluts, verts, dec, snap, pack: vk.DeviceAddress,
+	scale:                                       u32,
 }
 // The layouts shaders/draw.glsl declares: State, and PC after it.
-#assert(size_of(Hw_State) == 160 && offset_of(Draw_PC, scale) == 48)
+#assert(size_of(Hw_State) == 160 && offset_of(Draw_PC, scale) == 56)
 @(private)
 Upload_PC :: struct {
 	vram, data:                                vk.DeviceAddress,
@@ -271,7 +278,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 		s.verts = core.vk_buf_create(VERT_CAP * size_of(Hw_Vert), {.STORAGE_BUFFER}, RING)
 		s.states = core.vk_buf_create(STATE_CAP * size_of(Hw_State), {.STORAGE_BUFFER}, RING)
 		s.cluts = core.vk_buf_create(CLUT_CAP * 512 * 4, {.STORAGE_BUFFER}, RING)
-		s.up = core.vk_buf_create(UP_CAP * 4, {.STORAGE_BUFFER}, RING)
+		s.up = core.vk_buf_create(UP_CAP * 4, {.STORAGE_BUFFER, .TRANSFER_SRC}, RING) // also tpack_upload's source
 		s.scan = core.vk_buf_create(scan_size, {.STORAGE_BUFFER, .TRANSFER_SRC}, {.DEVICE_LOCAL})
 		s.cmd, s.fence = core.vk_cmd_create()
 		sinfo := vk.SemaphoreCreateInfo {
@@ -411,7 +418,7 @@ hw_flush_draws :: proc() {
 		}
 		vp := vk.Viewport{0, 0, f32(size), f32(size), 0, 1}
 		vk.CmdSetViewport(s.cmd, 0, 1, &vp)
-		pc := Draw_PC{hw.vram.addr, s.states.addr, s.cluts.addr, s.verts.addr, hw.dec.addr, hw.snap.addr, hw.scale}
+		pc := Draw_PC{hw.vram.addr, s.states.addr, s.cluts.addr, s.verts.addr, hw.dec.addr, hw.snap.addr, tpack.buf.addr, hw.scale}
 		vk.CmdPushConstants(s.cmd, hw.draw_layout, {.VERTEX, .FRAGMENT}, 0, size_of(pc), &pc)
 		hw.rendering = true
 	}
@@ -480,7 +487,7 @@ hw_flush_upload :: proc() {
 	}
 	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
 	pages_write(span)
-	if tex_dump_on {tdump_flushed(span)}
+	if tex_hook_on {tdump_flushed(span)}
 	hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1)
 }
 
@@ -530,7 +537,7 @@ hw_download :: proc() {
 // w), already unpacked to one word each.
 @(private)
 hw_upload :: proc(psm, bp, bw, x0, y0, w, start: u32, px: []u32) {
-	if tex_dump_on {tdump_upload(psm, bp, bw, x0, y0, w, start, px)}
+	if tex_hook_on {tdump_upload(psm, bp, bw, x0, y0, w, start, px)}
 	px, start := px, start
 	for len(px) > 0 {
 		s := &hw.slots[hw.cur]
@@ -1112,8 +1119,12 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 		}
 	}
 	st.flags = transmute(u32)f
-	// The texture's decoded copy stands until a page is written.
-	if c.tme {st.dec, st.dec_ls = hw.state.dec, hw.state.dec_ls}
+	// The texture's decoded copy (or pack replacement) stands until a page
+	// is written.
+	if c.tme {
+		st.dec, st.dec_ls = hw.state.dec, hw.state.dec_ls
+		st.flags |= hw.state.flags & PACK_MASK
+	}
 	if hw.state_ok && st == hw.state && (!c.tme || hw.dec_seq == hw.seq) {return hw.state_idx}
 	fb := page_span(c.fpsm, c.fbp, c.fbw, st.sy0, st.sy1)
 	z := c.zte && !c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
@@ -1124,9 +1135,17 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	meet := false
 	for l in levels[:nl] {meet ||= spans_meet(l, fb) || spans_meet(l, z)}
 	if c.tme {
-		st.dec, st.dec_ls = hw_dec(t, &st, tex)
+		st.flags &~= PACK_MASK
+		// A texture pack's replacement, read in place of local memory.
+		pack, k: u32
+		if tex_hook_on {pack, k = tdump_bind(c, tex)}
+		if pack != 0 {
+			st.dec, st.dec_ls = pack, 0
+			st.flags |= (1 | k << 1) << PACK_SHIFT
+		} else {
+			st.dec, st.dec_ls = hw_dec(t, &st, tex)
+		}
 		hw.dec_seq = hw.seq
-		if tex_dump_on {tdump_bind(c, tex)}
 		// Not decoded but sharing a page with the frame or depth buffer: the
 		// pages as they stand before the primitive, as hw_dec takes them.
 		if st.dec == 0 && meet {

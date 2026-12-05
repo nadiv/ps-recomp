@@ -177,6 +177,9 @@ platform_init :: proc(title: cstring) -> bool {
 	if hw {append(&core.snap_hooks, core.Snap_Hook{gs.hw_snap_save, gs.hw_snap_load})}
 	// PS_TEXTURE_DUMP=<dir>: write the textures draws sample (gs/texdump.odin).
 	if dir := core.env("TEXTURE_DUMP"); dir != "" && !gs.tex_dump_init(dir) {return false}
+	// PS_TEXTURE_PACK=<dir>: replace them with PNGs named as the dump names
+	// them (gs/texpack.odin).
+	if dir := core.env("TEXTURE_PACK"); dir != "" && !gs.tex_pack_init(dir) {return false}
 	// Also loads community mappings for pads SDL does not know
 	// (gamecontrollerdb.txt).
 	core.input_init(false)
@@ -254,7 +257,7 @@ vblank_frame :: proc() {
 	// with every DMA transfer gathered into it.
 	free_all(context.temp_allocator)
 	vblank += 1
-	if gs.tex_dump_on {gs.tex_dump_frame()}
+	if gs.tex_hook_on {gs.tex_dump_frame()}
 	ev: sdl.Event
 	for sdl.PollEvent(&ev) {
 		if ev.type == .QUIT {quit(0)}

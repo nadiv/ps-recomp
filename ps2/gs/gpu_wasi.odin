@@ -26,6 +26,10 @@ tex_dump_init :: proc(dir: string) -> bool {
 	fmt.eprintln("texture dump: the GPU GS only")
 	return false
 }
+tex_pack_init :: proc(dir: string) -> bool {
+	fmt.eprintln("texture pack: the GPU GS only")
+	return false
+}
 tex_dump_print :: proc() {}
 tex_dump_frame :: proc() {}
 tdump_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {}

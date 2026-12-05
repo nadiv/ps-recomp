@@ -12,6 +12,13 @@ hw_on: bool
 // draws sample.
 tex_dump_on: bool
 
+// Set by tex_pack_init (texpack.odin): PS_TEXTURE_PACK replaces the textures
+// draws sample with PNGs named as the dump names them.
+tex_pack_on: bool
+
+// Either of the two: the upload, CLUT and bind hooks of texdump.odin run.
+tex_hook_on: bool
+
 @(private)
 PAGES :: 512 // 8 KiB pages of local memory
 

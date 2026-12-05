@@ -848,9 +848,9 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 	if csm2 {band_read(cpsm, cbp, cbw, cou * 16, cov, n, 1)} else {band_read_blocks(cbp, cbp + 4)}
 	if hw_on {
 		hw_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
-		// The texture dump (texdump.odin) reads the CLUT from clut, loaded
-		// below from its copy of local memory.
-		if !tex_dump_on {return}
+		// The texture dump and pack (texdump.odin) read the CLUT from clut,
+		// loaded below from their copy of local memory.
+		if !tex_hook_on {return}
 		tdump_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
 	}
 	// clut_gen tells a cache entry only that the buffer may differ from what

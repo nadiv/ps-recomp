@@ -27,21 +27,27 @@ layout(location = 6) flat in vec4 i_st_range; // see prim.vert
 State S;
 uint TBP, TBW; // the mipmap level being sampled
 uint DEC, DW;  // its decoded rows in pc.dec and their width, DEC 0 for none
+uint PK;       // k of a pack replacement, 2^k texels a texel side; 0 for none
 
+// A texel coordinate i, of a pack replacement's 2^PK times as many texels
+// a side: size, lo and hi are the texture's own, each texel of the texture
+// standing for 2^PK of i.
 uint wrap_coord(int i, uint mode, uint size, uint lo, uint hi) {
+	uint sub = (1u << PK) - 1u;
 	switch (mode) {
-	case 0u: return uint(i) & (size - 1u);
-	case 1u: return uint(clamp(i, 0, int(size) - 1));
-	case 2u: return uint(clamp(i, int(lo), int(hi)));
+	case 0u: return uint(i) & ((size << PK) - 1u);
+	case 1u: return uint(clamp(i, 0, int(size << PK) - 1));
+	case 2u: return uint(clamp(i, int(lo << PK), int((hi << PK) | sub)));
 	}
-	return (uint(i) & lo) | hi; // region repeat: MINU is the mask, MAXU the fix
+	// region repeat: MINU is the mask, MAXU the fix
+	return ((uint(i) >> PK & lo) | hi) << PK | (uint(i) & sub);
 }
 
 uint expand16(uint c) { return texel16(c, S.ta, (S.flags & F_AEM) != 0u); }
 
 // Texel as RGBA8888 (R in the low byte).
 uint fetch(uint x, uint y) {
-	if (DEC != 0u) return pc.dec.w[DEC + y * DW + x];
+	if (DEC != 0u) return (S.flags & F_PACK) != 0u ? pc.pack.w[DEC + y * DW + x] : pc.dec.w[DEC + y * DW + x];
 	Pixel p = pixel(S.tpsm, TBP, TBW, x, y);
 	uint raw = (S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load(p);
 	switch (S.tpsm) {
@@ -69,11 +75,14 @@ ivec4 sample_level(uint n, float u, float v, bool bilinear) {
 	v /= float(1u << n);
 	uint w = max(S.tw >> n, 1u), h = max(S.th >> n, 1u);
 	DEC = S.dec;
-	DW = w;
+	PK = (S.flags >> PK_SHIFT) & 3u;
+	DW = w << PK;
 	if (DEC != 0u) {
 		DEC += (LB / VRAM_WORDS) * S.dec_ls;
-		for (uint k = 0u; k < n; k++) DEC += max(S.tw >> k, 1u) * max(S.th >> k, 1u);
+		for (uint k = 0u; k < n; k++) DEC += (max(S.tw >> k, 1u) << PK) * (max(S.th >> k, 1u) << PK);
 	}
+	u *= float(1u << PK);
+	v *= float(1u << PK);
 	uint wms = S.wrap & 3u, wmt = (S.wrap >> 2) & 3u;
 	uint minu = S.umm & 0xffffu, maxu = S.umm >> 16;
 	uint minv = S.vmm & 0xffffu, maxv = S.vmm >> 16;
