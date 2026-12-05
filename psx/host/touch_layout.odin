@@ -10,6 +10,7 @@
 package psx_host
 
 import "core:fmt"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 
@@ -29,17 +30,23 @@ Touch_Anchor :: enum u8 {
 	Inset,
 }
 
-// An arrow, or a face button's own symbol, drawn in place of a label.
+// An arrow or a sign, drawn in a button above its caption.
 Touch_Glyph :: enum u8 {
 	None,
 	Up,
 	Down,
 	Left,
 	Right,
-	Triangle,
-	Circle,
-	Cross,
-	Square,
+	Back,
+	Check,
+	Close,
+	Plus,
+	Minus,
+	Talk,
+	Search,
+	Fast,
+	Sort,
+	Eye,
 }
 
 Touch_Control :: struct {
@@ -53,8 +60,11 @@ Touch_Control :: struct {
 	// short side. size.x == size.y is a circle, else a pill.
 	at:     [2]f32,
 	size:   [2]f32,
-	label:  string, // kept as given: a constant
+	// A circle's picture, if any: one the port gave (touch_icon_set), or a
+	// sign. The label then captions it.
+	icon:   u8,
 	glyph:  Touch_Glyph,
+	label:  string, // kept as given: a constant
 }
 
 // What moves: nothing, a stick that appears where a finger on the left of the
@@ -70,6 +80,12 @@ Touch_Layout :: struct {
 	// The buttons a tap on the picture presses; with 0 the tap is the game's
 	// (tap_take).
 	tap_bits: u16,
+	// A drag on the picture steps the d-pad, for a cursor, rather than
+	// turning the camera.
+	swipe:    bool,
+	// Or it moves the port's own picture: drags and pinches are told
+	// (touch_gesture_take).
+	pan:      bool,
 	n:        int,
 	controls: [TOUCH_CONTROLS]Touch_Control,
 }
@@ -85,6 +101,8 @@ touch_custom: struct {
 	window: [2]i32,
 	// The port's action pressed and not yet taken.
 	action: u8,
+	// Drags and pinches not yet taken.
+	gesture: Maybe(Touch_Gesture),
 }
 
 // Show `l`, or with nil the console's pad. A finger already on a button holds
@@ -99,6 +117,43 @@ touch_layout_set :: proc(l: Maybe(Touch_Layout)) {
 touch_action_take :: proc() -> (action: u8, ok: bool) {
 	action, touch_custom.action = touch_custom.action, 0
 	return action, action != 0
+}
+
+// A button picture of the port's: ARGB pixels, w by h.
+Touch_Icon :: struct {
+	w, h:   int,
+	pixels: []u32,
+}
+
+// The pictures buttons may show, by a Touch_Control's icon; 0 is none.
+TOUCH_ICONS :: 16
+
+@(private)
+touch_icons: [TOUCH_ICONS]Touch_Icon
+
+// Give picture `id` (1 ..< TOUCH_ICONS): w by h ARGB pixels, copied.
+touch_icon_set :: proc(id: u8, w, h: int, pixels: []u32) {
+	if id == 0 || id >= TOUCH_ICONS || w <= 0 || h <= 0 || len(pixels) < w * h {
+		return
+	}
+	delete(touch_icons[id].pixels)
+	touch_icons[id] = {w, h, slice.clone(pixels[:w * h])}
+	custom_forget()
+}
+
+// What fingers did to the picture of a layout that pans since the last call,
+// in the 640 x 480 canvas's pixels: how far it was moved, the factor it was
+// pinched by, and where the pinch was.
+Touch_Gesture :: struct {
+	pan:  [2]f32,
+	zoom: f32,
+	at:   [2]f32,
+}
+
+touch_gesture_take :: proc() -> (g: Touch_Gesture, ok: bool) {
+	g, ok = touch_custom.gesture.?
+	touch_custom.gesture = nil
+	return
 }
 
 // Add a control to a layout; one past TOUCH_CONTROLS is dropped.

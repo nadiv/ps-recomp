@@ -58,6 +58,9 @@ host: struct {
 	shown_wide:  bool,
 	held_wide:   bool,
 	extra_wide:  bool,
+	// The edges of those pictures when they are not wide (side_fill).
+	shown_edges: Side_Edges,
+	held_edges:  Side_Edges,
 	// Columns each side the wide picture is forced to (WIDE=<n>, a debug
 	// aid for another screen's shape); 0 follows the window.
 	wide_forced: i32,
@@ -84,6 +87,12 @@ host: struct {
 	// vblank are timed from here (.Perf "late vblank" lines; not with vsync,
 	// whose wait is in the present).
 	work_mark:   time.Tick,
+	// The stretch running_late judges: its start in real and emulated time,
+	// the vblanks in it so far, and the last one's verdict.
+	late_from:   time.Tick,
+	late_cycles: u64,
+	late_n:      int,
+	late:        bool,
 	unpaced:     bool,
 	// Whether RenderPresent waits for the display's vblank (see vsync_update),
 	// and how many display refreshes each emulated vblank is shown for.
@@ -734,6 +743,12 @@ widescreen_on :: proc() -> bool {
 	return render.wide_margin() > 0 && gpu.display.w == render.WIDE_COLS && gpu.display.x == 0 && !gpu.display.depth24
 }
 
+// Whether a pass's picture of the frame buffer at column x is taken from the
+// wide target (capture_extra_frame).
+extra_frame_wide :: proc(x: i32) -> bool {
+	return widescreen_on() && x & (render.VRAM_W - 1) == 0
+}
+
 // The wide target's area a wide picture of the frame buffer at row y shows.
 @(private)
 widescreen_area :: proc(y, h: i32) -> (i32, i32, i32, i32) {
@@ -891,6 +906,7 @@ present :: proc() {
 			host.held, host.texture = host.texture, host.held
 			host.held_area = {0, 0, host.shown_w, host.shown_h}
 			host.held_wide = host.shown_wide
+			host.held_edges = host.shown_edges
 		}
 		hold_picture -= 1
 	} else {
@@ -906,9 +922,13 @@ present :: proc() {
 			// texture at its top left (convert_area reads VRAM with VRAM's
 			// own wrap, so the area needs no place in the texture).
 			src := sdl.Rect{0, 0, fw, fh}
+			host.shown_wide = widescreen_on()
 			sdl.UpdateTexture(host.texture, &src, &frame_pixels()[0], fw * 4)
 			host.shown_w, host.shown_h = fw, fh
 			host.shown_wide = widescreen_on()
+			if touch_ui && !host.shown_wide {
+				host.shown_edges = side_edges(frame_pixels(), fw, fh, host.shown_edges)
+			}
 		}
 	}
 	draw()
@@ -1114,6 +1134,7 @@ vblank_work :: proc() {
 		vblank_hook()
 	}
 	unpaced := fast_forward() || host.unpaced
+	late_judge(unpaced)
 	vsync_update(!unpaced)
 	defer host.work_mark = time.tick_now()
 	if unpaced {
@@ -1142,6 +1163,30 @@ vblank_work :: proc() {
 	}
 }
 
+// Vblanks running_late judges at a time.
+@(private = "file")
+LATE_WINDOW :: 30
+
+// Whether the machine fell behind the console's pace over the last
+// LATE_WINDOW vblanks: work a port can do without should wait.
+running_late :: proc() -> bool {
+	return host.late
+}
+
+@(private = "file")
+late_judge :: proc(unpaced: bool) {
+	host.late_n += 1
+	if host.late_n < LATE_WINDOW && !unpaced {
+		return
+	}
+	real := time.tick_since(host.late_from)
+	due := time.Duration(f64(io.cycles_ns(io.video.elapsed - host.late_cycles)) / host.speed)
+	// Over 7% slow, but not by so much that it was a stall (a pause, a load,
+	// the app set aside), which says nothing of the pace.
+	host.late = !unpaced && real > due * 15 / 14 && real < due * 4
+	host.late_from, host.late_cycles, host.late_n = time.tick_now(), io.video.elapsed, 0
+}
+
 // Copy the display-sized area at VRAM (x, y) as extra picture `step`, shown
 // at the step+1'th repeat of the frame on screen; step 0 starts a new set.
 // Call inside a pass, after drawing it.
@@ -1159,7 +1204,7 @@ capture_extra_frame :: proc(x, y: i32, step: int) {
 	render.extra.w, render.extra.h = gpu.display.w, gpu.display.h
 	render.hi_touch(render.extra.x, render.extra.y, render.extra.w, render.extra.h)
 	x, y, w, h := render.extra.x, render.extra.y, render.extra.w, render.extra.h
-	host.extra_wide = widescreen_on() && x == 0
+	host.extra_wide = extra_frame_wide(x)
 	if host.extra_wide {
 		x, y, w, h = widescreen_area(y, h)
 	}

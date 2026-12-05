@@ -23,6 +23,7 @@ import "core:math/linalg"
 import "core:sync"
 import "ps:core"
 import sdl "vendor:sdl2"
+import cpu "../cpu"
 import gpu "../gpu"
 
 TOUCH_MAX_FINGERS :: 8
@@ -37,11 +38,17 @@ TAP_MS :: 400
 // width is worth: half a turn at the default speed.
 DRAG_WIDTH_PX :: 600
 // The port's stick: the part of the screen's width a finger steers it in,
-// its reach in the screen's short side, and the part of that which holds
-// still.
+// its reach in the screen's short side, and the parts of that which hold
+// still and from which it leans all the way. The game runs past a lean of
+// its own (run_tilt, 0.7), so a push past about 0.55 of the reach runs.
 STICK_SIDE :: 0.45
-STICK_REACH :: 0.12
-STICK_DEAD :: 0.25
+STICK_REACH :: 0.14
+STICK_DEAD :: 0.15
+STICK_FULL :: 0.72
+// How far a drag goes for each d-pad step of a layout that swipes, of the
+// short side, and the steps that may wait to be pressed.
+SWIPE_STEP :: 0.075
+SWIPE_QUEUE :: 8
 // How far outside a button of the port's a finger still takes it, of the
 // short side.
 BUTTON_SLACK :: 0.025
@@ -91,6 +98,19 @@ Touch_Finger :: struct {
 	start:    [2]f32,
 	last:     [2]f32,
 	at:       u32,
+	// A swipe's axis, once it has set off: 1 across, 2 up and down.
+	axis:     u8,
+	// Its screen is gone (touch_flush): it does nothing more until lifted.
+	spent:    bool,
+}
+
+// The d-pad steps swipes asked for, pressed one after another so the game
+// sees each (swipe_pump).
+@(private)
+swipes: struct {
+	bits: [SWIPE_QUEUE]u16,
+	n:    int,
+	next: u64, // the present the next may be pressed at
 }
 
 // Where and when the last tap fell, in surface pixels: the pad marks it.
@@ -276,6 +296,19 @@ touch_pump :: proc() {
 	if lost {
 		touch = {}
 	}
+	swipe_pump()
+}
+
+@(private)
+swipe_pump :: proc() {
+	if swipes.n == 0 || cpu.presents < swipes.next {
+		return
+	}
+	press_for(swipes.bits[0], TAP_HOLD)
+	core.device_used(.PlayStation)
+	copy(swipes.bits[:], swipes.bits[1:swipes.n])
+	swipes.n -= 1
+	swipes.next = cpu.presents + TAP_HOLD + TAP_HOLD / 2
 }
 
 @(private)
@@ -318,7 +351,7 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 			core.device_used(.PlayStation)
 		}
 	case .Move:
-		if slot >= 0 {
+		if slot >= 0 && !touch[slot].spent {
 			f := &touch[slot]
 			if f.screen {
 				touch_drag(l, f, {x, y})
@@ -422,6 +455,53 @@ canvas_on_surface :: proc(l: Pad_Layout) -> (scale: f32, corner: [2]f32) {
 	return
 }
 
+// A swipe moved to `p`: a d-pad step for each SWIPE_STEP along its axis.
+@(private)
+swipe_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
+	step := SWIPE_STEP * min(l.w, l.h)
+	if f.axis == 0 {
+		d := p - f.start
+		f.axis = abs(d.x) > abs(d.y) ? 1 : 2
+	}
+	i := int(f.axis - 1)
+	for abs(p[i] - f.last[i]) >= step {
+		forward := p[i] > f.last[i]
+		bit: u16 = i == 0 ? (forward ? PAD_RIGHT : PAD_LEFT) : (forward ? PAD_DOWN : PAD_UP)
+		if swipes.n < SWIPE_QUEUE {
+			swipes.bits[swipes.n] = bit
+			swipes.n += 1
+		}
+		f.last[i] += forward ? step : -step
+	}
+}
+
+// A finger of a panning layout moved to `p`: alone it moves the picture, with
+// another on it the two pinch it.
+@(private)
+pan_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
+	scale, corner := canvas_on_surface(l)
+	g := touch_custom.gesture.? or_else Touch_Gesture{zoom = 1}
+	move := p - f.last
+	middle := p
+	for &o in touch {
+		if !o.down || !o.screen || o.id == f.id {
+			continue
+		}
+		before, after := linalg.length(f.last - o.last), linalg.length(p - o.last)
+		if before > 1 && after > 1 {
+			g.zoom *= after / before
+		}
+		move /= 2
+		middle = (p + o.last) / 2
+		o.dragging = true // a pinch's still finger is no tap
+		break
+	}
+	g.pan += move / scale
+	g.at = (middle - corner) / scale - {f32(canvas_4x3().x), 0}
+	touch_custom.gesture = g
+	f.last = p
+}
+
 // A finger on the picture moved to `p`.
 @(private)
 touch_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
@@ -433,6 +513,14 @@ touch_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
 		f.dragging = true
 		f.stick = f.stick_side
 	}
+	if touch_custom.on && touch_custom.layout.swipe && !f.stick {
+		swipe_drag(l, f, p)
+		return
+	}
+	if touch_custom.on && touch_custom.layout.pan {
+		pan_drag(l, f, p)
+		return
+	}
 	if f.stick {
 		taps.stopped = true
 		reach := STICK_REACH * u
@@ -443,7 +531,8 @@ touch_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
 		}
 		f.last = p
 		lean := linalg.length(v) / reach
-		f.tilt = lean <= STICK_DEAD ? {} : v / reach * ((lean - STICK_DEAD) / (1 - STICK_DEAD) / lean)
+		tilt := clamp((lean - STICK_DEAD) / (STICK_FULL - STICK_DEAD), 0, 1)
+		f.tilt = tilt == 0 ? {} : v / reach * (tilt / lean)
 		return
 	}
 	mouse_drag_add((p - f.last) / l.w * DRAG_WIDTH_PX)
@@ -465,7 +554,6 @@ touch_tilt :: proc() -> (tilt: [2]f32) {
 }
 
 // Whether a finger holds a button of the port's with `action`.
-@(private)
 touch_holds_action :: proc(action: u8) -> bool {
 	for f in touch {
 		if f.down && f.action == action {
@@ -493,6 +581,16 @@ touch_tap :: proc(l: Pad_Layout, p: [2]f32) {
 	at.x -= f32(canvas_4x3().x)
 	tap_mark = {p, sdl.GetTicks()}
 	tap_put(at * {f32(gpu.display.w) / WINDOW_W, f32(gpu.display.h) / WINDOW_H})
+}
+
+// Spend the fingers now down: the screen they were put on is gone, and none
+// is to hold a button, walk or tap on the next one.
+touch_flush :: proc() {
+	for &f in touch {
+		if f.down {
+			f = {id = f.id, down = true, spent = true}
+		}
+	}
 }
 
 // Let every finger go (the app lost the screen: lifts there go unreported).

@@ -42,6 +42,7 @@ CUSTOM_SPRITES :: 96
 @(private)
 Custom_Look :: struct {
 	label:  string,
+	icon:   u8,
 	glyph:  Touch_Glyph,
 	hw, hh: i32,
 	held:   bool,
@@ -85,6 +86,25 @@ PAD_SYMBOL := [4][4]f32 {
 	{0.49, 0.70, 0.91, 0.95},
 	{0.84, 0.59, 0.84, 0.95},
 }
+
+// The port's buttons, as a phone game draws its own: dark wood in a gold ring
+// over a soft shadow.
+@(private)
+BTN_BODY :: [4]f32{0.13, 0.09, 0.06, 0.62}
+@(private)
+BTN_BODY_HELD :: [4]f32{0.55, 0.40, 0.20, 0.85}
+@(private)
+BTN_RING :: [4]f32{0.90, 0.75, 0.45, 0.90}
+@(private)
+BTN_RING_HELD :: [4]f32{1.00, 0.92, 0.70, 1.00}
+@(private)
+BTN_SHADE :: [4]f32{0, 0, 0, 0.30}
+@(private)
+BTN_INK :: [4]f32{1.00, 0.95, 0.82, 0.96}
+// Under words and pictures, which sit on the game's own picture when the
+// button is faint.
+@(private)
+BTN_DROP :: [4]f32{0, 0, 0, 0.60}
 
 // A picture being painted: colours multiplied by their opacity.
 @(private)
@@ -358,13 +378,13 @@ pad_art_build :: proc(l: Pad_Layout) {
 	pad_art.mark = canvas_sprite(cv, mid.x, mid.y)
 	reach := STICK_REACH * min(l.w, l.h)
 	cv, mid = canvas_make(2 * reach, 2 * reach)
-	canvas_paint(&cv, Pad_Box{mid, {reach, reach}, reach}, PAD_BASE)
-	canvas_paint(&cv, Pad_Box{mid, {reach, reach}, reach}, PAD_RIM, rim = max(2, 0.025 * reach))
+	canvas_paint(&cv, Pad_Box{mid, {reach, reach}, reach}, {BTN_BODY.r, BTN_BODY.g, BTN_BODY.b, 0.4})
+	canvas_paint(&cv, Pad_Box{mid, {reach, reach}, reach}, BTN_RING, rim = max(2, 0.03 * reach))
 	pad_art.ring = canvas_sprite(cv, mid.x, mid.y)
 	knob := 0.45 * reach
 	cv, mid = canvas_make(2 * knob, 2 * knob)
-	canvas_paint(&cv, Pad_Box{mid, {knob, knob}, knob}, PAD_BASE_HELD)
-	canvas_paint(&cv, Pad_Box{mid, {knob, knob}, knob}, PAD_RIM_HELD, rim = max(2, 0.09 * knob))
+	canvas_paint(&cv, Pad_Box{mid, {knob, knob}, knob}, BTN_BODY_HELD)
+	canvas_paint(&cv, Pad_Box{mid, {knob, knob}, knob}, BTN_RING, rim = max(2, 0.1 * knob))
 	pad_art.knob = canvas_sprite(cv, mid.x, mid.y)
 	pad_art.w, pad_art.h = i32(l.w), i32(l.h)
 }
@@ -408,7 +428,8 @@ custom_forget :: proc() {
 	pad_art.custom_n = 0
 }
 
-// A button of the port's: a circle, or a pill with its label or arrow.
+// A button of the port's: a circle with a picture over its caption, or a pill
+// with a word.
 @(private)
 custom_sprite :: proc(look: Custom_Look) -> Pad_Sprite {
 	for c in pad_art.custom[:pad_art.custom_n] {
@@ -420,48 +441,154 @@ custom_sprite :: proc(look: Custom_Look) -> Pad_Sprite {
 		custom_forget()
 	}
 	half := [2]f32{f32(look.hw), f32(look.hh)}
-	cv, mid := canvas_make(2 * half.x, 2 * half.y)
-	shape := Pad_Box{mid, half, min(half.x, half.y)}
-	canvas_paint(&cv, shape, look.held ? PAD_BASE_HELD : PAD_BASE)
-	canvas_paint(&cv, shape, look.held ? PAD_RIM_HELD : PAD_RIM, rim = max(2, 0.07 * min(half.x, half.y)))
-	r := 0.45 * min(half.x, half.y)
-	d: [2]f32
-	switch look.glyph {
-	case .None:
-		// A word in a circle sits small; a pill is made for its word.
-		round := half.x <= half.y
-		if look.label != "" {
-			canvas_text(&cv, look.label, mid, (round ? 0.42 : 0.72) * half.y, (round ? 1.5 : 1.6) * half.x, PAD_INK)
-		}
-	case .Up:
-		d = {0, -1}
-	case .Down:
-		d = {0, 1}
-	case .Left:
-		d = {-1, 0}
-	case .Right:
-		d = {1, 0}
-	case .Triangle:
-		symbol_paint(&cv, mid, PAD_TRIANGLE, r, PAD_SYMBOL[0])
-	case .Circle:
-		symbol_paint(&cv, mid, PAD_CIRCLE, r, PAD_SYMBOL[1])
-	case .Cross:
-		symbol_paint(&cv, mid, PAD_CROSS, r, PAD_SYMBOL[2])
-	case .Square:
-		symbol_paint(&cv, mid, PAD_SQUARE, r, PAD_SYMBOL[3])
-	}
-	if d != {} {
-		side := [2]f32{-d.y, d.x} * r
-		tip, base := mid + d * 0.55 * r, mid - d * 0.35 * r
-		lines := Pad_Lines{n = 2, r = 0.16 * r}
-		lines.seg[0] = {base + side, tip}
-		lines.seg[1] = {tip, base - side}
-		canvas_paint(&cv, lines, PAD_INK)
+	r := min(half.x, half.y)
+	drop := 0.07 * r
+	cv, mid := canvas_make(2 * (half.x + drop), 2 * (half.y + drop))
+	shape := Pad_Box{mid, half, r}
+	rim := max(2, 0.09 * r)
+	canvas_paint(&cv, Pad_Box{mid + {0, drop}, half, r}, BTN_SHADE)
+	canvas_paint(&cv, shape, look.held ? BTN_BODY_HELD : BTN_BODY)
+	canvas_paint(&cv, shape, look.held ? BTN_RING_HELD : BTN_RING, rim = rim)
+	canvas_paint(&cv, Pad_Box{mid, half - 1.8 * rim, r - 1.8 * rim}, BTN_SHADE, stroke = max(1, 0.03 * r))
+	if look.hw <= look.hh {
+		round_face(&cv, look, mid, r)
+	} else if look.label != "" {
+		button_text(&cv, look.label, mid, 0.66 * half.y, 1.6 * half.x)
+	} else {
+		glyph_paint(&cv, look.glyph, mid, 0.5 * half.y)
 	}
 	s := canvas_sprite(cv, mid.x, mid.y)
 	pad_art.custom[pad_art.custom_n] = {look, s}
 	pad_art.custom_n += 1
 	return s
+}
+
+// What a round button of radius `r` shows: its picture or sign with the label
+// under it, or the label alone.
+@(private)
+round_face :: proc(cv: ^Pad_Canvas, look: Custom_Look, mid: [2]f32, r: f32) {
+	captioned := look.label != ""
+	at := captioned ? mid - {0, 0.14 * r} : mid
+	drawn := canvas_icon(cv, look.icon, at, (captioned ? 0.98 : 1.15) * r)
+	if !drawn && look.glyph != .None {
+		glyph_paint(cv, look.glyph, at, (captioned ? 0.34 : 0.45) * r)
+		drawn = true
+	}
+	if !captioned {
+		return
+	}
+	if drawn {
+		button_text(cv, look.label, mid + {0, 0.54 * r}, 0.24 * r, 1.35 * r)
+	} else {
+		button_text(cv, look.label, mid, 0.34 * r, 1.5 * r)
+	}
+}
+
+@(private)
+button_text :: proc(cv: ^Pad_Canvas, text: string, at: [2]f32, height, width: f32) {
+	canvas_text(cv, text, at + {0, max(1, 0.12 * height)}, height, width, BTN_DROP)
+	canvas_text(cv, text, at, height, width, BTN_INK)
+}
+
+// The port's picture `id` centred on `at`, upscaled in whole steps to at most
+// about `side` pixels, over its own shadow. False when there is none.
+@(private)
+canvas_icon :: proc(cv: ^Pad_Canvas, id: u8, at: [2]f32, side: f32) -> bool {
+	if id == 0 || id >= TOUCH_ICONS || touch_icons[id].pixels == nil {
+		return false
+	}
+	icon := touch_icons[id]
+	step := max(1, int(side + 0.5) / max(icon.w, icon.h))
+	size := [2]int{icon.w * step, icon.h * step}
+	corner := [2]int{int(math.round(at.x)), int(math.round(at.y))} - size / 2
+	for pass in 0 ..< 2 {
+		off := pass == 0 ? max(1, step / 2) : 0
+		for y in 0 ..< size.y {
+			for x in 0 ..< size.x {
+				v := icon.pixels[(y / step) * icon.w + x / step]
+				a := f32(v >> 24) / 255
+				px, py := corner.x + x + off, corner.y + y + off
+				if a <= 0 || px < 0 || py < 0 || px >= cv.w || py >= cv.h {
+					continue
+				}
+				color := [4]f32{f32(v >> 16 & 0xff) / 255, f32(v >> 8 & 0xff) / 255, f32(v & 0xff) / 255, 1}
+				canvas_put(cv, py * cv.w + px, pass == 0 ? BTN_DROP : color, a)
+			}
+		}
+	}
+	return true
+}
+
+// The sign `glyph`, `g` from its middle to its edge, over its shadow.
+@(private)
+glyph_paint :: proc(cv: ^Pad_Canvas, glyph: Touch_Glyph, at: [2]f32, g: f32) {
+	glyph_shapes(cv, glyph, at + {0, 0.14 * g}, g, BTN_SHADE)
+	glyph_shapes(cv, glyph, at, g, BTN_INK)
+}
+
+@(private)
+glyph_shapes :: proc(cv: ^Pad_Canvas, glyph: Touch_Glyph, o: [2]f32, g: f32, color: [4]f32) {
+	// Lines between points given in units of g about o.
+	strokes :: proc(cv: ^Pad_Canvas, o: [2]f32, g: f32, color: [4]f32, segs: ..[2][2]f32) {
+		lines := Pad_Lines{r = 0.15 * g}
+		for s in segs {
+			lines.seg[lines.n] = {o + s[0] * g, o + s[1] * g}
+			lines.n += 1
+			if lines.n == len(lines.seg) {
+				canvas_paint(cv, lines, color)
+				lines.n = 0
+			}
+		}
+		if lines.n > 0 {
+			canvas_paint(cv, lines, color)
+		}
+	}
+	dot :: proc(cv: ^Pad_Canvas, c: [2]f32, r: f32, color: [4]f32) {
+		canvas_paint(cv, Pad_Box{c, {r, r}, r}, color)
+	}
+	switch glyph {
+	case .None:
+	case .Up:
+		strokes(cv, o, g, color, {{-1, 0.35}, {0, -0.55}}, {{0, -0.55}, {1, 0.35}})
+	case .Down:
+		strokes(cv, o, g, color, {{-1, -0.35}, {0, 0.55}}, {{0, 0.55}, {1, -0.35}})
+	case .Left:
+		strokes(cv, o, g, color, {{0.35, -1}, {-0.55, 0}}, {{-0.55, 0}, {0.35, 1}})
+	case .Right:
+		strokes(cv, o, g, color, {{-0.35, -1}, {0.55, 0}}, {{0.55, 0}, {-0.35, 1}})
+	case .Back:
+		strokes(cv, o, g, color, {{-0.95, 0}, {-0.35, -0.6}}, {{-0.95, 0}, {-0.35, 0.6}}, {{-0.95, 0}, {0.95, 0}})
+	case .Check:
+		strokes(cv, o, g, color, {{-0.95, 0.05}, {-0.3, 0.7}}, {{-0.3, 0.7}, {0.95, -0.6}})
+	case .Close:
+		strokes(cv, o, g, color, {{-0.65, -0.65}, {0.65, 0.65}}, {{-0.65, 0.65}, {0.65, -0.65}})
+	case .Plus:
+		strokes(cv, o, g, color, {{-0.8, 0}, {0.8, 0}}, {{0, -0.8}, {0, 0.8}})
+	case .Minus:
+		strokes(cv, o, g, color, {{-0.8, 0}, {0.8, 0}})
+	case .Talk:
+		// A speech bubble, its tail at the bottom left.
+		canvas_paint(cv, Pad_Box{o + {0, -0.14 * g}, {g, 0.72 * g}, 0.45 * g}, color)
+		strokes(cv, o, g, color, {{-0.35, 0.45}, {-0.68, 0.9}})
+		if color == BTN_INK {
+			for x in ([]f32{-0.45, 0, 0.45}) {
+				dot(cv, o + {x * g, -0.14 * g}, 0.14 * g, {BTN_BODY.r, BTN_BODY.g, BTN_BODY.b, 1})
+			}
+		}
+	case .Search:
+		canvas_paint(cv, Pad_Box{o - 0.2 * g, {0.65 * g, 0.65 * g}, 0.65 * g}, color, stroke = 0.28 * g)
+		strokes(cv, o, g, color, {{0.3, 0.3}, {0.85, 0.85}})
+	case .Fast:
+		for x in ([]f32{-0.75, 0.1}) {
+			strokes(cv, o, g, color, {{x, -0.65}, {x + 0.65, 0}}, {{x + 0.65, 0}, {x, 0.65}})
+		}
+	case .Sort:
+		strokes(cv, o, g, color, {{-0.8, -0.6}, {0.8, -0.6}}, {{-0.8, 0}, {0.3, 0}}, {{-0.8, 0.6}, {-0.15, 0.6}})
+	case .Eye:
+		strokes(cv, o, g, color, {{-1, 0}, {-0.45, -0.5}}, {{-0.45, -0.5}, {0.45, -0.5}}, {{0.45, -0.5}, {1, 0}})
+		strokes(cv, o, g, color, {{-1, 0}, {-0.45, 0.5}}, {{-0.45, 0.5}, {0.45, 0.5}}, {{0.45, 0.5}, {1, 0}})
+		dot(cv, o, 0.27 * g, color)
+	}
 }
 
 // `s` drawn centred on `at`.
@@ -483,7 +610,7 @@ custom_draw :: proc(l: Pad_Layout, held: u16) {
 		}
 		centre, half := control_place(l, c) or_continue
 		lit := c.bits != 0 && held & c.bits == c.bits || c.action != 0 && touch_holds_action(c.action)
-		pad_sprite_at(custom_sprite({c.label, c.glyph, i32(half.x), i32(half.y), lit}), centre, pad_opacity)
+		pad_sprite_at(custom_sprite({c.label, c.icon, c.glyph, i32(half.x), i32(half.y), lit}), centre, pad_opacity)
 	}
 	switch layout.move {
 	case .None:

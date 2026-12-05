@@ -96,8 +96,8 @@ live_targets :: #force_inline proc() -> []Target {
 }
 
 // While an in-between pass draws (hi_only_begin): its picture is taken
-// from the hi-res target alone and VRAM is put back after it, so VRAM's
-// draws (polygons, rectangles, lines, ghost and picture lays) are left out.
+// from the hi-res or the wide target alone and VRAM is put back after it, so
+// VRAM's draws (polygons, rectangles, lines, ghost and picture lays) are left out.
 // The draw areas they would have drawn into are noted (`cells`); a texture,
 // image move or VRAM read from one of those (the frame drawing into a
 // texture it then reads) marks the pass `missed`, to be drawn again in full.
@@ -110,7 +110,8 @@ hi_only: struct {
 	cells:      Cells,
 }
 
-// Targets a draw goes to: both, or in a hi-only pass the hi-res one alone.
+// Targets a draw goes to: all, or in a hi-only pass those but VRAM (the wide
+// target takes its draws apart from these).
 @(private)
 drawn_targets :: #force_inline proc() -> []Target {
 	if !hi_only.on {
@@ -122,13 +123,14 @@ drawn_targets :: #force_inline proc() -> []Target {
 			cells_add(&hi_only.cells, gpu.x1, gpu.y1, gpu.x2 - gpu.x1 + 1, gpu.y2 - gpu.y1 + 1)
 		}
 	}
-	return targets[1:2]
+	return targets[1:target_count]
 }
 
-// Draw only the hi-res target until hi_only_end; inside a pass, with one.
-// False when it does not apply (nothing changes).
-hi_only_begin :: proc() -> bool {
-	if target_count != 2 || !io.events_frozen {
+// Leave VRAM undrawn until hi_only_end; inside a pass whose picture comes from
+// the hi-res target, or from the wide one (wide_picture). False when it does
+// not apply (nothing changes).
+hi_only_begin :: proc(wide_picture: bool) -> bool {
+	if !io.events_frozen || target_count != 2 && !(wide_picture && wide.margin > 0) {
 		return false
 	}
 	hi_only = {on = true}
@@ -1338,7 +1340,12 @@ tri_setup :: proc(tri: ^Tri, t: ^Target, st: ^Draw_State, m: ^Prim_Mode, va, vb,
 	// in VRAM. A sprite whose corners carry its anchor's sub-pixel part
 	// reaches such texels at the VRAM scale too.
 	off_pixel := (v0.sx | v1.sx | v2.sx | v0.sy | v1.sy | v2.sy) & (gte.SUB_PIXEL - 1) != 0
-	if (k > 0 || off_pixel) && m.textured {
+	// At the VRAM scale this target samples the very pixels texels_read
+	// would, so on its pixels the bounds clamp nothing but what texels_cell
+	// keeps out of a straight mapping. Working them out is a good part of a
+	// frame on a phone, so only those get them.
+	reaches := k > 0 || off_pixel && (t.vk || !tri.persp && straight_map(v0, v1, v2).straight)
+	if reaches && m.textured {
 		tri.read = texels_read(
 			{v0, v1, v2},
 			area,
@@ -1369,15 +1376,8 @@ texels_cell :: proc(read: ^Texels_Read, v0, v1, v2: Vertex) {
 	if !read.ok {
 		return
 	}
-	x1, y1 := i64(v1.sx - v0.sx), i64(v1.sy - v0.sy)
-	x2, y2 := i64(v2.sx - v0.sx), i64(v2.sy - v0.sy)
-	area := x1 * y2 - x2 * y1
-	u1, u2 := i64(v1.u - v0.u), i64(v2.u - v0.u)
-	t1, t2 := i64(v1.v - v0.v), i64(v2.v - v0.v)
-	// Each coordinate's change across and down, times area.
-	du_x, du_y := u1 * y2 - u2 * y1, u2 * x1 - u1 * x2
-	dv_x, dv_y := t1 * y2 - t2 * y1, t2 * x1 - t1 * x2
-	if area == 0 || du_y != 0 || dv_x != 0 || du_x == 0 || dv_y == 0 {
+	m := straight_map(v0, v1, v2)
+	if !m.straight {
 		return
 	}
 	cell_end :: proc(r: ^[2]i32, lo, hi: i32, up: bool) {
@@ -1387,8 +1387,30 @@ texels_cell :: proc(read: ^Texels_Read, v0, v1, v2: Vertex) {
 			r.x = lo + 1
 		}
 	}
-	cell_end(&read.u, min(v0.u, v1.u, v2.u), max(v0.u, v1.u, v2.u), (du_x > 0) == (area > 0))
-	cell_end(&read.tv, min(v0.v, v1.v, v2.v), max(v0.v, v1.v, v2.v), (dv_y > 0) == (area > 0))
+	cell_end(&read.u, min(v0.u, v1.u, v2.u), max(v0.u, v1.u, v2.u), (m.du_x > 0) == (m.area > 0))
+	cell_end(&read.tv, min(v0.v, v1.v, v2.v), max(v0.v, v1.v, v2.v), (m.dv_y > 0) == (m.area > 0))
+}
+
+// How a triangle's texture lies on the screen: u's change across and v's
+// down, times its area, and whether it is mapped straight onto it (u along x,
+// v along y).
+@(private)
+Straight_Map :: struct {
+	straight:        bool,
+	du_x, dv_y, area: i64,
+}
+
+@(private)
+straight_map :: proc(v0, v1, v2: Vertex) -> Straight_Map #no_bounds_check {
+	x1, y1 := i64(v1.sx - v0.sx), i64(v1.sy - v0.sy)
+	x2, y2 := i64(v2.sx - v0.sx), i64(v2.sy - v0.sy)
+	area := x1 * y2 - x2 * y1
+	u1, u2 := i64(v1.u - v0.u), i64(v2.u - v0.u)
+	t1, t2 := i64(v1.v - v0.v), i64(v2.v - v0.v)
+	// Each coordinate's change across and down, times area.
+	du_x, du_y := u1 * y2 - u2 * y1, u2 * x1 - u1 * x2
+	dv_x, dv_y := t1 * y2 - t2 * y1, t2 * x1 - t1 * x2
+	return {area != 0 && du_y == 0 && dv_x == 0 && du_x != 0 && dv_y != 0, du_x, dv_y, area}
 }
 
 // What only tri_rows needs of a set-up triangle (the host GPU works these

@@ -363,17 +363,17 @@ compose :: proc() {
 	sdl.RenderClear(host.renderer)
 	if host.holding {
 		sdl.SetTextureAlphaMod(host.held, 255)
-		picture_copy(host.held, &host.held_area, host.held_wide)
+		picture_copy(host.held, &host.held_area, host.held_wide, host.held_edges)
 	} else if gpu.display.enabled && gpu.display.w > 0 && gpu.display.h > 0 {
 		fw, fh := frame_size()
 		src := sdl.Rect{0, 0, fw, fh}
 		sdl.SetTextureAlphaMod(host.texture, 255)
-		picture_copy(host.texture, &src, host.shown_wide)
+		picture_copy(host.texture, &src, host.shown_wide, host.shown_edges)
 		if host.fade > 0 {
 			// Eased both ends (smoothstep), so neither picture pops.
 			t := f32(host.fade) / (HOLD_FADE + 1)
 			sdl.SetTextureAlphaMod(host.held, u8(255 * t * t * (3 - 2 * t)))
-			picture_copy(host.held, &host.held_area, host.held_wide)
+			picture_copy(host.held, &host.held_area, host.held_wide, host.held_edges)
 		}
 	}
 	if window.paused {
@@ -383,11 +383,15 @@ compose :: proc() {
 }
 
 // Draw a picture's area of `texture` into the canvas: a wide one over all of it,
-// others in the console's 4:3.
+// others in the console's 4:3, with the sides filled on a touch screen.
 @(private = "file")
-picture_copy :: proc(texture: ^sdl.Texture, src: ^sdl.Rect, wider: bool) {
+picture_copy :: proc(texture: ^sdl.Texture, src: ^sdl.Rect, wider: bool, edges: Side_Edges) {
 	dst := canvas_4x3()
-	sdl.RenderCopy(host.renderer, texture, src, wider ? nil : &dst)
+	area := src^
+	if !wider {
+		area = side_fill(texture, area, edges)
+	}
+	sdl.RenderCopy(host.renderer, texture, &area, wider ? nil : &dst)
 }
 
 // Debug aid for DUMP_WINDOW: save the window's back buffer, as drawn
