@@ -759,7 +759,7 @@ widescreen_area :: proc(y, h: i32) -> (i32, i32, i32, i32) {
 frame_size :: proc() -> (w, h: i32) {
 	k := render.shown_target().shift
 	if widescreen_on() {
-		_, _, w, h := widescreen_area(gpu.display.y, gpu.display.h)
+		_, _, w, h = widescreen_area(gpu.display.y, gpu.display.h)
 		return w << k, h << k
 	}
 	return gpu.display.w << k, gpu.display.h << k
@@ -1203,12 +1203,12 @@ capture_extra_frame :: proc(x, y: i32, step: int) {
 	render.extra.x, render.extra.y = x & (render.VRAM_W - 1), y & (render.VRAM_H - 1)
 	render.extra.w, render.extra.h = gpu.display.w, gpu.display.h
 	render.hi_touch(render.extra.x, render.extra.y, render.extra.w, render.extra.h)
-	x, y, w, h := render.extra.x, render.extra.y, render.extra.w, render.extra.h
-	host.extra_wide = extra_frame_wide(x)
+	vx, vy, w, h := render.extra.x, render.extra.y, render.extra.w, render.extra.h
+	host.extra_wide = extra_frame_wide(vx)
 	if host.extra_wide {
-		x, y, w, h = widescreen_area(y, h)
+		vx, vy, w, h = widescreen_area(vy, h)
 	}
-	convert_area(x, y, w, h, false, render.extra.frames[step][:], step, wider = host.extra_wide)
+	convert_area(vx, vy, w, h, false, render.extra.frames[step][:], step, wider = host.extra_wide)
 	render.extra.count += 1
 	render.extra.ready = true
 	if .Gpu in core.trace.active {

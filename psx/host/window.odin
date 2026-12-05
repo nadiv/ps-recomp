@@ -196,10 +196,10 @@ window_options :: proc() -> Window_Options {
 }
 
 @(private)
-set_fullscreen :: proc(on: bool) -> bool {
+set_fullscreen :: proc(wanted: bool) -> bool {
 	// A phone's app is always the whole screen: SDL's fullscreen flag is what
 	// hides the system bars there.
-	on := on || ODIN_PLATFORM_SUBTARGET == .Android
+	on := wanted || ODIN_PLATFORM_SUBTARGET == .Android
 	flags := on ? sdl.WINDOW_FULLSCREEN_DESKTOP : sdl.WindowFlags{}
 	if sdl.SetWindowFullscreen(host.window, flags) != 0 {
 		fmt.eprintln("SDL_SetWindowFullscreen:", sdl.GetError())
