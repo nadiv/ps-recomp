@@ -250,6 +250,9 @@ platform_init :: proc(title: cstring) -> bool {
 	when ODIN_PLATFORM_SUBTARGET == .Android {
 		// The whole screen, without the status and navigation bars.
 		flags += {.FULLSCREEN}
+	}
+	touch_env()
+	if touch_ui {
 		touch_init()
 	}
 	host.window = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, WINDOW_W * 2, WINDOW_H * 2, flags)
@@ -385,9 +388,8 @@ poll_events :: proc() {
 			window_event(ev.window)
 		}
 	}
-	// The fingers on a phone's pad come by their own way (touch_android_linux
-	// .odin).
-	when ODIN_PLATFORM_SUBTARGET == .Android {
+	// The fingers on a phone's pad come by their own way (touch.odin).
+	if touch_ui {
 		touch_pump()
 	}
 }
@@ -861,6 +863,7 @@ present :: proc() {
 	run_drag_script()
 	run_point_script()
 	run_tap_script()
+	run_finger_script()
 	if .Perf in core.trace.active {
 		perf_report()
 	}

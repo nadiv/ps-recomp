@@ -485,6 +485,9 @@ Vertex :: struct {
 }
 
 Prim_Mode :: struct {
+	// Its texture page is a frame buffer, read from the wide picture
+	// (wide_feedback).
+	from_wide:  bool,
 	textured:   bool,
 	raw:        bool,
 	semi:       bool,
@@ -553,6 +556,9 @@ Texel_Map :: struct {
 	tex_x, tex_y:             i32,
 	tp:                       u32,
 	clut_x, clut_y:           i32,
+	// Where a 15-bit page's texels are: VRAM, or the wide picture's buffers,
+	// laid out as VRAM is (Prim_Mode.from_wide).
+	src:                      [^]u16,
 }
 
 @(private)
@@ -567,6 +573,7 @@ texel_map :: #force_inline proc(st: ^Draw_State, m: ^Prim_Mode) -> Texel_Map {
 		tp = st.tp,
 		clut_x = m.clut_x,
 		clut_y = m.clut_y,
+		src = m.from_wide ? raw_data(wide.t.pix) : raw_data(vram[:]),
 	}
 }
 
@@ -589,7 +596,7 @@ tp_texel :: #force_inline proc(tm: ^Texel_Map, $TP: u32, row: i32, u: u32) -> u1
 		idx := i32((w >> ((u & 1) * 8)) & 0xff)
 		return vram_at(tm.clut_x + idx, tm.clut_y)^
 	} else {
-		return vram[row + ((tm.tex_x + i32(u)) & (VRAM_W - 1))]
+		return tm.src[row + ((tm.tex_x + i32(u)) & (VRAM_W - 1))]
 	}
 }
 

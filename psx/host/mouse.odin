@@ -240,7 +240,7 @@ mouse_drag_take :: proc() -> [2]f32 {
 }
 
 // Add to the drag, as a right-button drag does: a finger drawn across the
-// picture (touch_android_linux.odin).
+// picture (touch.odin).
 @(private)
 mouse_drag_add :: proc(pixels: [2]f32) {
 	if mouse_drag {

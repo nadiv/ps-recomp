@@ -1,10 +1,10 @@
 // Threaded drawing of the hi-res target (not a PS1 feature).
 //
 // During an ordering-table walk, draws are queued per target, and
-// raster_sync draws the queues on several threads: the hi-res target's on
-// threads each owning interleaved bands of its rows, VRAM's on one more
-// thread at the same time. Each pixel still sees its draws in order, so the
-// picture is the same as drawing them one by one.
+// raster_sync draws the queues on several threads. Each target's rows are
+// split into interleaved bands, a job each, which the threads take as they
+// come free (cores differ in speed on a phone). Each pixel still sees its
+// draws in order, so the picture is the same as drawing them one by one.
 //
 // With the hi-res target on the GPU (vk_target.odin), VRAM's draws are
 // drawn as they are queued instead, by the stream's threads, each owning
@@ -12,11 +12,11 @@
 // waits for them. A draw texturing from VRAM a draw before it in the stream
 // wrote (another band's rows, maybe) first waits for the stream to empty.
 //
-// Queued hi-res draws read their textures from VRAM while VRAM's draws run,
-// so a VRAM draw over texels a queued hi-res draw reads, or a hi-res draw
-// reading texels a queued VRAM draw writes, first draws the queues
-// (raster_queue). Anything else touching VRAM, the hi-res target, their
-// ghost layers or the walk's state the draws hold syncs first too.
+// Queued draws read their textures from VRAM while VRAM's draws run, and
+// VRAM's bands run at different times, so a VRAM draw over texels a queued
+// draw reads, or a draw reading texels a queued VRAM draw writes, first draws
+// the queues (raster_queue). Anything else touching VRAM, the hi-res target,
+// their ghost layers or the walk's state the draws hold syncs first too.
 package psx_render
 
 import "base:intrinsics"
@@ -121,20 +121,22 @@ raster: struct {
 	// target's, with its own passes.
 	wide:         [dynamic]Draw,
 	wide_passes:  [MAX_BANDS]Raster,
-	// VRAM cells the queued hi-res draws read textures and CLUTs from, and
-	// those the queued VRAM draws write.
-	reads:   Cells,
-	writes:  Cells,
-	// One per band, then VRAM's.
-	passes:  [MAX_BANDS + 1]Raster,
-	// The thread pool: `bands` workers and the caller; a job runs on
-	// `bands` of them (one per band) or, drawing the queues, bands + 1.
+	// VRAM cells the queued draws read textures and CLUTs from, and those
+	// the queued VRAM draws write.
+	reads:         Cells,
+	writes:        Cells,
+	// The hi-res target's passes and VRAM's, one of each per band.
+	passes:        [MAX_BANDS]Raster,
+	native_passes: [MAX_BANDS]Raster,
+	// The thread pool: `bands` workers and the caller, who take the jobs
+	// 0 ..< jobs in turn (raster_take).
 	bands:   i32,
 	started: bool,
 	go:      sync.Sema,
 	done:    sync.Wait_Group,
 	next:    i32,
-	job:     proc(band, bands: i32, data: rawptr),
+	jobs:    i32,
+	job:     proc(i, bands: i32, data: rawptr),
 	data:    rawptr,
 }
 
@@ -250,7 +252,7 @@ raster_pool :: proc() -> i32 {
 	return raster.bands
 }
 
-// Run job(i, bands, data) for i in 0 ..< n (at most bands + 1) at once.
+// Run job(i, bands, data) for i in 0 ..< n, on as many threads at once.
 @(private)
 raster_launch :: proc(job: proc(band, bands: i32, data: rawptr), data: rawptr, n: i32) {
 	if !core.THREADS || io.preload_child {
@@ -262,11 +264,24 @@ raster_launch :: proc(job: proc(band, bands: i32, data: rawptr), data: rawptr, n
 		return
 	}
 	raster.job, raster.data = job, data
-	raster.next = 1
-	sync.wait_group_add(&raster.done, int(n - 1))
-	sync.sema_post(&raster.go, int(n - 1))
-	job(0, raster.bands, data)
+	raster.next, raster.jobs = 0, n
+	helpers := int(min(n - 1, raster.bands))
+	sync.wait_group_add(&raster.done, helpers)
+	sync.sema_post(&raster.go, helpers)
+	raster_take()
 	sync.wait_group_wait(&raster.done)
+}
+
+// Run the launch's jobs, one after another, until none is left to take.
+@(private)
+raster_take :: proc() {
+	for {
+		i := sync.atomic_add(&raster.next, 1)
+		if i >= raster.jobs {
+			return
+		}
+		raster.job(i, raster.bands, raster.data)
+	}
 }
 
 raster_end :: proc() {
@@ -324,7 +339,38 @@ raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
 		stream_push(d)
 		return
 	}
+	if d.m.textured && native_texture(d, x0, y0, x1, y1) {
+		return
+	}
 	append(&raster.native, d^)
+}
+
+// Order textured draw d, over VRAM x0..=x1, y0..=y1, against VRAM's queue:
+// its bands run at different times, so the draws that write its texels go
+// first. One texturing from the area it covers needs its own rows in order:
+// it is drawn here, after the queue, and the result is true.
+@(private = "file")
+native_texture :: proc(d: ^Draw, x0, y0, x1, y1: i32) -> bool {
+	st, m := &d.env.st, &d.m
+	own: Cells
+	cells_add(&own, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+	alone := texture_cells(&own, st, m)
+	// The queue's writes include d's own area by now.
+	if alone || texture_cells(&raster.writes, st, m) {
+		sync_cause = .Vram_Raw
+		raster_sync()
+		sync_cause = .Other
+		cells_add(&raster.writes, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+	}
+	if !alone {
+		texture_cells(&raster.reads, st, m, add = true)
+		return false
+	}
+	ra := raster_make(&targets[0], &d.env)
+	raster_draw(u16, &ra, d)
+	raster_ghost_merge(&ra)
+	raster.writes = {}
+	return true
 }
 
 // Hand d to the stream's threads, starting them on first use.
@@ -464,9 +510,8 @@ raster_native_run :: proc() {
 		return
 	}
 	t0 := time.tick_now()
-	bands := raster_pool()
-	raster_band(bands, bands, nil)
-	raster_ghost_merge(&raster.passes[bands])
+	raster_native(0, 1)
+	raster_ghost_merge(&raster.native_passes[0])
 	clear(&raster.native)
 	raster.writes = {}
 	sync_t[sync_cause] += time.tick_since(t0)
@@ -491,14 +536,13 @@ raster_run :: proc() {
 		stream_sync(!gpu_vk.on)
 	}
 	bands := raster_pool()
-	n := bands
 	if len(raster.draws) == 0 && len(raster.wide) == 0 {
-		raster_band(bands, bands, nil)
+		// VRAM's alone is not worth waking the pool for.
+		bands = 1
+		raster_native(0, 1)
 	} else {
-		if len(raster.native) > 0 {
-			n += 1
-		}
-		raster_launch(raster_band, nil, n)
+		// VRAM's bands first, the bigger jobs.
+		raster_launch(raster_band, nil, len(raster.native) > 0 ? 2 * bands : bands)
 		for &p in raster.passes[:bands] {
 			raster_ghost_merge(&p)
 		}
@@ -509,7 +553,9 @@ raster_run :: proc() {
 		}
 	}
 	if len(raster.native) > 0 {
-		raster_ghost_merge(&raster.passes[bands])
+		for &p in raster.native_passes[:bands] {
+			raster_ghost_merge(&p)
+		}
 	}
 	clear(&raster.draws)
 	clear(&raster.wide)
@@ -521,43 +567,57 @@ raster_run :: proc() {
 raster_worker :: proc(_: ^thread.Thread) {
 	for {
 		sync.sema_wait(&raster.go)
-		raster.job(sync.atomic_add(&raster.next, 1), raster.bands, raster.data)
+		raster_take()
 		sync.wait_group_done(&raster.done)
 	}
 }
 
-// Draw the hi-res queue's rows in band `band`, or VRAM's queue as band
-// `bands`.
+// Job i of the queues' drawing: the rows in a band of VRAM's queue, when it
+// has draws, or of the hi-res target's and the wide one's.
 @(private)
-raster_band :: proc(band, bands: i32, _: rawptr) {
+raster_band :: proc(i, bands: i32, _: rawptr) {
+	band := i
+	if len(raster.native) > 0 {
+		if i < bands {
+			raster_native(i, bands)
+			return
+		}
+		band -= bands
+	}
 	ra := &raster.passes[band]
-	if band == bands {
-		ra^ = raster_make(&targets[0], nil)
-		for &d in raster.native {
-			raster_draw(u16, ra, &d)
-		}
-	} else {
-		ra^ = raster_make(&targets[1], nil, band, bands)
-		for &d in raster.draws {
-			raster_draw(u32, ra, &d)
-		}
-		if len(raster.wide) > 0 {
-			wa := &raster.wide_passes[band]
-			wa^ = raster_make(&wide.t, nil, band, bands)
-			for &d in raster.wide {
-				if wide.t.shift > 0 {
-					raster_draw(u32, wa, &d)
-				} else {
-					raster_draw(u16, wa, &d)
-				}
+	ra^ = raster_make(&targets[1], nil, band, bands)
+	for &d in raster.draws {
+		raster_draw(u32, ra, &d)
+	}
+	if len(raster.wide) > 0 {
+		wa := &raster.wide_passes[band]
+		wa^ = raster_make(&wide.t, nil, band, bands)
+		for &d in raster.wide {
+			if wide.t.shift > 0 {
+				raster_draw(u32, wa, &d)
+			} else {
+				raster_draw(u16, wa, &d)
 			}
 		}
+	}
+}
+
+// Draw the rows in band `band` of VRAM's queue.
+@(private)
+raster_native :: proc(band, bands: i32) {
+	ra := &raster.native_passes[band]
+	ra^ = raster_make(&targets[0], nil, band, bands)
+	for &d in raster.native {
+		raster_draw(u16, ra, &d)
 	}
 }
 
 // Draw queued draw d in pass ra, its target's pixels of type P.
 @(private)
 raster_draw :: #force_inline proc($P: typeid, ra: ^Raster, d: ^Draw) {
+	if ra.bands > 1 && !draw_in_band(ra, d) {
+		return
+	}
 	ra.e = &d.env
 	switch d.kind {
 	case .Triangle:
@@ -570,6 +630,33 @@ raster_draw :: #force_inline proc($P: typeid, ra: ^Raster, d: ^Draw) {
 	case .Ghost:
 		ghost_band(P, ra, d.ghost.lo, d.ghost.hi)
 	}
+}
+
+// Whether draw d may have rows in pass ra's band: most of a frame's draws are
+// a few rows high, and their setup is not worth doing for nothing.
+@(private = "file")
+draw_in_band :: proc(ra: ^Raster, d: ^Draw) -> bool {
+	lo, hi: i32
+	#partial switch d.kind {
+	case .Triangle:
+		lo, hi = d.tri.min_y, d.tri.max_y
+	case .Rect:
+		st, k := &d.env.st, ra.t.shift
+		lo = max(d.rect.y, st.y1) << k
+		hi = ((min(d.rect.y + d.rect.h - 1, st.y2) + 1) << k) - 1
+	case:
+		return true
+	}
+	first, last := lo >> BAND_SHIFT, hi >> BAND_SHIFT
+	if last - first + 1 >= ra.bands {
+		return true
+	}
+	for b in first ..= last {
+		if b % ra.bands == ra.band {
+			return true
+		}
+	}
+	return false
 }
 
 // Before VRAM pixels x0..=x1, y0..=y1 are drawn straight away (no walk
