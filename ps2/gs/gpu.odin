@@ -199,6 +199,8 @@ hw: struct {
 	tex_ok:              bool, // the current state's texture misses dirty
 	fb_pages, z_pages:   [2]u32, // first page, count
 	tex_pages:           [2]u32,
+	tex_meet:            bool, // a level of the current state's texture shares a page with its frame or depth buffer
+	snap_pages:          u64, // pages hw_snap has copied, one layer each (tests/gs_hw)
 	// Writes to local memory in command order: seq counts them and page_seq
 	// holds the last to write each page. A decoded texture is valid while no
 	// page of its span has been written since it was decoded.
@@ -750,17 +752,24 @@ probe_hw_tex_span :: proc(psm, bp, bw, x1, y1: u32) -> [2]u32 {
 	return tex_level_span(psm, bp, bw, x1, y1)
 }
 
+// Test hook for tests/gs_hw: the current state reads its texture from the
+// copy hw_snap made, and the pages copied so far.
+probe_hw_snapped :: proc() -> (snapped: bool, pages: u64) {
+	return hw.state_ok && hw.state.flags & (1 << u32(Hw_Flag.SNAP)) != 0, hw.snap_pages
+}
+
 // Test hook for tests/gs_hw: the current state's texture lookup stands, so
 // the next primitive at the same context takes hw_state's fast path.
 probe_hw_dec_fresh :: proc() -> bool {
 	return hw.dec_seq == hw.seq
 }
 
-// Pages of every level the texture can sample, as one span. Region wrap
+// Pages each level of the texture can sample, a span a level. Region wrap
 // samples texels outside w x h, and a texel past the buffer's width lies in
-// the pages of a later row.
+// the pages of a later row. Levels apart in local memory leave the pages
+// between them out: a frame there is no page of the texture.
 @(private)
-tex_span :: proc(t: ^Tex) -> [2]u32 {
+tex_spans :: proc(t: ^Tex) -> (spans: [7][2]u32, n: int) {
 	// The last texel of level n along an axis (wrap_coord in prim.frag).
 	last :: proc(wm, size, lo, hi, n: u32) -> u32 {
 		l := max(size >> n, 1) - 1
@@ -770,15 +779,61 @@ tex_span :: proc(t: ^Tex) -> [2]u32 {
 		}
 		return l
 	}
-	lo, hi := u32(max(u32)), u32(0)
-	for n in 0 ..= (t.mmin < 2 ? 0 : t.mxl) {
+	for l in 0 ..= (t.mmin < 2 ? 0 : t.mxl) {
 		bp, bw := t.tbp, t.tbw
-		if n > 0 {bp, bw = t.mtbp[n], t.mtbw[n]}
-		x1, y1 := last(t.wms, t.w, t.minu, t.maxu, n), last(t.wmt, t.h, t.minv, t.maxv, n)
-		l := tex_level_span(t.psm, bp, bw, x1, y1)
-		lo, hi = min(lo, l[0]), max(hi, l[0] + l[1])
+		if l > 0 {bp, bw = t.mtbp[l], t.mtbw[l]}
+		x1, y1 := last(t.wms, t.w, t.minu, t.maxu, l), last(t.wmt, t.h, t.minv, t.maxv, l)
+		spans[n] = tex_level_span(t.psm, bp, bw, x1, y1)
+		n += 1
 	}
+	return
+}
+
+// The pages from the first of spans to the last, as one span.
+@(private)
+spans_union :: proc(spans: [][2]u32) -> [2]u32 {
+	lo, hi := u32(max(u32)), u32(0)
+	for s in spans {lo, hi = min(lo, s[0]), max(hi, s[0] + s[1])}
 	return {lo, min(hi - lo, PAGES)}
+}
+
+// Mark pixels (x0, y0)..(x1, y1) of a buffer at block bp, bw 64-pixel units
+// wide, written at hw.seq: in each row of pages, the pages its columns
+// reach (one more when bp is not page-aligned, as in page_span), or every
+// page of the rows when it runs past the buffer's width.
+@(private)
+box_write :: proc(psm, bp, bw, x0, y0, x1, y1: u32) {
+	pw, ph := page_dims(psm)
+	per_row := bw * 64 / pw
+	if x1 >= bw * 64 || per_row == 0 {
+		s := page_span(psm, bp, bw, y0, y1)
+		for i in 0 ..< s[1] {hw.page_seq[(s[0] + i) % PAGES] = hw.seq}
+		return
+	}
+	n := x1 / pw - x0 / pw + 1 + (bp % 32 != 0 ? 1 : 0)
+	for py in y0 / ph ..= y1 / ph {
+		first := bp / 32 + py * per_row + x0 / pw
+		for i in 0 ..< n {hw.page_seq[(first + i) % PAGES] = hw.seq}
+	}
+}
+
+// Mark the pages a primitive (its final vertices) writes, at a new seq: its
+// bounding box a pixel wider each way (a superset at any scale), inside the
+// scissor, in the frame and, when the state writes depth, the depth buffer.
+// A NaN bound keeps the scissor's.
+@(private)
+prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
+	lo, hi := [2]f32{vs[0].x, vs[0].y}, [2]f32{vs[0].x, vs[0].y}
+	for v in vs[1:] {lo, hi = linalg.min(lo, [2]f32{v.x, v.y}), linalg.max(hi, [2]f32{v.x, v.y})}
+	x0, y0, x1, y1 := f32(c.sx0), f32(c.sy0), f32(c.sx1), f32(c.sy1)
+	if lo.x - 1 > x0 {x0 = math.floor(lo.x - 1)}
+	if lo.y - 1 > y0 {y0 = math.floor(lo.y - 1)}
+	if hi.x + 1 < x1 {x1 = math.ceil(hi.x + 1)}
+	if hi.y + 1 < y1 {y1 = math.ceil(hi.y + 1)}
+	hw.seq += 1
+	if x0 > x1 || y0 > y1 {return}
+	box_write(c.fpsm, c.fbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1))
+	if hw.z_pages[1] != 0 {box_write(c.zpsm, c.zbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1))}
 }
 
 // Pages a transfer of h rows from (x0, y0), w wide, writes; every page when
@@ -856,24 +911,28 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 // after every command before and ahead of every command after. Only pages
 // written since their last copy are copied; none written records nothing.
 @(private)
-hw_snap :: proc(span: [2]u32) {
+hw_snap :: proc(spans: [][2]u32) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
 	layers := hw.scale * hw.scale
 	if hw.snap.buf == 0 {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 	}
-	// Runs of stale pages, first page and count; a run never wraps.
-	runs: [PAGES / 2 + 1][2]u32
+	// Runs of stale pages, first page and count; a run never wraps. A page
+	// in two spans is copied once: the first marks it current.
+	runs: [PAGES][2]u32
 	nr := 0
-	for i in 0 ..< span[1] {
-		p := (span[0] + i) % PAGES
-		if hw.page_seq[p] < hw.snap_seq[p] {continue}
-		hw.snap_seq[p] = hw.seq + 1
-		if nr > 0 && runs[nr - 1][0] + runs[nr - 1][1] == p {
-			runs[nr - 1][1] += 1
-		} else {
-			runs[nr] = {p, 1}
-			nr += 1
+	for span in spans {
+		for i in 0 ..< span[1] {
+			p := (span[0] + i) % PAGES
+			if hw.page_seq[p] < hw.snap_seq[p] {continue}
+			hw.snap_seq[p] = hw.seq + 1
+			hw.snap_pages += 1
+			if nr > 0 && runs[nr - 1][0] + runs[nr - 1][1] == p {
+				runs[nr - 1][1] += 1
+			} else {
+				runs[nr] = {p, 1}
+				nr += 1
+			}
 		}
 	}
 	if nr == 0 {return}
@@ -1043,15 +1102,20 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	if hw.state_ok && st == hw.state && (!c.tme || hw.dec_seq == hw.seq) {return hw.state_idx}
 	fb := page_span(c.fpsm, c.fbp, c.fbw, st.sy0, st.sy1)
 	z := c.zte && !c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
-	tex := c.tme ? tex_span(t) : {}
+	levels: [7][2]u32
+	nl := 0
+	if c.tme {levels, nl = tex_spans(t)}
+	tex := c.tme ? spans_union(levels[:nl]) : {}
+	meet := false
+	for l in levels[:nl] {meet ||= spans_meet(l, fb) || spans_meet(l, z)}
 	if c.tme {
 		st.dec, st.dec_ls = hw_dec(t, &st, tex)
 		hw.dec_seq = hw.seq
 		if tex_dump_on {tdump_bind(c, tex)}
 		// Not decoded but sharing a page with the frame or depth buffer: the
 		// pages as they stand before the primitive, as hw_dec takes them.
-		if st.dec == 0 && (spans_meet(tex, fb) || spans_meet(tex, z)) {
-			hw_snap(tex)
+		if st.dec == 0 && meet {
+			hw_snap(levels[:nl])
 			f += {.SNAP}
 			st.flags = transmute(u32)f
 		}
@@ -1063,7 +1127,7 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 	hw.state_idx = u32(s.nstates)
 	([^]Hw_State)(s.states.ptr)[s.nstates] = st
 	s.nstates += 1
-	hw.fb_pages, hw.z_pages, hw.tex_pages = fb, z, tex
+	hw.fb_pages, hw.z_pages, hw.tex_pages, hw.tex_meet = fb, z, tex, meet
 	hw.fb_key, hw.z_key = layout_key(c.fpsm, c.fbp, c.fbw), layout_key(c.zpsm, c.zbp, c.fbw)
 	hw.fb_marked, hw.tex_ok = false, false
 	return hw.state_idx
@@ -1158,15 +1222,9 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		hw.tex_ok = true
 	}
 	if !hw.fb_marked {
-		dec_ok := c.tme && hw.dec_seq == hw.seq
 		pages_mark_owner(hw.fb_pages, hw.fb_key)
 		pages_mark_owner(hw.z_pages, hw.z_key)
-		pages_write(hw.fb_pages)
-		pages_write(hw.z_pages)
 		hw.fb_marked, hw.tex_ok = true, false
-		// The state's own writes outdate its texture's copy only when they
-		// meet its pages: else the next primitive keeps the fast path.
-		if dec_ok && !spans_meet(hw.tex_pages, hw.fb_pages) && !spans_meet(hw.tex_pages, hw.z_pages) {hw.dec_seq = hw.seq}
 	}
 
 	// Built here and copied once: s.verts is mapped write-combined memory,
@@ -1223,6 +1281,13 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	if tex_dump_on && c.tme {tdump_uv(out[:n], c.fst)}
 	if c.tme && c.tex.bilinear && hw.scale > 1 && kind >= 3 {uv_clamp(out[:n], c.fst, c.tex.w, c.tex.h)}
 	if kind == 6 && hw.scale > 1 {sprite_snap(out[:n], c.tme && !c.tex.bilinear, c.fst, c.tex.w, c.tex.h)}
+	// The pages it writes: a later primitive whose texture shares a page with
+	// this state's buffers copies the ones written since their last copy.
+	// They outdate the texture's lookup only when they can meet its pages:
+	// else the next primitive keeps the fast path.
+	dec_ok := c.tme && hw.dec_seq == hw.seq
+	prim_write(c, out[:n])
+	if dec_ok && !hw.tex_meet {hw.dec_seq = hw.seq}
 	copy(([^]Hw_Vert)(s.verts.ptr)[s.nverts:][:n], out[:n])
 	s.nverts += n
 	hw.clip = {min(hw.clip[0], c.sx0), min(hw.clip[1], c.sy0), max(hw.clip[2], c.sx1), max(hw.clip[3], c.sy1)}
