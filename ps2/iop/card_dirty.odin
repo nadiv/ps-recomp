@@ -7,6 +7,8 @@
 // store and mc2's raw card image share it.
 package ps2_iop
 
+import "core:fmt"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "ps:core"
@@ -54,6 +56,18 @@ card_dirty_committed :: proc(d: ^Card_Dirty($K), id: int) {
 			delete_key(&d.at, key)
 		}
 	}
+}
+
+// A side copy's suffix for the host card at `path`, after a save state
+// whose card is not the host's: ".state-<vblank>", or with "-<n>" after it
+// where that is taken, so no file already there is written over (host
+// allocator).
+card_side_suffix :: proc(path: string) -> string {
+	for n in 0 ..< 1 << 16 {
+		s := fmt.tprintf(".state-%d", core.vblank) if n == 0 else fmt.tprintf(".state-%d-%d", core.vblank, n)
+		if !os.exists(strings.concatenate({path, s}, context.temp_allocator)) {return strings.clone(s, core.host_allocator)}
+	}
+	panic("card_side_suffix: no free side name")
 }
 
 // After a snapshot is restored. A rollback: the keys whose host copies the
