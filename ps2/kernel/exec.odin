@@ -59,6 +59,7 @@ Exec_State :: struct {
 // last function (ps2 load_native), so a change past that is not seen.
 exec_boot :: proc() {
 	e := &k.exec
+	defer boot_text_hash, boot_text_ok = e.text_hash, e.text_ok
 	lo, hi := cpu.text_lo, cpu.text_hi
 	e.text_ok = lo < hi && hi <= mem.RAM_SIZE
 	if !e.text_ok {
@@ -80,6 +81,40 @@ exec_boot :: proc() {
 	e.text_hash = text_hash(boot)
 	cpu.entries_keep(boot)
 	if packed {delete(boot)}
+}
+
+// exec_boot's text_hash and text_ok, kept out of the snapshot: a FLAT
+// build's state holds its own (no range, so text_ok false), which the
+// native build's table must not go by (exec_cross).
+@(private = "file")
+boot_text_hash: u64
+@(private = "file")
+boot_text_ok: bool
+
+// A FLAT build's state is loaded (cross_resume): its exec fields name that
+// build's range, not this one's. Take this build's back, and the table on
+// only while ram holds the boot program's first word of every function, as
+// flush_text_check would have left it: a level's code loaded over the boot
+// program's before the save, with its FlushCache run in the FLAT build,
+// turns it off here. The FLAT build's text_off is not this build's
+// verdict, so it is dropped either way.
+exec_cross :: proc() {
+	e := &k.exec
+	e.text_hash, e.text_ok = boot_text_hash, boot_text_ok
+	e.text_off = false
+	when ODIN_ARCH == .wasm32 {
+		e.text_off = !e.text_ok
+		cpu.dispatch_set(!e.text_off)
+		if e.text_ok {text_apply("FLAT state load")}
+		return
+	}
+	changed, of := 0, 0
+	if e.text_ok {changed, of = cpu.entries_changed(mem.ram)}
+	e.text_off = !e.text_ok || changed > 0
+	cpu.dispatch_set(!e.text_off)
+	if e.text_ok && changed > 0 {
+		fmt.eprintfln("ee: FLAT state load at frame %d: text %08x-%08x differs from the recompiled program (%d of %d function entry words); interpreting", k.frame, cpu.text_lo, cpu.text_hi, changed, of)
+	}
 }
 
 @(private = "file")

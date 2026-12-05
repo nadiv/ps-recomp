@@ -361,6 +361,66 @@ interp_body :: proc(entry: u32, lf_in: ^core.Learn_Frame, run: cpu.Interp_Run, s
 	}
 }
 
+// kernel.cross_chain: the calls of a FLAT build's run, resumed in a native
+// build. The run at each depth is an interpreted one: its call's record
+// (an Interp_Frame, or a barrier for a host tail call, a syscall's handler
+// that flat_syscall pushed) is open while the run above it goes on, and when
+// that one returns it goes on at the record's return address, as
+// interp_calls' caller does. The innermost goes on at the run's pc, or with
+// its entry owed (enter) makes the call there, as interp_calls does (the
+// thread's entry at depth 0, as thread_main). A `jr $ra` returns, unwinds or
+// jumps as in any interpreted run: a record's return address and sp are the
+// shadow stack's, as flat_unwind matches them.
+when !core.FLAT {
+	interp_cross :: proc(r: ^kernel.Cross_Run) {
+		interp_cross_level(r, 0)
+	}
+
+	@(private = "file")
+	interp_cross_level :: proc(r: ^kernel.Cross_Run, d: u32) {
+		top := cpu.interp_top
+		run := cpu.Interp_Run {
+			ra     = d == 0 ? r.ra : r.ret[d - 1] &~ kernel.FLAT_HOST_TAIL,
+			sp     = d == 0 ? r.ra_sp : r.sp[d - 1],
+			direct = !cpu.mod_on && (top == nil || !top.barrier),
+		}
+		pc := r.pc
+		if d < r.depth {
+			ret := r.ret[d]
+			tail := ret & kernel.FLAT_HOST_TAIL != 0
+			fr := cpu.Interp_Frame {
+				ret     = ret &~ kernel.FLAT_HOST_TAIL,
+				sp      = r.sp[d],
+				depth   = (top == nil ? 0 : top.depth) + (tail ? 0 : 1),
+				direct  = run.direct,
+				barrier = tail,
+				prev    = top,
+			}
+			cpu.interp_top = &fr
+			interp_cross_level(r, d + 1)
+			cpu.interp_top = fr.prev
+			if cpu.unwinding {
+				if interp_unwind != &fr {return}
+				interp_unwind = nil
+				cpu.unwinding = false
+			}
+			pc = fr.ret
+		} else if r.enter {
+			if d == 0 {cpu.thread_call(pc)} else {cpu.call(pc)}
+			return
+		} else {
+			// A backward `jr`'s second events check (Flat_Ctx.back), then
+			// goto_pc's tail call into a function registered there.
+			if r.back && cpu.state.cycles >= cpu.next_event {kernel.run_events()}
+			if fn := cpu.lookup(pc); fn != nil {
+				fn()
+				return
+			}
+		}
+		interp_body(pc, nil, run, pc)
+	}
+}
+
 // The call to t from a run, which returns to ret; direct and gaps are the
 // run's own (interp_body). True when an unwind goes on past it to an outer call: the
 // run returns at once.

@@ -542,9 +542,9 @@ cpu_snap :: proc() {
 	core.snap_add(&in_interrupt)
 	core.snap_add(&reported)
 	when !core.FLAT {
-		core.snap_add(&interp_top)
-		core.snap_add(&interp_tops)
-		core.snap_add(&learned_top)
-		core.snap_add(&learned_tops)
+		core.snap_add_native(&interp_top)
+		core.snap_add_native(&interp_tops)
+		core.snap_add_native(&learned_top)
+		core.snap_add_native(&learned_tops)
 	}
 }

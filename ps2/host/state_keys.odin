@@ -6,9 +6,10 @@ package ps2_host
 // time taken). F5 and F9 are the usual quick save and load keys, and
 // neither default keyboard layout (core/input.odin) uses an F key; a key
 // the player bound to a button keeps the button. Only a FLAT build
-// (-define:PS_FLAT=true) has them: a native build's state file holds host
-// stacks only its own process can load, so its keys say so and do nothing.
-// Netplay keeps them off, as a load would leave the peers apart.
+// (-define:PS_FLAT=true) saves: a native build's state would hold host
+// stacks only its own process can load, so its F5 says so and does
+// nothing. Its F9 loads a FLAT build's file (ps2/cross.odin), and refuses
+// one it cannot go on from. Netplay keeps them off, as a load would leave the peers apart.
 //
 // KEYS=F5@2600,F9@3500 (a test hook, like SNAPTEST): press each key at
 // that presented frame, as an SDL key event the next vblank reads, so a
@@ -49,8 +50,10 @@ state_key :: proc(k: sdl.KeyboardEvent) -> bool {
 	if sc != .F5 && sc != .F9 && sc != .F6 {return false}
 	if k.repeat != 0 || core.input.keys[sc] != {} {return false}
 	when !core.FLAT {
-		fmt.eprintln("state: state files need the FLAT build (S6)")
-		return true
+		if sc == .F5 {
+			fmt.eprintln("state: saving needs the FLAT build (S6); F9 loads its files")
+			return true
+		}
 	}
 	if core.net_active() {
 		fmt.eprintln("state: no state files in netplay")

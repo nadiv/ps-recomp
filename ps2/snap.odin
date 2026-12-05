@@ -57,7 +57,10 @@ init :: proc() {
 		}
 	}
 	context.allocator = core.emu_allocator()
-	when !core.FLAT {core.co_allocator = core.emu_allocator()}
+	when !core.FLAT {
+		core.co_allocator = core.emu_allocator()
+		cross_init()
+	}
 	mem.hw_read = hw_read
 	mem.hw_write = hw_write
 	mem.hw_read128 = hw_read128

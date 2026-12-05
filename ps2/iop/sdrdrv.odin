@@ -170,6 +170,20 @@ when core.FLAT {
 		r3000.flat_pop_cont()
 		hle_return(res)
 	}
+} else {
+	// A FLAT build's sdr_serve continuation goes on here as sdr_serve
+	// (th_cross_cont): its handler returned, or was never called.
+	@(private)
+	sdr_serve_cross :: proc(h: ^r3000.Flat_Host) {
+		c := (^Sdr_Cont)(&h.w)
+		if !c.called {
+			r := &r3000.state.r
+			r[4], r[5] = c.fno, c.buf
+			th_host_call(c.h)
+		}
+		sdr_reply(c.res)
+		hle_return(c.res)
+	}
 }
 
 // An EE sdrdrv RPC `fno` from EE client `client` whose handler is set and

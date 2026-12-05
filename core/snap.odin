@@ -85,14 +85,28 @@ host_allocator: runtime.Allocator
 snap_regions: [dynamic][]u8
 
 // Per snap_regions entry: its name, its type (a region of bytes: the type
-// of its elements, or nil for bytes), and whether it is plain (holds no host
-// pointer, so a state file carries it as bytes).
+// of its elements, or nil for bytes), whether it is plain (holds no host
+// pointer, so a state file carries it as bytes), and which CPU model's state
+// it is.
 @(private)
 Snap_Region_Info :: struct {
 	name:  string,
 	ti:    ^runtime.Type_Info,
 	plain: bool,
 	own:   bool, // snap_add_own: a state file encodes it as "own"
+	model: Snap_Model,
+}
+
+// The CPU model a region belongs to, in a native build (a FLAT build's are
+// all Both). Flat: registered only to read a FLAT build's state file into
+// (state_file.odin, state_cross); snapshots, rollback and this build's own
+// state files leave it out. Native: the coroutines' state, which a FLAT
+// build's state file lacks.
+@(private)
+Snap_Model :: enum u8 {
+	Both,
+	Flat,
+	Native,
 }
 @(private)
 snap_region_info: [dynamic]Snap_Region_Info
@@ -131,14 +145,29 @@ heap_sites_on: bool
 // caller's file and expression.
 snap_add :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
 	append(&snap_regions, mem.ptr_to_bytes(p))
-	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), type_plain(type_info_of(T)), false})
+	append(&snap_region_info, Snap_Region_Info{name = snap_name(loc, expr), ti = type_info_of(T), plain = type_plain(type_info_of(T))})
 }
 
 // snap_add of a global whose pointers own their objects, as a struct
 // field tagged `snap:"own"` (state_codec.odin): a table of pointers.
 snap_add_own :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
 	append(&snap_regions, mem.ptr_to_bytes(p))
-	append(&snap_region_info, Snap_Region_Info{snap_name(loc, expr), type_info_of(T), false, true})
+	append(&snap_region_info, Snap_Region_Info{name = snap_name(loc, expr), ti = type_info_of(T), own = true})
+}
+
+// snap_add of a global only a FLAT build keeps. A native build registers it
+// too, at the same point, to read a FLAT build's state file (Snap_Model).
+snap_add_flat :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
+	snap_add(p, expr, loc)
+	when !FLAT {snap_region_info[len(snap_region_info) - 1].model = .Flat}
+}
+
+when !FLAT {
+	// snap_add of a global of the coroutine model (Snap_Model).
+	snap_add_native :: proc(p: ^$T, expr := #caller_expression(p), loc := #caller_location) {
+		snap_add(p, expr, loc)
+		snap_region_info[len(snap_region_info) - 1].model = .Native
+	}
 }
 
 // Register bytes of emulated state, elements of type elem when it is given
@@ -148,7 +177,7 @@ snap_add_bytes :: proc(b: []u8, name: string, elem: ^runtime.Type_Info = nil) {
 	plain := elem == nil || type_plain(elem)
 	assert(elem == nil || (plain ? len(b) % elem.size == 0 : len(b) == elem.size), "snap_add_bytes: bytes are not of type elem")
 	append(&snap_regions, b)
-	append(&snap_region_info, Snap_Region_Info{name, elem, plain, false})
+	append(&snap_region_info, Snap_Region_Info{name = name, ti = elem, plain = plain})
 }
 
 // Map `n` bytes (a multiple of the page size) of zeroed emulated memory.
@@ -214,8 +243,8 @@ snap_init :: proc(heap: int) {
 	mem.buddy_allocator_init(&emu_heap, emu_heap_mem, 64) // maps want cache-line alignment
 	heap_sites_on = env("STATE_CENSUS") == "1"
 	when !FLAT {
-		snap_add(&snap_resume)
-		snap_add(&co_stack_owner)
+		snap_add_native(&snap_resume)
+		snap_add_native(&co_stack_owner)
 	}
 }
 
@@ -354,14 +383,19 @@ snap_load :: proc(s: ^Snapshot) {
 	for h in snap_hooks {h.load(s.id)}
 }
 
+// The regions of this build's model (Snap_Model).
 @(private)
 put_regions :: proc(d: ^[dynamic]u8) {
-	for r in snap_regions {append(d, ..r)}
+	for r, i in snap_regions {
+		if snap_region_info[i].model != .Flat {append(d, ..r)}
+	}
 }
 
 @(private)
 take_regions :: proc(d: []u8, pos: ^int) {
-	for r in snap_regions {copy(r, take(d, pos, len(r)))}
+	for r, i in snap_regions {
+		if snap_region_info[i].model != .Flat {copy(r, take(d, pos, len(r)))}
+	}
 }
 
 // Heap blocks in address order: whole used blocks, free ones' headers.

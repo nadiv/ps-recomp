@@ -93,6 +93,95 @@ state_buf: [dynamic]u8
 @(private = "file")
 state_tmp: [dynamic]u8
 
+// The file being loaded is a FLAT build's, into this native build (set by
+// state_check for state_apply): it holds the Flat and Both regions
+// (Snap_Model), and the console turns its FLAT state into coroutines
+// (state_cross_check, state_cross_resume).
+@(private = "file")
+state_cross: bool
+
+when !FLAT {
+	// Set by a native console that loads a FLAT build's state file. check:
+	// why the state just put in place cannot go on here ("" when it can),
+	// before the hooks load; a refusal puts back the state before the load.
+	// resume: once the coroutines of the state before are gone and the
+	// Native regions zeroed, make the console's coroutines from the Flat
+	// regions and return the one to run; the Flat regions are freed and
+	// zeroed after it.
+	state_cross_check: proc() -> string
+	state_cross_resume: proc() -> ^Coroutine
+
+	// The native state before a FLAT build's file goes in (host memory).
+	@(private = "file")
+	state_pre: [dynamic]u8
+
+	@(private = "file")
+	state_pre_save :: proc() {
+		d := &state_pre
+		clear(d)
+		put_regions(d)
+		for a in snap_areas {append(d, ..a)}
+		put_heap(d)
+		co_stacks_put(d)
+	}
+
+	// Put it back. The Flat regions it does not hold are zeroed: what the
+	// file put there is on the heap it replaces.
+	@(private = "file")
+	state_pre_load :: proc() {
+		d := state_pre[:]
+		pos := 0
+		take_regions(d, &pos)
+		for a in snap_areas {copy(a, take(d, &pos, len(a)))}
+		take_heap(d, &pos)
+		co_stacks_take(d, &pos)
+		assert(pos == len(d), "state: the state before a load changed size")
+		state_zero(.Flat)
+		delete(state_pre)
+		state_pre = nil
+	}
+
+	// After the hooks: the coroutines of the state before go (those of the
+	// pool, and those state_free_reached met, cos, never started), then the
+	// console makes its own (state_cross_resume).
+	@(private = "file")
+	state_cross_finish :: proc(cos: []^Coroutine) {
+		delete(state_pre)
+		state_pre = nil
+		kill: [dynamic]^Coroutine
+		defer delete(kill)
+		for co in co_stack_owner {
+			if co != nil {append(&kill, co)}
+		}
+		outer: for co in cos {
+			for k in kill {
+				if k == co {continue outer}
+			}
+			append(&kill, co)
+		}
+		for co in kill {co_kill(co, emu_allocator())}
+		state_zero(.Native)
+		snap_resume = state_cross_resume()
+		state_free_reached(flat_only = true)
+		state_zero(.Flat)
+	}
+}
+
+@(private = "file")
+state_zero :: proc(m: Snap_Model) {
+	for r, i in snap_regions {
+		if snap_region_info[i].model == m {mem.zero_slice(r)}
+	}
+}
+
+// Whether region i is in the state files read or written now: one of this
+// build's model, or of a FLAT build's in state_cross.
+@(private = "file")
+region_in :: proc(i: int) -> bool {
+	m := snap_region_info[i].model
+	return m == .Both || m == (Snap_Model.Flat if state_cross else Snap_Model.Native)
+}
+
 @(private = "file")
 state_nonce_get :: proc() -> u64 {
 	if state_nonce == 0 {state_nonce = u64(time.now()._nsec) | 1}
@@ -198,7 +287,7 @@ state_save :: proc(path: string) {
 	put_value(d, &h)
 	s := state_section_begin(d, "plain")
 	for r, i in snap_regions {
-		if snap_region_info[i].plain {put_record(d, snap_region_info[i].name, region_hash(i), r)}
+		if snap_region_info[i].plain && region_in(i) {put_record(d, snap_region_info[i].name, region_hash(i), r)}
 	}
 	state_section_end(d, s)
 	s = state_section_begin(d, "areas")
@@ -218,7 +307,7 @@ state_save :: proc(path: string) {
 		append(&state_descs, desc_build(info.ti, region_mode(len(state_descs))) if info.ti != nil else nil)
 	}
 	for i in 0 ..< len(snap_regions) {
-		if snap_region_info[i].ti != nil {put_record(d, snap_region_info[i].name, region_hash(i), state_descs[i])}
+		if snap_region_info[i].ti != nil && region_in(i) {put_record(d, snap_region_info[i].name, region_hash(i), state_descs[i])}
 	}
 	state_section_end(d, s)
 	if err := os.write_entire_file(path, d[:]); err != nil {
@@ -254,7 +343,7 @@ state_put_codec :: proc(d: ^[dynamic]u8) -> (local: [dynamic]int) {
 	}
 	for r, i in snap_regions {
 		info := snap_region_info[i]
-		if info.plain {continue}
+		if info.plain || !region_in(i) {continue}
 		clear(&state_tmp)
 		c.why = ""
 		at := len(c.order)
@@ -368,17 +457,23 @@ state_heap_census :: proc(reach, kept: []rawptr) {
 // start is held elsewhere; so does one a "keep" word points into, as the
 // load leaves that word as it is (said on stderr: the keep field then holds
 // this process's object, not the file's).
+// state_cross: the walk goes past host values, collecting the coroutines it
+// meets in cos (a native build's state is not all encodable); flat_only
+// walks only the Flat regions, done with (state_cross_finish).
 @(private = "file")
-state_free_reached :: proc() {
+state_free_reached :: proc(cos: ^[dynamic]^Coroutine = nil, flat_only := false) {
 	reach, kept: [dynamic]rawptr
 	defer {
 		delete(reach)
 		delete(kept)
 	}
+	met: [dynamic]^Coroutine
+	defer delete(met)
 	c := Codec_Put {
 		d     = &state_tmp,
 		reach = &reach,
 		kept  = &kept,
+		cos   = cos if cos != nil || !flat_only else &met,
 	}
 	defer {
 		delete(c.seen)
@@ -386,7 +481,7 @@ state_free_reached :: proc() {
 	}
 	for r, i in snap_regions {
 		info := snap_region_info[i]
-		if info.plain {continue}
+		if info.plain || !(info.model == .Flat if flat_only else region_in(i)) {continue}
 		clear(&state_tmp)
 		_ = codec_put(&c, raw_data(r), info.ti, region_mode(i))
 	}
@@ -421,7 +516,7 @@ state_free_reached :: proc() {
 state_census :: proc(coded, coded_bytes: int, local: []int) {
 	plain, nplain := 0, 0
 	for r, i in snap_regions {
-		if !snap_region_info[i].plain {continue}
+		if !snap_region_info[i].plain || !region_in(i) {continue}
 		plain += len(r)
 		nplain += 1
 	}
@@ -452,10 +547,11 @@ state_check :: proc(data: []u8, parts: ^State_Parts) -> string {
 	switch {
 	case h.magic != want.magic: return "not a state file"
 	case h.format != STATE_FORMAT: return fmt.tprintf("format %d, this build reads %d", h.format, STATE_FORMAT)
-	case h.flat != want.flat: return "saved by the other CPU model (FLAT or native)"
+	case h.flat != want.flat && !state_cross_can(h.flat): return "saved by the other CPU model (FLAT or native)"
 	case h.serial != want.serial: return fmt.tprintf("saved from disc %s", string(cstring(raw_data(h.serial[:]))))
 	case h.sections != want.sections: return fmt.tprintf("%d sections, want %d", h.sections, want.sections)
 	}
+	state_cross = h.flat != want.flat
 	pos := size_of(State_Header)
 	for name, i in STATE_SECTIONS {
 		if len(data) - pos < size_of(State_Section) {return "truncated"}
@@ -475,6 +571,13 @@ state_check :: proc(data: []u8, parts: ^State_Parts) -> string {
 		return "its local section (regions not encoded, heap, stacks) is from another process (PS_STATE_CENSUS=1 at save lists the regions)"
 	}
 	return ""
+}
+
+// Whether a file saved by a build with header flat loads here, though of
+// the other model: a FLAT build's, into a native one that can (state_cross).
+@(private = "file")
+state_cross_can :: proc(flat: u8) -> bool {
+	when FLAT {return false} else {return flat == 1 && state_cross_resume != nil && state_cross_check != nil}
 }
 
 // The records must be this build's plain regions (or areas) in order,
@@ -512,7 +615,7 @@ state_nth :: proc(regions: bool, i: int) -> (r: State_Record, j: int, found: boo
 	}
 	n := 0
 	for b, k in snap_regions {
-		if !snap_region_info[k].plain {continue}
+		if !snap_region_info[k].plain || !region_in(k) {continue}
 		if n == i {return {snap_region_info[k].name, region_hash(k), b}, k, true}
 		n += 1
 	}
@@ -590,6 +693,8 @@ state_check_pointers :: proc(parts: ^State_Parts) -> string {
 	codec, local := parts.sec[SEC_CODEC], parts.sec[SEC_LOCAL]
 	if len(local) < 4 {return "local section truncated"}
 	nlocal := int((^u32le)(raw_data(local))^)
+	// The heap and stacks of another model's process are of no use here.
+	if state_cross && nlocal != 0 {return "a FLAT build's file with regions not encoded (local)"}
 	cpos, lpos := 0, 4
 	g := Codec_Get {
 		dry = true,
@@ -597,7 +702,7 @@ state_check_pointers :: proc(parts: ^State_Parts) -> string {
 	defer delete(g.objs)
 	for r, j in snap_regions {
 		info := snap_region_info[j]
-		if info.plain {continue}
+		if info.plain || !region_in(j) {continue}
 		at := cpos
 		if c, ok := take_record(codec, &cpos); ok && c.name == info.name {
 			if c.hash != region_hash(j) {
@@ -631,25 +736,32 @@ state_load :: proc(path: string) {
 		return
 	}
 	defer delete(data)
+	defer state_cross = false
 	parts: State_Parts
 	if why := state_check(data, &parts); why != "" {
 		fmt.eprintfln("state: %s not loaded: %s", path, why)
 		return
 	}
 	for n in parts.notes {fmt.eprintfln("state: %s", n)}
-	state_apply(&parts)
-	fmt.eprintfln("state: loaded %s, %d KiB in %.2f ms", path, len(data) >> 10,
+	if why := state_apply(&parts); why != "" {
+		fmt.eprintfln("state: %s not loaded: %s", path, why)
+		return
+	}
+	fmt.eprintfln("state: loaded %s%s, %d KiB in %.2f ms", path, " (a FLAT build's)" if state_cross else "", len(data) >> 10,
 		time.duration_milliseconds(time.tick_since(t)))
 }
 
 // Put a checked file's state in place: records in build order (checked),
 // then the local section as snap_load reads a snapshot, then the encoded
-// regions (new objects, on the heap just put back), then the hooks.
+// regions (new objects, on the heap just put back), then the hooks. In
+// state_cross it is refused (why) when the console cannot go on from what
+// the file holds, with the state before put back.
 @(private = "file")
-state_apply :: proc(parts: ^State_Parts) {
+state_apply :: proc(parts: ^State_Parts) -> string {
+	when !FLAT {if state_cross {state_pre_save()}}
 	pos := 0
 	for r, j in snap_regions {
-		if !snap_region_info[j].plain {continue}
+		if !snap_region_info[j].plain || !region_in(j) {continue}
 		rec, _ := take_record(parts.sec[SEC_PLAIN], &pos)
 		if rec.hash == region_hash(j) && len(rec.b) == len(r) {
 			copy(r, rec.b)
@@ -663,7 +775,17 @@ state_apply :: proc(parts: ^State_Parts) {
 		rec, _ := take_record(parts.sec[SEC_AREAS], &pos)
 		copy(a, rec.b)
 	}
-	state_apply_pointers(parts)
+	cos: [dynamic]^Coroutine
+	defer delete(cos)
+	state_apply_pointers(parts, &cos)
+	when !FLAT {
+		if state_cross {
+			if why := state_cross_check(); why != "" {
+				state_pre_load()
+				return why
+			}
+		}
+	}
 	rb.count = 0 // as snap_load: the frames rollback holds are of the run before
 	hooks := parts.sec[SEC_HOOKS]
 	pos = 0
@@ -671,26 +793,32 @@ state_apply :: proc(parts: ^State_Parts) {
 		if hk.get != nil {hk.get(hooks, &pos)} else {hk.load(STATE_HOOK_ID)}
 	}
 	assert(pos == len(hooks), "state file: hooks section size mismatch")
+	when !FLAT {if state_cross {state_cross_finish(cos[:])}}
+	return ""
 }
 
 // The regions holding pointers: raw ones and the heap from the local
-// section, then the encoded ones, allocated on the emulated heap.
+// section, then the encoded ones, allocated on the emulated heap. In
+// state_cross the objects of this process's state are freed as under FLAT,
+// and its coroutines collected in cos.
 @(private = "file")
-state_apply_pointers :: proc(parts: ^State_Parts) {
+state_apply_pointers :: proc(parts: ^State_Parts, cos: ^[dynamic]^Coroutine) {
 	codec, local := parts.sec[SEC_CODEC], parts.sec[SEC_LOCAL]
 	lpos := 4
 	for r, j in snap_regions {
-		if snap_region_info[j].plain || lpos == parts.heap {continue}
+		if snap_region_info[j].plain || !region_in(j) || lpos == parts.heap {continue}
 		at := lpos
 		l, _ := take_record(local, &lpos)
 		if l.name == snap_region_info[j].name {copy(r, l.b)} else {lpos = at}
 	}
-	if state_has_heap(u32((^u32le)(raw_data(local))^)) {
+	if state_cross {
+		state_free_reached(cos)
+	} else if state_has_heap(u32((^u32le)(raw_data(local))^)) {
 		take_heap(local, &lpos)
 	} else {
 		state_free_reached()
 	}
-	when !FLAT {co_stacks_take(local, &lpos)}
+	when !FLAT {if !state_cross {co_stacks_take(local, &lpos)}}
 	assert(lpos == len(local), "state file: local section size mismatch")
 	context.allocator = emu_allocator()
 	cpos := 0
@@ -698,7 +826,7 @@ state_apply_pointers :: proc(parts: ^State_Parts) {
 	defer delete(g.objs)
 	for r, j in snap_regions {
 		info := snap_region_info[j]
-		if info.plain || cpos == len(codec) {continue}
+		if info.plain || !region_in(j) || cpos == len(codec) {continue}
 		at := cpos
 		c, _ := take_record(codec, &cpos)
 		if c.name != info.name {

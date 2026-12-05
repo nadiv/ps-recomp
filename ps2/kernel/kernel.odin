@@ -1096,7 +1096,8 @@ run_events :: proc() {
 	dirty := cpu.spin_dirty
 
 	now := cpu.state.cycles
-	if now >= k.vblank_start {
+	vblank := now >= k.vblank_start
+	if vblank {
 		k.vblank_start += cpu.CYCLES_PER_FRAME
 		k.frame += 1
 		mem.gs_csr |= 0x8 // VSINT
@@ -1117,6 +1118,16 @@ run_events :: proc() {
 			core.snap_yield()
 			when core.FLAT {now, dirty = cpu.state.cycles, flat.dirty}
 		}
+	}
+	run_events_rest(inner, dirty, now, vblank)
+}
+
+// run_events past the snapshot operation at vblank (vblank: one was due),
+// with the locals it keeps. A native build that loaded a FLAT build's state
+// file goes on here, as that build would (cross.odin cross_run).
+@(private)
+run_events_rest :: proc(inner: ^cpu.Mod_Inner, dirty: u32, now: u64, vblank: bool) {
+	if vblank {
 		vblank_hook_host()
 		iop.pad_update()
 		iop.dbcman_vblank()

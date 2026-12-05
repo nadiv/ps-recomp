@@ -365,7 +365,8 @@ flat_idle :: proc() {
 }
 
 flat_snap :: proc() {
-	when core.FLAT {core.snap_add(&flat)}
+	// A native build reads it from a FLAT build's state file (cross.odin).
+	core.snap_add_flat(&flat)
 }
 
 // A created thread's entry returned: dormant until started again, as
