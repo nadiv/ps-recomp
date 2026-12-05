@@ -81,8 +81,9 @@ Flat :: struct {
 	nest: [FLAT_NEST]Flat_Ctx,
 	nest_depth: int,
 	// The thread a switch is pending from (nil: none). k.current is the
-	// thread switched to already.
-	from: ^Thread,
+	// thread switched to already. One of k.threads (a state file's "own"
+	// objects are one across regions).
+	from: ^Thread `snap:"own"`,
 	// Blocked in a syscall that returns its wait_result: set as the switch
 	// away is recorded, written to v0 as the switch back commits.
 	wait: [FLAT_THREADS]bool,

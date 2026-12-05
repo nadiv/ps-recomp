@@ -89,7 +89,7 @@ k: struct {
 	thread_end:   int, // past the highest thread id ever used; loops stop here
 	current:      ^Thread `snap:"own"`,
 	dead:         ^Thread `snap:"own"`, // deleted by exit_delete_thread, not yet freed
-	semas:        [256]^Sema,
+	semas:        [256]^Sema `snap:"own"`,
 	intc:         [dynamic]Handler,
 	dmac:         [dynamic]Handler,
 	alarms:       [dynamic]Alarm,

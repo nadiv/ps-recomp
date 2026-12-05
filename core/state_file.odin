@@ -210,20 +210,26 @@ state_put_codec :: proc(d: ^[dynamic]u8) -> (local: [dynamic]int) {
 	census := env("STATE_CENSUS") == "1"
 	s := state_section_begin(d, "codec")
 	coded, coded_bytes := 0, 0
+	c := Codec_Put {
+		d = &state_tmp,
+	}
+	defer {
+		delete(c.seen)
+		delete(c.order)
+	}
 	for r, i in snap_regions {
 		info := snap_region_info[i]
 		if info.plain {continue}
 		clear(&state_tmp)
-		c := Codec_Put {
-			d = &state_tmp,
-		}
-		ok := codec_put(&c, raw_data(r), info.ti, .None)
-		delete(c.seen)
-		if !ok {
+		c.why = ""
+		at := len(c.order)
+		if !codec_put(&c, raw_data(r), info.ti, .None) {
+			codec_put_undo(&c, at)
 			append(&local, i)
 			if census {fmt.eprintfln("  local %s %d: %s", info.name, len(r), c.why)}
 			continue
 		}
+		if census && len(c.order) > at {fmt.eprintfln("  own %s: %d objects", info.name, len(c.order) - at)}
 		put_record(d, info.name, region_hash(i), state_tmp[:])
 		coded += 1
 		coded_bytes += len(state_tmp)
@@ -348,18 +354,18 @@ state_check_pointers :: proc(parts: ^State_Parts) -> string {
 	if len(local) < 4 {return "local section truncated"}
 	nlocal := int((^u32le)(raw_data(local))^)
 	cpos, lpos := 0, 4
+	g := Codec_Get {
+		dry = true,
+	}
+	defer delete(g.objs)
 	for r, j in snap_regions {
 		info := snap_region_info[j]
 		if info.plain {continue}
 		at := cpos
 		if c, ok := take_record(codec, &cpos); ok && c.name == info.name {
 			if c.hash != region_hash(j) {return fmt.tprintf("%s: its layout changed", c.name)}
-			g := Codec_Get {
-				src = c.b,
-				dry = true,
-			}
+			g.src, g.pos = c.b, 0
 			ok = codec_get(&g, nil, info.ti, .None) && g.pos == len(c.b)
-			delete(g.objs)
 			if !ok {return fmt.tprintf("%s: its record does not decode", c.name)}
 			continue
 		}
@@ -438,6 +444,8 @@ state_apply_pointers :: proc(parts: ^State_Parts) {
 	assert(lpos == len(local), "state file: local section size mismatch")
 	context.allocator = emu_allocator()
 	cpos := 0
+	g: Codec_Get
+	defer delete(g.objs)
 	for r, j in snap_regions {
 		info := snap_region_info[j]
 		if info.plain || cpos == len(codec) {continue}
@@ -447,11 +455,8 @@ state_apply_pointers :: proc(parts: ^State_Parts) {
 			cpos = at
 			continue
 		}
-		g := Codec_Get {
-			src = c.b,
-		}
+		g.src, g.pos = c.b, 0
 		ok := codec_get(&g, raw_data(r), info.ti, .None)
-		delete(g.objs)
 		assert(ok && g.pos == len(c.b), "state file: an encoded region changed after its check")
 	}
 }

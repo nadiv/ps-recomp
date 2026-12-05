@@ -35,17 +35,28 @@ Codec_Mode :: enum u8 {
 	Drop,
 }
 
-// Per region: the bytes so far, and the owned objects already written
-// with their index.
+// The region's bytes so far, and, across the codec section, the owned
+// objects already written by index: an object two regions point to with
+// "own" is written once, and loads as one object.
 @(private)
 Codec_Put :: struct {
-	d:    ^[dynamic]u8,
-	seen: map[rawptr]i32,
-	why:  string, // the path to what could not be encoded
+	d:     ^[dynamic]u8,
+	seen:  map[rawptr]i32,
+	order: [dynamic]rawptr, // seen's objects by index
+	why:   string, // the path to what could not be encoded
 }
 
-// Per region: the record, the read position, and the owned objects loaded
-// so far by index. With dry set it only checks the record, writing nothing.
+// A region that does not encode leaves no owned object behind (from the
+// first index it may have added, at).
+@(private)
+codec_put_undo :: proc(c: ^Codec_Put, at: int) {
+	for obj in c.order[at:] {delete_key(&c.seen, obj)}
+	resize(&c.order, at)
+}
+
+// The region's record and read position, and, across the codec section,
+// the owned objects loaded so far by index. With dry set it only checks
+// the record, writing nothing.
 @(private)
 Codec_Get :: struct {
 	src:  []u8,
@@ -216,7 +227,8 @@ codec_put_own :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info) -> bool 
 			return true
 		}
 		if v.elem == nil {return codec_fail(c, "an owned rawptr")}
-		c.seen[obj] = i32(len(c.seen))
+		c.seen[obj] = i32(len(c.order))
+		append(&c.order, obj)
 		tag := OWN_NEW
 		put_raw(c, &tag, 4)
 		return codec_put(c, obj, v.elem, .None)

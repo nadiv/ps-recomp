@@ -71,7 +71,9 @@ sif: struct {
 	// RPC_ENDs held back until the disc drive's read is over (sif_reply's
 	// hold), first due first: each joins replies at its due.
 	held:      [dynamic]Sif_Reply,
-	servers:   map[u32]Rpc_Server,
+	// Set by sif_init, the same in every process of a build: a state file
+	// keeps them.
+	servers:   map[u32]Rpc_Server `snap:"keep"`,
 	bound:     map[u32]u32, // sid -> fake server descriptor address
 	next_dma:  i32,
 	// The last transfer SifSetDma started and the EE cycle it ends at.
