@@ -33,6 +33,9 @@
 // (copied once, never again), and two read level 1 of a mipmapped texture,
 // on the frame (copied) and on pages apart from it with level 0 beyond the
 // frame (no copy: the frame lies between the levels, on no page of either).
+// One draws triangle strips on the frame, each pixel sampling its own
+// position, which the GPU GS reads in place with no copy; it is drawn
+// again through the copies and every layer compared (own_vs_snap).
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -95,6 +98,7 @@ CASES := [?]Case {
 	{"untouched", untouched},
 	{"mip on frame", mip_frame},
 	{"mip apart", mip_apart},
+	{"own pixel", own_pixel},
 	{"clut repeat", clut_repeat},
 	{"clut drawn", clut_drawn},
 	{"clut in frame", clut_in_frame},
@@ -530,6 +534,96 @@ raw_decoded :: proc() {
 	}
 }
 
+// own_pixel's square, OWN_N pixels a side from (0, 0), in tiles OWN_T a side.
+@(private = "file")
+OWN_N :: 200
+@(private = "file")
+OWN_T :: 40
+
+// The frame as its own texture (TBW 4, 256 x 256), each pixel sampling its
+// own position: OWN_PASSES passes over a square of triangle strips, one
+// strip a tile, STQ with Q 1, MODULATE in a colour of the pass, so each
+// pass reads what the one before wrote. A vertex's texel is its pixel plus
+// 0.50 or 0.57 each way, the two alternating from vertex to vertex (as
+// R&C2's heat haze draws it): the GPU GS reads such a texel in place, in
+// the pixel's interlock (gs/gpu.odin own_pixel), not from a copy.
+@(private = "file")
+OWN_PASSES :: 4
+
+@(private = "file")
+own_pixel :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35)) // MODULATE
+	for p in 1 ..= u32(OWN_PASSES) {
+		rgb := 0x40 + 0x18 * p
+		col := u64(0x80 << 24 | rgb << 16 | rgb << 8 | rgb)
+		for ty: u32 = 0; ty < OWN_N; ty += OWN_T {
+			for tx: u32 = 0; tx < OWN_N; tx += OWN_T {
+				gs.gs_write(0x00, 4 | 1 << 4) // PRIM: TRISTRIP, TME
+				for k in u32(0) ..< 4 {
+					x, y := tx + OWN_T * (k & 1), ty + OWN_T * (k >> 1)
+					off: f32 = (x / OWN_T + y / OWN_T + p) % 2 == 0 ? 0.5 : 0.57
+					s, t := (f32(x) + off) / 256, (f32(y) + off) / 256
+					gs.gs_write(0x02, u64(transmute(u32)s) | u64(transmute(u32)t) << 32) // ST
+					gs.gs_write(0x01, col | u64(transmute(u32)f32(1)) << 32) // RGBAQ
+					gs.gs_write(0x05, u64(x) << 4 | u64(y) << 20) // XYZ2
+				}
+			}
+		}
+	}
+}
+
+// own_pixel drawn in place and then from copies (the path every primitive
+// on its frame took before own_pixel), every layer of the square compared.
+// In place, every layer holds what layer 0 holds (the square's edges are
+// on whole pixels, so every sample point of a pixel is drawn, and layer 0
+// is the software GS's, the case above). From copies at scale 1, the same.
+// At scale > 1 a copy reads the texel under its sample point, which a
+// sample point right or below of a pixel's centre and an offset of 0.57
+// put in the next pixel: those layers differ, which is said, not failed.
+@(private = "file")
+own_vs_snap :: proc(scale: u32) {
+	layers :: proc(scale: u32, off: bool) -> (out: [][]u32, own, snap: u64) {
+		gs.probe_hw_own_off(off)
+		o0, s0 := gs.probe_hw_own()
+		own_pixel()
+		o1, s1 := gs.probe_hw_own()
+		gs.probe_hw_own_off(false)
+		out = make([][]u32, scale * scale, context.temp_allocator)
+		for &l, i in out {
+			l = make([]u32, gs.VRAM_WORDS, context.temp_allocator)
+			gs.probe_hw_layer(u32(i), l)
+		}
+		return out, o1 - o0, s1 - s0
+	}
+	PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
+	own, own_n, own_snap_n := layers(scale, false)
+	snap, snap_own_n, snap_n := layers(scale, true)
+	if own_n != PRIMS || own_snap_n != 0 || snap_own_n != 0 || snap_n != PRIMS {
+		fail("FAIL gs_hw scale %d, own pixel: in place %d of %d primitives (%d copied), copies %d (%d in place)", scale, own_n, PRIMS, own_snap_n, snap_n, snap_own_n)
+	}
+	bad := 0
+	differ := make([]int, len(own), context.temp_allocator)
+	for y in u32(0) ..< OWN_N {
+		for x in u32(0) ..< OWN_N {
+			a := gs.addr32(0, 0, 4, x, y)
+			for l in 0 ..< len(own) {
+				if own[l][a] != own[0][a] {bad += 1}
+				if snap[l][a] != own[l][a] {differ[l] += 1}
+			}
+		}
+	}
+	if bad != 0 {
+		fail("FAIL gs_hw scale %d, own pixel: %d pixels of a layer differ from layer 0", scale, bad)
+	}
+	if scale == 1 && differ[0] != 0 {
+		fail("FAIL gs_hw scale 1, own pixel: %d pixels differ from the copies' path", differ[0])
+	}
+	if scale > 1 {
+		fmt.eprintfln("gs_hw scale %d, own pixel: pixels the copies' path draws apart, per layer: %v", scale, differ)
+	}
+}
+
 main :: proc() {
 	if len(os.args) == 2 {
 		scale, _ := strconv.parse_uint(os.args[1])
@@ -594,6 +688,7 @@ child :: proc(scale: u32) -> ! {
 	screen_overflow(scale)
 	dec_fresh(scale)
 	snap_pages(scale)
+	own_vs_snap(scale)
 	os.exit(failed != 0 ? 1 : 0)
 }
 

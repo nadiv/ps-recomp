@@ -149,6 +149,57 @@ ivec3 blend_sel(uint n, ivec4 s, ivec4 d) {
 	return ivec3(0);
 }
 
+// The texture function on texel t when tex, then fog and the alpha test,
+// on the pixel's colour src, as ../draw.odin `pixel`.
+void shade(ivec4 t, bool tex, uint fl, inout ivec4 src, inout bool alive, out bool write_fb, out bool write_z, out bool write_alpha) {
+	if (tex) {
+		bool tcc = (fl & F_TCC) != 0u;
+		switch (S.tfx) {
+		case 0u: // MODULATE
+			src.rgb = min((t.rgb * src.rgb) >> 7, ivec3(255));
+			if (tcc) src.a = min((t.a * src.a) >> 7, 255);
+			break;
+		case 1u: // DECAL
+			src.rgb = t.rgb;
+			if (tcc) src.a = t.a;
+			break;
+		default: // HIGHLIGHT, HIGHLIGHT2
+			src.rgb = min(((t.rgb * src.rgb) >> 7) + src.a, ivec3(255));
+			if (tcc) src.a = S.tfx == 2u ? min(t.a + src.a, 255) : t.a;
+			break;
+		}
+	}
+	if ((fl & F_FGE) != 0u) {
+		int f = int(i_fog);
+		ivec3 fc = ivec3(int(S.fogcol & 0xffu), int((S.fogcol >> 8) & 0xffu), int((S.fogcol >> 16) & 0xffu));
+		src.rgb = (f * src.rgb + (255 - f) * fc) >> 8;
+	}
+
+	write_fb = true; write_z = (fl & F_ZMSK) == 0u; write_alpha = true;
+	if ((fl & F_ATE) != 0u) {
+		uint a = uint(src.a);
+		bool pass = false;
+		switch (S.atst) {
+		case 0u: pass = false; break;
+		case 1u: pass = true; break;
+		case 2u: pass = a < S.aref; break;
+		case 3u: pass = a <= S.aref; break;
+		case 4u: pass = a == S.aref; break;
+		case 5u: pass = a >= S.aref; break;
+		case 6u: pass = a > S.aref; break;
+		case 7u: pass = a != S.aref; break;
+		}
+		if (!pass) {
+			switch (S.afail) {
+			case 0u: alive = false; break;
+			case 1u: write_z = false; break;
+			case 2u: write_fb = false; break;
+			case 3u: write_z = false; write_alpha = false; break;
+			}
+		}
+	}
+}
+
 void main() {
 	VR = pc.vram;
 	uint sc = pc.scale;
@@ -180,7 +231,12 @@ void main() {
 
 		// Bias for float interpolation error; see pixel() in draw.odin.
 		src = ivec4(i_col + 1.0 / 256.0);
-		if (alive && (fl & F_TME) != 0u) {
+		// An OWN texel is read inside the interlock, and the steps that
+		// depend on it wait for it there.
+		bool own = (fl & F_OWN) != 0u;
+		ivec4 t = ivec4(0);
+		bool tex = alive && (fl & F_TME) != 0u && !own;
+		if (tex) {
 			float u = i_stq.x, v = i_stq.y;
 			int lod = tex_lod(1.0);
 			if ((fl & F_FST) == 0u) {
@@ -192,52 +248,9 @@ void main() {
 			// Upscaled edges stay off the texels beyond them (uv_clamp).
 			u = clamp(u, i_st_range.x, i_st_range.z);
 			v = clamp(v, i_st_range.y, i_st_range.w);
-			ivec4 t = sample_tex(u, v, lod);
-			bool tcc = (fl & F_TCC) != 0u;
-			switch (S.tfx) {
-			case 0u: // MODULATE
-				src.rgb = min((t.rgb * src.rgb) >> 7, ivec3(255));
-				if (tcc) src.a = min((t.a * src.a) >> 7, 255);
-				break;
-			case 1u: // DECAL
-				src.rgb = t.rgb;
-				if (tcc) src.a = t.a;
-				break;
-			default: // HIGHLIGHT, HIGHLIGHT2
-				src.rgb = min(((t.rgb * src.rgb) >> 7) + src.a, ivec3(255));
-				if (tcc) src.a = S.tfx == 2u ? min(t.a + src.a, 255) : t.a;
-				break;
-			}
+			t = sample_tex(u, v, lod);
 		}
-		if ((fl & F_FGE) != 0u) {
-			int f = int(i_fog);
-			ivec3 fc = ivec3(int(S.fogcol & 0xffu), int((S.fogcol >> 8) & 0xffu), int((S.fogcol >> 16) & 0xffu));
-			src.rgb = (f * src.rgb + (255 - f) * fc) >> 8;
-		}
-
-		write_fb = true; write_z = (fl & F_ZMSK) == 0u; write_alpha = true;
-		if ((fl & F_ATE) != 0u) {
-			uint a = uint(src.a);
-			bool pass = false;
-			switch (S.atst) {
-			case 0u: pass = false; break;
-			case 1u: pass = true; break;
-			case 2u: pass = a < S.aref; break;
-			case 3u: pass = a <= S.aref; break;
-			case 4u: pass = a == S.aref; break;
-			case 5u: pass = a >= S.aref; break;
-			case 6u: pass = a > S.aref; break;
-			case 7u: pass = a != S.aref; break;
-			}
-			if (!pass) {
-				switch (S.afail) {
-				case 0u: alive = false; break;
-				case 1u: write_z = false; break;
-				case 2u: write_fb = false; break;
-				case 3u: write_z = false; write_alpha = false; break;
-				}
-			}
-		}
+		if (!own) shade(t, tex, fl, src, alive, write_fb, write_z, write_alpha);
 #ifndef LANE_LOCAL_STATE
 		break;
 #endif
@@ -249,6 +262,15 @@ void main() {
 	uint z = (i_state & 0x80000000u) != 0u ? i_zi : uint(clamp(i_z, 0.0, 4294967040.0));
 
 	beginInvocationInterlockARB();
+	// The texture is the frame, each pixel sampling its own position (see
+	// ../gpu.odin own_pixel): its texel is the pixel as earlier primitives
+	// left it, read in primitive order as the pixel to blend is, in the
+	// fragment's own layer.
+	if ((fl & F_OWN) != 0u) {
+		ivec4 t = ivec4(0);
+		if (alive) t = unpack(texel_direct(S.tpsm, read_raw(S.tpsm, S.tbp, S.tbw, px, py), S.ta, (fl & F_AEM) != 0u));
+		shade(t, alive, fl, src, alive, write_fb, write_z, write_alpha);
+	}
 	uint fpsm = S.fpsm;
 	bool fb32 = fpsm == PSMCT32 || fpsm == PSMCT24 || fpsm == PSMZ32 || fpsm == PSMZ24;
 	uint dst_raw = 0u;

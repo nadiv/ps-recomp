@@ -86,6 +86,14 @@ Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, 
 // dec; bits 17-18 are its k, 2^k times the texture's size a side.
 @(private)
 PACK_SHIFT :: 16
+// Hw_State.flags bit 19: the texture is the frame and each pixel samples its
+// own position (own_pixel), read in place inside the interlock, not from
+// hw.snap.
+@(private)
+OWN_FLAG :: 1 << 19
+// Every primitive on its frame reads hw.snap (tests/gs_hw compares the two).
+@(private)
+own_off: bool
 @(private)
 PACK_MASK :: 7 << PACK_SHIFT
 
@@ -230,6 +238,10 @@ hw: struct {
 	fb_pages, z_pages:   [2]u32, // first page, count
 	tex_meet:            bool, // a level of the current state's texture shares a page with its frame or depth buffer
 	snap_pages:          u64, // pages hw_snap has copied, one layer each (tests/gs_hw)
+	// Primitives whose texture shares a page with their frame or depth
+	// buffer: read in place (own_pixel), and read from hw.snap.
+	own_draws:           u64,
+	snap_draws:          u64,
 	// Writes to local memory in command order: seq counts them and page_seq
 	// holds the last to write each page. A decoded texture is valid while no
 	// page of its span has been written since it was decoded.
@@ -536,7 +548,15 @@ hw_overflow :: proc() {
 // Copy local memory's first sample layer back into vram for a local-to-host
 // transfer: runs the slot so far and waits for it.
 hw_download :: proc() {
+	hw_download_layer(0, mem.ptr_to_bytes(&vram))
+}
+
+// Copy sample layer `layer` of local memory into out (VRAM_WORDS words),
+// as hw_download.
+@(private)
+hw_download_layer :: proc(layer: u32, out: []u8) {
 	size :: VRAM_WORDS * 4
+	assert(len(out) == size)
 	if hw.down.size == 0 {
 		hw.down = core.vk_buf_create(size, {.TRANSFER_DST}, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
 	}
@@ -545,11 +565,11 @@ hw_download :: proc() {
 	hw_end_render()
 	s := &hw.slots[hw.cur]
 	hw_barrier(s.cmd)
-	r := vk.BufferCopy{0, 0, size}
+	r := vk.BufferCopy{vk.DeviceSize(layer) * size, 0, size}
 	vk.CmdCopyBuffer(s.cmd, hw.vram.buf, hw.down.buf, 1, &r)
 	hw_submit(0, 0)
 	vk.WaitForFences(core.vkc.device, 1, &s.fence, true, max(u64))
-	copy(mem.ptr_to_bytes(&vram), hw.down.ptr[:size])
+	copy(out, hw.down.ptr[:size])
 	hw_begin_slot()
 }
 
@@ -804,6 +824,20 @@ probe_hw_snapped :: proc() -> (snapped: bool, pages: u64) {
 // the next primitive at the same context takes hw_state's fast path.
 probe_hw_dec_fresh :: proc() -> bool {
 	return hw.dec_seq == hw.seq
+}
+
+// Test hooks for tests/gs_hw: primitives on their frame read in place
+// (own_pixel) and from hw.snap so far; off sends every one to hw.snap.
+probe_hw_own :: proc() -> (own, snap: u64) {
+	return hw.own_draws, hw.snap_draws
+}
+probe_hw_own_off :: proc(off: bool) {
+	own_off = off
+}
+
+// Test hook for tests/gs_hw: sample layer `layer` of local memory.
+probe_hw_layer :: proc(layer: u32, out: []u32) {
+	hw_download_layer(layer, mem.slice_to_bytes(out))
 }
 
 // Pages each level of the texture can sample, a span a level. Region wrap
@@ -1072,16 +1106,61 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 	return e.off, e.stride
 }
 
-// The primitive's state index, appending the state if it changed.
+// A primitive of `kind` from the vertex queue whose texture is its frame
+// and whose every pixel samples its own position: base, format and width
+// as the frame's, a direct-colour format, point sampled at level 0, and at
+// each vertex the texel less than half a texel off the pixel's centre
+// (|u - x - 0.5| < 0.5) and inside the texture, so no wrap moves it. With
+// Q the same at each vertex the texel is affine in the pixel, so the
+// pixels between the vertices sample their own positions too: floor(u) is
+// x. prim.frag reads such a texel in place inside the interlock, where it
+// reads the pixel to blend, which in primitive order is the value hw_snap's
+// copy before the primitive holds.
 @(private)
-hw_state :: proc(c: ^Ctx) -> u32 {
+own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
+	t := &c.tex
+	if t.tbp != c.fbp || t.psm != c.fpsm || t.tbw != c.fbw || !t.flat || t.bilinear || t.wms > 1 || t.wmt > 1 {return false}
+	switch t.psm {
+	case PSMCT32, PSMCT24, PSMCT16, PSMCT16S:
+	case:
+		return false
+	}
+	n: int
+	switch kind {
+	case 3, 4, 5:
+		n = 3
+	case 6: // a sprite's corners take x and u from one vertex, y and v from the other
+		n = 2
+	case:
+		return false
+	}
+	q := queue[0].q
+	for &v in queue[:n] {
+		u, w := v.u, v.v
+		if !c.fst {
+			if v.q != q || q == 0 {return false}
+			u, w = v.s / q * f32(t.w), v.t / q * f32(t.h)
+		}
+		du, dv := u - v.x - 0.5, w - v.y - 0.5
+		// Negated, so a NaN fails.
+		if !(abs(du) < 0.5 && abs(dv) < 0.5 && u >= 0 && w >= 0 && u < f32(t.w) && w < f32(t.h)) {return false}
+	}
+	return true
+}
+
+// The primitive's state index, appending the state if it changed. own:
+// own_pixel holds for the primitive.
+@(private)
+hw_state :: proc(c: ^Ctx, own: bool) -> u32 {
 	t := &c.tex
 	// c is draw's ctx_cur, decoded at ctx_key. The same context gives the
 	// same state while its CLUT copy and decoded texture stand: the CLUT's
 	// offset moves only on a load (a TEX0/TEX2 write, which changes ctx_key)
-	// or below.
+	// or below. A primitive that writes no pixel leaves hw.seq, so the next
+	// one gets here with the state of a primitive that may have read its own
+	// pixel where this one reads a copy, or the reverse.
 	pal := c.tme && psm_bits(t.psm) <= 8
-	if hw.state_ok && hw.state_key == ctx_key && (!pal || hw.clut_ok && hw_clut_covers(t)) && (!c.tme || hw.dec_seq == hw.seq) {
+	if hw.state_ok && hw.state_key == ctx_key && (!pal || hw.clut_ok && hw_clut_covers(t)) && (!c.tme || hw.dec_seq == hw.seq && own == (hw.state.flags & OWN_FLAG != 0)) {
 		return hw.state_idx
 	}
 	hw.state_key = ctx_key
@@ -1169,11 +1248,21 @@ hw_state :: proc(c: ^Ctx) -> u32 {
 		}
 		hw.dec_seq = hw.seq
 		// Not decoded and sharing a page with the frame or depth buffer: the
-		// pages as they stand before the primitive.
+		// pages as they stand before the primitive, or for a primitive that
+		// samples only its own pixels (and writes no depth on the texture's
+		// pages) those pixels in place.
 		if st.dec == 0 && meet {
-			hw_snap(levels[:nl])
-			f += {.SNAP}
-			st.flags = transmute(u32)f
+			zmeet := false
+			for l in levels[:nl] {zmeet ||= spans_meet(l, z)}
+			if own && !zmeet {
+				st.flags |= OWN_FLAG
+				hw.own_draws += 1
+			} else {
+				hw_snap(levels[:nl])
+				f += {.SNAP}
+				st.flags = transmute(u32)f
+				hw.snap_draws += 1
+			}
 		}
 		if hw.state_ok && st == hw.state {return hw.state_idx}
 	}
@@ -1272,7 +1361,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		s = &hw.slots[hw.cur]
 	}
 	hw_flush_upload()
-	st := hw_state(c)
+	st := hw_state(c, c.tme && !own_off && own_pixel(c, kind))
 	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key) || pages_hit(&hw.tex_read, hw.fb_pages) || pages_hit(&hw.tex_read, hw.z_pages)) {
 		hw_split()
 	}
