@@ -58,6 +58,9 @@ host: struct {
 	shown_wide:  bool,
 	held_wide:   bool,
 	extra_wide:  bool,
+	// The edges of those pictures when they are not wide (side_fill).
+	shown_edges: Side_Edges,
+	held_edges:  Side_Edges,
 	// Columns each side the wide picture is forced to (WIDE=<n>, a debug
 	// aid for another screen's shape); 0 follows the window.
 	wide_forced: i32,
@@ -897,6 +900,7 @@ present :: proc() {
 			host.held, host.texture = host.texture, host.held
 			host.held_area = {0, 0, host.shown_w, host.shown_h}
 			host.held_wide = host.shown_wide
+			host.held_edges = host.shown_edges
 		}
 		hold_picture -= 1
 	} else {
@@ -912,9 +916,13 @@ present :: proc() {
 			// texture at its top left (convert_area reads VRAM with VRAM's
 			// own wrap, so the area needs no place in the texture).
 			src := sdl.Rect{0, 0, fw, fh}
+			host.shown_wide = widescreen_on()
 			sdl.UpdateTexture(host.texture, &src, &frame_pixels()[0], fw * 4)
 			host.shown_w, host.shown_h = fw, fh
 			host.shown_wide = widescreen_on()
+			if touch_ui && !host.shown_wide {
+				host.shown_edges = side_edges(frame_pixels(), fw, fh, host.shown_edges)
+			}
 		}
 	}
 	draw()
