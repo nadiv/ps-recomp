@@ -426,6 +426,13 @@ transfer :: proc(data: []u8) {
 	// The pixels this data completes, after any bits left over from the
 	// last packet: whole 32-bit pixels straight from the data, others
 	// unpacked one word each.
+	if tex_hook_on {
+		// The texture dump and pack read local memory from vram: write it
+		// there too, then put the transfer state back for the GPU path.
+		saved := xfer
+		transfer_sw(data)
+		xfer = saved
+	}
 	t := &xfer
 	bpp := psm_bits(t.psm)
 	start := t.y * t.w + t.x
@@ -500,6 +507,12 @@ xfer_stats: struct {
 @(private)
 transfer_cpu :: proc(data: []u8) {
 	tc_write_rect(xfer.bp, xfer.bw, xfer.psm, xfer.x0, xfer.y0, xfer.w, xfer.h)
+	transfer_sw(data)
+}
+
+// IMAGE data into vram through the software path's loops, advancing xfer.
+@(private)
+transfer_sw :: proc(data: []u8) {
 	bpp := psm_bits(xfer.psm)
 	// A pixel split across calls goes through the bit queue; whole pixels
 	// take the fast loops.
@@ -848,18 +861,26 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 	if csm2 {band_read(cpsm, cbp, cbw, cou * 16, cov, n, 1)} else {band_read_blocks(cbp, cbp + 4)}
 	if hw_on {
 		hw_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
-		// The texture dump and pack (texdump.odin) read the CLUT from clut,
-		// loaded below from their copy of local memory.
-		if !tex_hook_on {return}
-		tdump_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
+		// The texture dump and pack (texdump.odin) note where the load read
+		// from, and fill clut from their copy of local memory only for a
+		// texture they hash: games load CLUTs thousands of times a frame.
+		if tex_hook_on {tdump_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)}
+		return
 	}
 	// clut_gen tells a cache entry only that the buffer may differ from what
 	// the entry last compared, so it moves only when a stored word differs
 	// from the one it replaces: a load of what is there already leaves every
 	// entry's last verdict standing.
-	diff: u32
+	if clut_copy(cpsm, cbp, cbw, cou, cov, csm2, base, 0, n) != 0 {clut_gen += 1}
+}
+
+// Entries lo..hi of a CLUT load of (cpsm, cbp, cbw, cou, cov, csm2) at
+// entry base, read from local memory into clut; returns the bits that
+// differ from the words they replace.
+@(private)
+clut_copy :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, base, lo, hi: u32) -> (diff: u32) #no_bounds_check {
 	if csm2 {
-		for i in 0 ..< n {
+		for i in lo ..< hi {
 			e := &clut[(base + i) & 511]
 			v := #force_inline read_raw(cpsm, cbp, cbw, cou * 16 + i, cov)
 			diff |= e^ ~ v
@@ -870,7 +891,7 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 		switch cpsm {
 		case PSMCT32:
 			w := cbp << 6
-			for i in 0 ..< n {
+			for i in lo ..< hi {
 				e := &clut[(base + i) & 511]
 				v := vram[(w + u32(clut_off32[i])) & (VRAM_WORDS - 1)]
 				diff |= e^ ~ v
@@ -878,7 +899,7 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 			}
 		case PSMCT24:
 			w := cbp << 6
-			for i in 0 ..< n {
+			for i in lo ..< hi {
 				e := &clut[(base + i) & 511]
 				v := vram[(w + u32(clut_off32[i])) & (VRAM_WORDS - 1)] & 0xffffff
 				diff |= e^ ~ v
@@ -886,19 +907,19 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 			}
 		case PSMCT16, PSMCT16S:
 			h := cbp << 7
-			for i in 0 ..< n {
+			for i in lo ..< hi {
 				e := &clut[(base + i) & 511]
 				v := u32(vram16()[(h + u32(clut_off16[i])) & (2 * VRAM_WORDS - 1)])
 				diff |= e^ ~ v
 				e^ = v
 			}
 		case:
-			for i in 0 ..< n {
+			for i in lo ..< hi {
 				e := &clut[(base + i) & 511]
 				diff |= e^
 				e^ = 0
 			}
 		}
 	}
-	if diff != 0 {clut_gen += 1}
+	return
 }

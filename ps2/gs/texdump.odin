@@ -24,6 +24,7 @@
 // give the same tags, so a re-upload costs one hash of the upload.
 package ps2_gs
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:hash/xxhash"
 import "core:os"
@@ -42,8 +43,25 @@ Tdump_Key :: struct {
 
 @(private)
 Tdump_Seen :: struct {
-	seq, clut_gen: u64,
-	at:            int, // its texture in tdump.texs; -1 when skipped
+	seq, clut: u64, // pages_seq; tdump_clut_key of its CLUT entries
+	at:        int, // its texture in tdump.texs; -1 when skipped
+}
+
+// A CLUT load (clut_load's arguments) and its id: the arguments, the
+// content tags of the pages it read and whether each was a render target.
+// The same id is the same entries: a tag names the pixels of an upload.
+@(private)
+Tdump_Clut :: struct {
+	id:                                 u64,
+	cpsm, cbp, cbw, cou, cov, n, base: u32,
+	csm2:                               bool,
+}
+
+@(private)
+Tdump_Last :: struct {
+	c:   ^Ctx,
+	key: Tdump_Key,
+	at:  Tdump_Seen,
 }
 
 // A texture dumped this run (written at quit, with the uv extent its draws
@@ -79,10 +97,19 @@ tdump: struct {
 	// The transfer being hashed, as hw_upload gets it in pieces.
 	xh:         ^xxhash.XXH3_state,
 	tick:       u64, // tags a page mid-transfer: no bind sees it twice
-	// CLUT entries, 16 a bit, loaded from a render target; and loads so far.
+	// CLUT entries, 16 a bit, loaded from a render target.
 	clut_rt:    u32,
-	clut_gen:   u64,
+	// The load each 16 entries of the CLUT came from. clut itself is filled
+	// from these only for a texture hashed (tdump_clut_fill); a bind's
+	// verdict keys on their ids. clut_gone counts textures not hashed as
+	// their CLUT's source changed after the load.
+	cluts:      [32]Tdump_Clut,
+	clut_gone:  int,
 	seen:       map[Tdump_Key]Tdump_Seen,
+	// The last bind of each drawing context, looked at ahead of seen: a
+	// context binds the same texture draw after draw.
+	last:       [2]Tdump_Last,
+	last_next:  int, // the slot a context new to last takes
 	fast:       map[u64]int, // a texture's key, page tags and CLUT hash: its texs entry
 	by_name:    map[[2]u64]int, // (image, clut): its texs entry
 	texs:       [dynamic]Tdump_Tex,
@@ -101,9 +128,14 @@ tdump: struct {
 	rehash:     int,
 	rehash_max: int,
 	rehash_at:  u64,
-	cost:       time.Duration,
-	worst:      time.Duration,
+	// The hooks' time this vblank and the worst, in TSC ticks (tdump_now:
+	// time.tick_now is a clock_gettime syscall on Linux, too dear per bind);
+	// the TSC and the clock at tdump_start, to turn ticks into time.
+	cost:       u64,
+	worst:      u64,
 	worst_at:   u64,
+	tsc0:       u64,
+	tick0:      time.Tick,
 }
 
 // Mixes the parts of the lookup key (not the id: that is XXH3).
@@ -145,6 +177,7 @@ tdump_start :: proc() {
 	if tex_hook_on {return}
 	tdump.cur = -1
 	tdump.xh, _ = xxhash.XXH3_create_state()
+	tdump.tsc0, tdump.tick0 = tdump_now(), time.tick_now()
 	tex_hook_on = true
 }
 
@@ -167,9 +200,9 @@ tex_dump_print :: proc() {
 	}
 	movie := 0
 	for _, n in tdump.movie_skip {movie += n}
-	fmt.eprintf("texdump: %d files, %d textures seen; binds skipped: %d render target, %d movie, %d over 1024; worst vblank %.3f ms at vblank %d\n",
-		tdump.files, len(tdump.texs), tdump.rt_skip, movie, tdump.big_skip,
-		time.duration_milliseconds(tdump.worst), tdump.worst_at)
+	fmt.eprintf("texdump: %d files, %d textures seen; binds skipped: %d render target, %d movie, %d over 1024, %d CLUT gone; worst vblank %.3f ms at vblank %d\n",
+		tdump.files, len(tdump.texs), tdump.rt_skip, movie, tdump.big_skip, tdump.clut_gone,
+		tdump_ms(tdump.worst), tdump.worst_at)
 	keys, _ := slice.map_keys(tdump.movie_skip, context.temp_allocator)
 	slice.sort_by(keys, proc(a, b: [3]u32) -> bool {return a[0] != b[0] ? a[0] < b[0] : a[1] != b[1] ? a[1] < b[1] : a[2] < b[2]})
 	for k in keys {fmt.eprintf("texdump: movie skipped psm %02x %dx%d: %d binds\n", k[0], k[1], k[2], tdump.movie_skip[k])}
@@ -187,7 +220,7 @@ tdump_hex :: proc(h: u64) -> string {
 @(private)
 tdump_uv :: proc(vs: []Hw_Vert, fst: bool) {
 	if tdump.cur < 0 {return}
-	t0 := time.tick_now()
+	t0 := tdump_now()
 	defer tdump_time(t0)
 	e := &tdump.texs[tdump.cur]
 	tw, th := f32(e.w), f32(e.h)
@@ -210,25 +243,36 @@ tex_dump_frame :: proc() {
 }
 
 @(private)
-tdump_time :: proc(t: time.Tick) {
-	tdump.cost += time.tick_since(t)
+tdump_time :: #force_inline proc(t: u64) {
+	tdump.cost += tdump_now() - t
+}
+
+@(private)
+tdump_now :: #force_inline proc() -> u64 {
+	return u64(intrinsics.read_cycle_counter())
+}
+
+// TSC ticks in ms, at the rate the TSC kept against the clock since
+// tdump_start.
+@(private)
+tdump_ms :: proc(ticks: u64) -> f64 {
+	ns := time.duration_nanoseconds(time.tick_since(tdump.tick0))
+	n := tdump_now() - tdump.tsc0
+	return n == 0 ? 0 : f64(ticks) * f64(ns) / f64(n) / 1e6
 }
 
 // Pixels start.. of the transfer (psm, bp, bw, x0, y0, w), one word each, as
-// hw_upload gets them: into vram, and into the transfer's hash. Pages the
+// hw_upload gets them (transfer has written them into vram): into the
+// transfer's hash. Pages the
 // pieces write are tagged with a new tick, so no bind mid-transfer takes an
 // older lookup; the last piece gives them their tags.
 @(private)
 tdump_upload :: proc(psm, bp, bw, x0, y0, w, start: u32, px: []u32) {
 	if len(px) == 0 {return}
-	t0 := time.tick_now()
+	t0 := tdump_now()
 	defer tdump_time(t0)
 	if start == 0 {
 		xxhash.XXH3_64_reset_with_seed(tdump.xh, u64(psm) | u64(bp) << 8 | u64(bw) << 24 | u64(x0) << 32 | u64(y0) << 44 | u64(w) << 56)
-	}
-	for v, i in px {
-		k := start + u32(i)
-		write_raw(psm, bp, bw, (x0 + k % w) & 2047, (y0 + k / w) & 2047, v)
 	}
 	xxhash.XXH3_64_update(tdump.xh, slice.to_bytes(px))
 	end := start + u32(len(px))
@@ -285,14 +329,69 @@ tdump_page_out :: #force_inline proc(p: u32) -> bool {
 // clut_load's entries base..base+n, read from the pages of src: whether
 // they came from a render target.
 tdump_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
-	tdump.clut_gen += 1
-	src := csm2 ? rect_pages(cpsm, cbp, cbw, cou * 16, cov, n, 1) : [2]u32{cbp / 32, (cbp + 3) / 32 - cbp / 32 + 1}
-	out := false
-	for i in 0 ..< src[1] {out ||= tdump_page_out((src[0] + i) % PAGES)}
+	r := Tdump_Clut{0, cpsm, cbp, cbw, cou, cov, n, base, csm2}
+	out: bool
+	r.id, out = tdump_clut_id(&r)
 	for g in base / 16 ..< (base + n + 15) / 16 {
 		bit := u32(1) << (g % 32)
 		if out {tdump.clut_rt |= bit} else {tdump.clut_rt &~= bit}
+		tdump.cluts[g % 32] = r
 	}
+}
+
+// The id of load r as its source pages stand now, and whether one of them
+// is a render target.
+@(private)
+tdump_clut_id :: proc(r: ^Tdump_Clut) -> (id: u64, out: bool) {
+	src := r.csm2 ? rect_pages(r.cpsm, r.cbp, r.cbw, r.cou * 16, r.cov, r.n, 1) : [2]u32{r.cbp / 32, (r.cbp + 3) / 32 - r.cbp / 32 + 1}
+	id = tdump_mix(u64(r.cpsm) | u64(r.cbp) << 8 | u64(r.cbw) << 24 | u64(r.cou) << 32 | u64(r.cov) << 40,
+		u64(r.n) | u64(r.base) << 16 | u64(r.csm2) << 32)
+	for i in 0 ..< src[1] {
+		p := (src[0] + i) % PAGES
+		po := tdump_page_out(p)
+		out ||= po
+		id = tdump_mix(id, tdump.tag[p] ~ u64(po))
+	}
+	return
+}
+
+// The key of CLUT entries first..first+n: the ids of the loads they came
+// from, 16 entries at a time.
+@(private)
+tdump_clut_key :: proc(first, n: u32) -> (k: u64) {
+	for g in first / 16 ..< (first + n) / 16 {k = tdump_mix(k, tdump.cluts[g % 32].id)}
+	return
+}
+
+// Fill clut's entries first..first+n from the loads they came from, read
+// again from local memory; false (and nothing filled past the first such)
+// when a load's source changed since: its entries are gone.
+@(private)
+tdump_clut_fill :: proc(first, n: u32) -> bool {
+	for g in first / 16 ..< (first + n) / 16 {
+		r := &tdump.cluts[g % 32]
+		if r.n == 0 {continue} // never loaded: as clut holds it
+		if id, _ := tdump_clut_id(r); id != r.id {
+			tdump.clut_gone += 1
+			return false
+		}
+		lo := ((g % 32) * 16 - r.base) & 511
+		clut_copy(r.cpsm, r.cbp, r.cbw, r.cou, r.cov, r.csm2, r.base, lo, lo + 16)
+	}
+	return true
+}
+
+// Bind c's last bind: key with its pages and CLUT at now, found at.
+@(private)
+tdump_last :: proc(c: ^Ctx, key: Tdump_Key, now: Tdump_Seen) {
+	for &l in tdump.last {
+		if l.c == c {
+			l.key, l.at = key, now
+			return
+		}
+	}
+	tdump.last[tdump.last_next] = {c, key, now}
+	tdump.last_next ~= 1
 }
 
 // Native bits of a texel, packed as the format's transfer packs them.
@@ -317,8 +416,6 @@ tdump_pack :: proc(psm: u32, raw: ^[dynamic]u8, v: u32, odd: bool) {
 // replacement and k of its 2^k scale, or offset 0 for none.
 @(private)
 tdump_bind :: proc(c: ^Ctx, tex: [2]u32) -> (off, k: u32) {
-	t0 := time.tick_now()
-	defer tdump_time(t0)
 	t := &c.tex
 	tdump.cur = -1
 	// In the IPU decode window (mem/ipu_decode.odin) a bind may sample a
@@ -333,18 +430,32 @@ tdump_bind :: proc(c: ^Ctx, tex: [2]u32) -> (off, k: u32) {
 	pal := psm_bits(t.psm) <= 8
 	key := Tdump_Key{psm = t.psm, tbp = t.tbp, tbw = t.tbw, w = t.w, h = t.h}
 	if pal {key.cpsm, key.csa = t.cpsm, t.csa}
-	now := Tdump_Seen{pages_seq(tex), pal ? tdump.clut_gen : 0, -1}
-	if s, ok := tdump.seen[key]; !window && ok && s.seq == now.seq && s.clut_gen == now.clut_gen {
+	n: u32 = t.psm == PSMT8 || t.psm == PSMT8H ? 256 : 16
+	first := t.csa * 16
+	now := Tdump_Seen{pages_seq(tex), pal ? tdump_clut_key(first, n) : 0, -1}
+	if !window {
+		for &l in tdump.last {
+			if l.c == c && l.key == key && l.at.seq == now.seq && l.at.clut == now.clut {
+				return tdump_found(l.at.at, t, false)
+			}
+		}
+	}
+	t0 := tdump_now()
+	defer tdump_time(t0)
+	if s, ok := tdump.seen[key]; !window && ok && s.seq == now.seq && s.clut == now.clut {
+		tdump_last(c, key, s)
 		return tdump_found(s.at, t, false)
 	}
 	at := -1
-	defer if !window {tdump.seen[key] = Tdump_Seen{now.seq, now.clut_gen, at}}
+	keep := !window // a verdict to keep; not when the CLUT is gone
+	defer if keep {
+		tdump.seen[key] = Tdump_Seen{now.seq, now.clut, at}
+		tdump_last(c, key, Tdump_Seen{now.seq, now.clut, at})
+	}
 	if t.w > 1024 || t.h > 1024 {
 		tdump.big_skip += 1
 		return
 	}
-	n: u32 = t.psm == PSMT8 || t.psm == PSMT8H ? 256 : 16
-	first := t.csa * 16
 	if pal {
 		for g in first / 16 ..< (first + n) / 16 {
 			if tdump.clut_rt & (1 << (g % 32)) != 0 {
@@ -364,6 +475,21 @@ tdump_bind :: proc(c: ^Ctx, tex: [2]u32) -> (off, k: u32) {
 			return
 		}
 	}
+	// Texels and CLUT stand for themselves by their pages' tags and their
+	// loads' ids.
+	f := tdump_mix(u64(t.psm) | u64(t.tbp) << 8 | u64(t.tbw) << 24 | u64(t.w) << 32 | u64(t.h) << 48, now.clut)
+	for i in 0 ..< tex[1] {f = tdump_mix(f, tdump.tag[(tex[0] + i) % PAGES])}
+	if fat, ok := tdump.fast[f]; ok {
+		at = fat
+		return tdump_found(at, t, window)
+	}
+	// Not seen with these texels and CLUT: hashed again (a CLUT cycled
+	// every frame pays this every frame).
+	tdump.rehash += 1
+	if pal && !tdump_clut_fill(first, n) {
+		keep = false
+		return
+	}
 	// The CLUT entries the texture reads, at the width of their format.
 	ce: [256 * 4]u8
 	cn := 0
@@ -380,15 +506,6 @@ tdump_bind :: proc(c: ^Ctx, tex: [2]u32) -> (off, k: u32) {
 		}
 	}
 	clut_hash := pal ? u64(xxhash.XXH3_64_default(ce[:cn])) : 0
-	f := tdump_mix(u64(t.psm) | u64(t.tbp) << 8 | u64(t.tbw) << 24 | u64(t.w) << 32 | u64(t.h) << 48, clut_hash)
-	for i in 0 ..< tex[1] {f = tdump_mix(f, tdump.tag[(tex[0] + i) % PAGES])}
-	if fat, ok := tdump.fast[f]; ok {
-		at = fat
-		return tdump_found(at, t, window)
-	}
-	// Not seen with these texels and CLUT: hashed again (a CLUT cycled
-	// every frame pays this every frame).
-	tdump.rehash += 1
 	// The name (a texture pack looks textures up by it) is
 	// <image>-<clut>-<psm>-<w>x<h>.png: psm two hex digits, w and h decimal,
 	// and the hashes 16 hex digits each, or 0 for a direct-colour clut.
@@ -430,12 +547,18 @@ tdump_bind :: proc(c: ^Ctx, tex: [2]u32) -> (off, k: u32) {
 tdump_found :: proc(at: int, t: ^Tex, window: bool) -> (off, k: u32) {
 	if at < 0 {return}
 	e := &tdump.texs[at]
-	if !window {
-		tdump.cur = at
-		if tex_dump_on && !e.done {tdump_write(e, t)}
+	// The dump and the pack's load decode the texels through clut: filled
+	// for them (a texture first bound in the window is written later).
+	write := !window && tex_dump_on && !e.done
+	load := tex_pack_on && e.pack == 0
+	if !window {tdump.cur = at}
+	if (write || load) && psm_bits(t.psm) <= 8 {
+		n: u32 = t.psm == PSMT8 || t.psm == PSMT8H ? 256 : 16
+		if !tdump_clut_fill(t.csa * 16, n) {return}
 	}
+	if write {tdump_write(e, t)}
 	if !tex_pack_on {return}
-	if e.pack == 0 {e.pack, e.shift = tpack_load(e, t)}
+	if load {e.pack, e.shift = tpack_load(e, t)}
 	if e.pack == TPACK_FULL {tpack.full_binds += 1}
 	if e.pack < TPACK_FIRST {return}
 	return e.pack, e.shift

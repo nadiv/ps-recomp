@@ -261,8 +261,8 @@ tpack_print :: proc() {
 	for h in tpack.hitches {
 		fmt.eprintf("texpack: load hitch at vblank %d: %d textures, %.3f ms\n", h.frame, h.loads, time.duration_milliseconds(h.cost))
 	}
-	fmt.eprintf("texpack: %d textures replaced, %.1f of %d MB; %d files skipped; %d textures, %d binds pack full; worst load vblank %.3f ms at vblank %d; worst rehash vblank %d binds at vblank %d\n",
-		tpack.loaded, f64(tpack.top) / f64(1 << 18), tpack.mb, tpack.skipped, tpack.full, tpack.full_binds,
+	fmt.eprintf("texpack: %d textures replaced, %.1f of %d MB; %d files skipped; %d textures, %d binds pack full; %d binds CLUT gone; worst load vblank %.3f ms at vblank %d; worst rehash vblank %d binds at vblank %d\n",
+		tpack.loaded, f64(tpack.top) / f64(1 << 18), tpack.mb, tpack.skipped, tpack.full, tpack.full_binds, tdump.clut_gone,
 		time.duration_milliseconds(tpack.worst), tpack.worst_at, tdump.rehash_max, tdump.rehash_at)
 }
 
