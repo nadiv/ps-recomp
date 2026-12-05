@@ -119,8 +119,9 @@ platform_init :: proc(title: cstring) -> bool {
 		a, _, rest := strings.partition(v, ",")
 		b, _, path := strings.partition(rest, ",")
 		statetest = {strconv.parse_int(a) or_else 0, strconv.parse_int(b) or_else 0}
-		core.state_path = strings.clone(path) // env strings last one vblank
+		statetest_path = strings.clone(path) // env strings last one vblank
 	}
+	if !state_keys_init() {return false}
 	if v, ok := core.env_lookup("RBTEST"); ok {
 		for f, i in strings.split(v, ",", context.temp_allocator) {
 			if i < len(rbtest) {rbtest[i] = strconv.parse_int(f) or_else 0}
@@ -199,7 +200,7 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	if !net_init() {return false}
 	// Snapshot and rollback runs draw every frame (gs.replays).
-	gs.replays = snaptest != {} || statetest != {} || rbtest[1] > 0 || net_on
+	gs.replays = snaptest != {} || statetest != {} || len(key_presses) > 0 || rbtest[1] > 0 || net_on
 	gs.state.write = gs.write
 	gs.state.transfer = gs.transfer
 	// The boot chains Boot.vblank after this (ps2/boot.odin): set here
@@ -271,6 +272,7 @@ vblank_frame :: proc() {
 		if ev.type == .QUIT {quit(0)}
 		// Hotplug; also fires at startup for pads already plugged in.
 		core.input_event(ev)
+		if ev.type == .KEYDOWN {state_key(ev.key)}
 	}
 	// A compat probe's branch: emulated, and nothing else (probe.odin).
 	if probe_running() {
@@ -317,6 +319,7 @@ vblank_frame :: proc() {
 		core.input_script_frame(u64(frame), mem.ram)
 		snaptest_frame()
 		if statetest != {} {statetest_frame()}
+		state_keys_frame()
 		if rbtest[1] > 0 {rbtest_frame()}
 		if stats && frame % STATS_FRAMES == 0 {print_stats()}
 		if frame % STATS_FRAMES == 0 {vu.vu_stats_window(frame)}
@@ -560,13 +563,17 @@ snaptest_frame :: proc() {
 }
 
 // STATE=<save>,<load>,<path>: write a state file to <path> at presented
-// frame <save>, and load it once at frame <load>, in this process (the file
-// holds state only the process that wrote it can load). The frames after
-// the load must match a plain run's, as SNAPTEST's do.
+// frame <save>, and load it once at frame <load>. The frames after the load
+// must match a plain run's, as SNAPTEST's do. A frame no run reaches (-1)
+// skips that step: STATE=-1,30,<path> loads a file at frame 30, under FLAT
+// one any run of the game wrote (a native build's file holds host stacks,
+// so only the process that wrote it loads it).
 @(private)
 statetest: [2]int
 @(private)
 statetest_loaded: bool
+@(private)
+statetest_path: string
 
 @(private)
 statetest_frame :: proc() {
@@ -575,6 +582,7 @@ statetest_frame :: proc() {
 	if frame == statetest[1] && !statetest_loaded {op = .State_Load; statetest_loaded = true}
 	if op != .None {
 		core.snap_op = op
+		core.state_path = statetest_path // a state key may have pointed it at a slot
 		core.state_frame = u64(frame)
 	}
 }

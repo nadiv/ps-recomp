@@ -323,6 +323,11 @@ the display off at that vblank no file is written and the run prints
 `PS_FRAMES` exits after its last shot; with `PS_FRAMES` it runs on to that
 count. The PS1 host does not read `PS_SHOT`.
 
+`PS_STATE=<save>,<load>,<file>` (PS2) writes a state file at presented
+frame `<save>` and loads it at `<load>`; `-1` skips a step.
+`PS_KEYS=F5@2600,F9@3500` presses window keys at presented frames, so a
+headless run tests the [state keys](controls.md#state-keys-ps2-flat-build).
+
 A change to the Vulkan GS gets a run of a game's `PS_SHOT` set twice on
 Vulkan, each in a directory of its own, then `cmp` of each pair: the GPU
 is meant to give the same picture every run, so a pair that differs is a
