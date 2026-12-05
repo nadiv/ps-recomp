@@ -1,5 +1,5 @@
 // Taps on the picture, for the game to act on: a finger put down off the
-// phone's pad and lifted where it was (touch_android_linux.odin), or the TAP
+// phone's pad and lifted where it was (touch.odin), or the TAP
 // script.
 package psx_host
 

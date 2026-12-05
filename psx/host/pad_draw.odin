@@ -1,13 +1,13 @@
-// The on-screen pad's picture: smooth shapes made here at the screen's own
-// pixels, from the layout the touches are tested against (pad_layout), so
-// what shows is what answers. Built once per screen size.
+// The touch controls' picture: smooth shapes made here at the screen's own
+// pixels, from the layout the touches are tested against (pad_layout, or the
+// port's), so what shows is what answers. Built once per screen size.
 //
 // The pad lies on the whole screen, over the picture and beside it, so the
 // renderer's logical canvas is dropped while it is drawn: the pad does not
 // move or resize with the picture or the Detail setting.
-#+build linux:android
 package psx_host
 
+import "core:fmt"
 import "core:math"
 import "core:math/linalg"
 import "ps:core"
@@ -29,6 +29,28 @@ pad_art: struct {
 	keys: [10][2]Pad_Sprite,
 	// The ring a tap on the picture leaves.
 	mark: Pad_Sprite,
+	// The port's stick: its ring and its knob.
+	ring, knob: Pad_Sprite,
+	// The port's buttons drawn so far, kept by their looks.
+	custom:   [CUSTOM_SPRITES]Custom_Sprite,
+	custom_n: int,
+}
+
+@(private)
+CUSTOM_SPRITES :: 96
+
+@(private)
+Custom_Look :: struct {
+	label:  string,
+	glyph:  Touch_Glyph,
+	hw, hh: i32,
+	held:   bool,
+}
+
+@(private)
+Custom_Sprite :: struct {
+	look: Custom_Look,
+	s:    Pad_Sprite,
 }
 
 // Real time a tap's ring takes to fade out.
@@ -228,7 +250,7 @@ canvas_sprite :: proc(cv: Pad_Canvas, cx, cy: f32) -> (s: Pad_Sprite) {
 	s.rect = {i32(math.round(cx - f32(cv.w) / 2)), i32(math.round(cy - f32(cv.h) / 2)), i32(cv.w), i32(cv.h)}
 	s.tex = sdl.CreateTexture(host.renderer, .ARGB8888, .STATIC, s.rect.w, s.rect.h)
 	if s.tex == nil {
-		log_androidf("pad: texture: %v", sdl.GetError())
+		pad_log("pad: texture: %v", sdl.GetError())
 		return
 	}
 	sdl.UpdateTexture(s.tex, nil, raw_data(argb), s.rect.w * 4)
@@ -251,28 +273,33 @@ key_sprite :: proc(b: Pad_Button, symbol: int, label: string, held: bool) -> Pad
 		canvas_text(&cv, label, mid, height, 1.5 * b.hw, PAD_INK)
 		return canvas_sprite(cv, b.cx, b.cy)
 	}
-	color := PAD_SYMBOL[symbol]
-	s, thick := 0.45 * b.hw, 0.13 * b.hw
-	switch b.bit {
+	symbol_paint(&cv, mid, b.bit, 0.45 * b.hw, PAD_SYMBOL[symbol])
+	return canvas_sprite(cv, b.cx, b.cy)
+}
+
+// A face button's symbol, `s` from its middle to its edge.
+@(private)
+symbol_paint :: proc(cv: ^Pad_Canvas, mid: [2]f32, bit: u16, s: f32, color: [4]f32) {
+	thick := 0.29 * s
+	switch bit {
 	case PAD_CIRCLE:
-		canvas_paint(&cv, Pad_Box{mid, {s, s}, s}, color, stroke = thick)
+		canvas_paint(cv, Pad_Box{mid, {s, s}, s}, color, stroke = thick)
 	case PAD_SQUARE:
-		canvas_paint(&cv, Pad_Box{mid, {0.88 * s, 0.88 * s}, 0}, color, stroke = thick)
+		canvas_paint(cv, Pad_Box{mid, {0.88 * s, 0.88 * s}, 0}, color, stroke = thick)
 	case PAD_CROSS:
 		d := 0.9 * s
 		lines := Pad_Lines{n = 2, r = thick / 2}
 		lines.seg[0] = {mid + {-d, -d}, mid + {d, d}}
 		lines.seg[1] = {mid + {-d, d}, mid + {d, -d}}
-		canvas_paint(&cv, lines, color)
+		canvas_paint(cv, lines, color)
 	case PAD_TRIANGLE:
 		t := 1.18 * s
 		// Lowered a little: a triangle centred on its corners' circle looks
 		// high.
 		o := mid + {0, 0.12 * t}
 		top, right, left := o + {0, -t}, o + {0.866 * t, 0.5 * t}, o + {-0.866 * t, 0.5 * t}
-		canvas_paint(&cv, Pad_Lines{{{top, right}, {right, left}, {left, top}}, 3, thick / 2}, color)
+		canvas_paint(cv, Pad_Lines{{{top, right}, {right, left}, {left, top}}, 3, thick / 2}, color)
 	}
-	return canvas_sprite(cv, b.cx, b.cy)
 }
 
 // The d-pad's cross, centred on `mid`, its arms reaching `r`.
@@ -329,6 +356,16 @@ pad_art_build :: proc(l: Pad_Layout) {
 	cv, mid = canvas_make(2 * ring, 2 * ring)
 	canvas_paint(&cv, Pad_Box{mid, {ring, ring}, ring}, PAD_INK, rim = max(2, 0.2 * ring))
 	pad_art.mark = canvas_sprite(cv, mid.x, mid.y)
+	reach := STICK_REACH * min(l.w, l.h)
+	cv, mid = canvas_make(2 * reach, 2 * reach)
+	canvas_paint(&cv, Pad_Box{mid, {reach, reach}, reach}, PAD_BASE)
+	canvas_paint(&cv, Pad_Box{mid, {reach, reach}, reach}, PAD_RIM, rim = max(2, 0.025 * reach))
+	pad_art.ring = canvas_sprite(cv, mid.x, mid.y)
+	knob := 0.45 * reach
+	cv, mid = canvas_make(2 * knob, 2 * knob)
+	canvas_paint(&cv, Pad_Box{mid, {knob, knob}, knob}, PAD_BASE_HELD)
+	canvas_paint(&cv, Pad_Box{mid, {knob, knob}, knob}, PAD_RIM_HELD, rim = max(2, 0.09 * knob))
+	pad_art.knob = canvas_sprite(cv, mid.x, mid.y)
 	pad_art.w, pad_art.h = i32(l.w), i32(l.h)
 }
 
@@ -352,7 +389,140 @@ pad_art_destroy :: proc() {
 			}
 		}
 	}
+	for s in ([]Pad_Sprite{pad_art.ring, pad_art.knob}) {
+		if s.tex != nil {
+			sdl.DestroyTexture(s.tex)
+		}
+	}
+	custom_forget()
 	pad_art = {}
+}
+
+@(private)
+custom_forget :: proc() {
+	for c in pad_art.custom[:pad_art.custom_n] {
+		if c.s.tex != nil {
+			sdl.DestroyTexture(c.s.tex)
+		}
+	}
+	pad_art.custom_n = 0
+}
+
+// A button of the port's: a circle, or a pill with its label or arrow.
+@(private)
+custom_sprite :: proc(look: Custom_Look) -> Pad_Sprite {
+	for c in pad_art.custom[:pad_art.custom_n] {
+		if c.look == look {
+			return c.s
+		}
+	}
+	if pad_art.custom_n == CUSTOM_SPRITES {
+		custom_forget()
+	}
+	half := [2]f32{f32(look.hw), f32(look.hh)}
+	cv, mid := canvas_make(2 * half.x, 2 * half.y)
+	shape := Pad_Box{mid, half, min(half.x, half.y)}
+	canvas_paint(&cv, shape, look.held ? PAD_BASE_HELD : PAD_BASE)
+	canvas_paint(&cv, shape, look.held ? PAD_RIM_HELD : PAD_RIM, rim = max(2, 0.07 * min(half.x, half.y)))
+	r := 0.45 * min(half.x, half.y)
+	d: [2]f32
+	switch look.glyph {
+	case .None:
+		// A word in a circle sits small; a pill is made for its word.
+		round := half.x <= half.y
+		if look.label != "" {
+			canvas_text(&cv, look.label, mid, (round ? 0.42 : 0.72) * half.y, (round ? 1.5 : 1.6) * half.x, PAD_INK)
+		}
+	case .Up:
+		d = {0, -1}
+	case .Down:
+		d = {0, 1}
+	case .Left:
+		d = {-1, 0}
+	case .Right:
+		d = {1, 0}
+	case .Triangle:
+		symbol_paint(&cv, mid, PAD_TRIANGLE, r, PAD_SYMBOL[0])
+	case .Circle:
+		symbol_paint(&cv, mid, PAD_CIRCLE, r, PAD_SYMBOL[1])
+	case .Cross:
+		symbol_paint(&cv, mid, PAD_CROSS, r, PAD_SYMBOL[2])
+	case .Square:
+		symbol_paint(&cv, mid, PAD_SQUARE, r, PAD_SYMBOL[3])
+	}
+	if d != {} {
+		side := [2]f32{-d.y, d.x} * r
+		tip, base := mid + d * 0.55 * r, mid - d * 0.35 * r
+		lines := Pad_Lines{n = 2, r = 0.16 * r}
+		lines.seg[0] = {base + side, tip}
+		lines.seg[1] = {tip, base - side}
+		canvas_paint(&cv, lines, PAD_INK)
+	}
+	s := canvas_sprite(cv, mid.x, mid.y)
+	pad_art.custom[pad_art.custom_n] = {look, s}
+	pad_art.custom_n += 1
+	return s
+}
+
+// `s` drawn centred on `at`.
+@(private)
+pad_sprite_at :: proc(s: Pad_Sprite, at: [2]f32, opacity: f32) {
+	s := s
+	s.rect.x = i32(math.round(at.x - f32(s.rect.w) / 2))
+	s.rect.y = i32(math.round(at.y - f32(s.rect.h) / 2))
+	pad_sprite_draw(s, opacity)
+}
+
+// Draw the port's buttons and stick.
+@(private)
+custom_draw :: proc(l: Pad_Layout, held: u16) {
+	layout := &touch_custom.layout
+	for c in layout.controls[:layout.n] {
+		if c.anchor == .Inset {
+			continue
+		}
+		centre, half := control_place(l, c) or_continue
+		lit := c.bits != 0 && held & c.bits == c.bits || c.action != 0 && touch_holds_action(c.action)
+		pad_sprite_at(custom_sprite({c.label, c.glyph, i32(half.x), i32(half.y), lit}), centre, pad_opacity)
+	}
+	switch layout.move {
+	case .None:
+	case .Cross:
+		cross_draw(held)
+	case .Stick:
+		u := min(l.w, l.h)
+		for f in touch {
+			if f.down && f.stick {
+				lean := (f.last - f.start)
+				pad_sprite_at(pad_art.ring, f.start, pad_opacity)
+				pad_sprite_at(pad_art.knob, f.start + lean, pad_opacity)
+				return
+			}
+		}
+		// At rest, faint, where the thumb would find it.
+		rest := [2]f32{0.27 * u, l.h - 0.27 * u}
+		pad_sprite_at(pad_art.ring, rest, 0.5 * pad_opacity)
+		pad_sprite_at(pad_art.knob, rest, 0.5 * pad_opacity)
+	}
+}
+
+@(private)
+cross_draw :: proc(held: u16) {
+	pad_sprite_draw(pad_art.dpad, pad_opacity)
+	for arm, i in PAD_ARMS {
+		if held & arm.bit != 0 {
+			pad_sprite_draw(pad_art.arms[i], pad_opacity)
+		}
+	}
+}
+
+@(private)
+pad_log :: proc(format: string, args: ..any) {
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		log_androidf(format, ..args)
+	} else {
+		fmt.eprintfln(format, ..args)
+	}
 }
 
 // The renderer's output size, in pixels: the surface the pad is drawn on.
@@ -369,7 +539,7 @@ pad_sprite_draw :: proc(s: Pad_Sprite, opacity: f32) {
 	sdl.RenderCopy(host.renderer, s.tex, nil, &rect)
 }
 
-// Draw the pad over the picture, each part lit while a finger holds it.
+// Draw the controls over the picture, each part lit while a finger holds it.
 pad_draw :: proc() {
 	w, h := pad_output_size()
 	if w <= 0 || h <= 0 {
@@ -378,29 +548,25 @@ pad_draw :: proc() {
 	l := pad_layout(w, h)
 	if pad_art.w != w || pad_art.h != h {
 		pad_art_build(l)
-		log_androidf("pad: laid out for %dx%d", w, h)
+		pad_log("pad: laid out for %dx%d", w, h)
 	}
 	lw, lh: i32
 	sdl.RenderGetLogicalSize(host.renderer, &lw, &lh)
 	sdl.RenderSetLogicalSize(host.renderer, 0, 0)
 	defer sdl.RenderSetLogicalSize(host.renderer, lw, lh)
 	held := touch_held()
-	pad_sprite_draw(pad_art.dpad, pad_opacity)
-	for arm, i in PAD_ARMS {
-		if held & arm.bit != 0 {
-			pad_sprite_draw(pad_art.arms[i], pad_opacity)
+	if touch_custom.on {
+		custom_draw(l, held)
+	} else {
+		cross_draw(held)
+		for b, i in l.face {
+			pad_sprite_draw(pad_art.keys[i][held & b.bit != 0 ? 1 : 0], pad_opacity)
+		}
+		for b, i in l.bars {
+			pad_sprite_draw(pad_art.keys[len(l.face) + i][held & b.bit != 0 ? 1 : 0], pad_opacity)
 		}
 	}
-	for b, i in l.face {
-		pad_sprite_draw(pad_art.keys[i][held & b.bit != 0 ? 1 : 0], pad_opacity)
-	}
-	for b, i in l.bars {
-		pad_sprite_draw(pad_art.keys[len(l.face) + i][held & b.bit != 0 ? 1 : 0], pad_opacity)
-	}
 	if age := sdl.GetTicks() - tap_mark.ms; tap_mark.ms != 0 && age < TAP_MARK_MS {
-		mark := pad_art.mark
-		mark.rect.x = i32(tap_mark.at.x) - mark.rect.w / 2
-		mark.rect.y = i32(tap_mark.at.y) - mark.rect.h / 2
-		pad_sprite_draw(mark, 1 - f32(age) / TAP_MARK_MS)
+		pad_sprite_at(pad_art.mark, tap_mark.at, 1 - f32(age) / TAP_MARK_MS)
 	}
 }

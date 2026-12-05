@@ -167,6 +167,11 @@ window_size_apply :: proc() {
 	when ODIN_PLATFORM_SUBTARGET == .Android {
 		return
 	}
+	// TOUCH_UI: a phone's screen, to see its controls on.
+	if size := touch_custom.window; size != {} {
+		sdl.SetWindowSize(host.window, size.x, size.y)
+		return
+	}
 	w: i32 = WINDOW_W
 	if window.opts.widescreen {
 		w = host.wide_forced > 0 ? WINDOW_W + 4 * host.wide_forced : (WINDOW_H * 16 + 8) / 9
@@ -310,12 +315,7 @@ draw :: proc() {
 	}
 	logical_size_sync()
 	compose()
-	// The phone's pad over the picture, under the OSD (it is Android-only;
-	// the shared draw does not call it elsewhere).
-	when ODIN_PLATFORM_SUBTARGET == .Android {
-		pad_draw()
-	}
-	osd_draw()
+	overlays_draw()
 	if host.dump_window && !window.paused && core.dump_due(cpu.presents) {
 		dump_window_picture("window")
 	}
@@ -330,12 +330,20 @@ draw :: proc() {
 	for _ in 1 ..< (host.vsync ? host.vsync_shows : 1) {
 		// The back buffer is undefined after a present: draw it again.
 		compose()
-		when ODIN_PLATFORM_SUBTARGET == .Android {
-			pad_draw()
-		}
-		osd_draw()
+		overlays_draw()
 		sdl.RenderPresent(host.renderer)
 	}
+}
+
+// What lies over the picture: the features' own pictures, a touch screen's
+// controls over those, and the on-screen display over all.
+@(private = "file")
+overlays_draw :: proc() {
+	osd_pictures_draw()
+	if touch_ui {
+		pad_draw()
+	}
+	osd_draw()
 }
 
 // Whether this present reads the window's back buffer back (draw).

@@ -1,23 +1,25 @@
 // Touch controls for a phone: an on-screen pad, so a game made for a
-// controller can be played with the thumbs.
+// controller can be played with the thumbs, or the port's own buttons in its
+// place (touch_layout.odin).
 //
 // SDL would turn a touch into a synthetic mouse event, and the mouse already
 // means the port's own panel (mouse.odin), so that is switched off. SDL also
 // rewrites a finger's position into the renderer's logical canvas, which
 // changes shape with the picture and has nothing outside it. So the fingers
 // are taken by an event filter, which sees them first, as fractions of the
-// whole surface: the surface the pad is drawn on (pad_draw_android_linux
-// .odin), from the same layout (pad_layout).
+// whole surface: the surface the pad is drawn on (pad_draw.odin), from the
+// same layout (pad_layout).
 //
 // A finger put down off the pad is on the picture: dragged, it turns the
-// camera as a mouse drag does; lifted where it went down, it is a tap, which
-// the game takes (tap.odin).
-#+build linux:android
+// camera as a mouse drag does, or with a stick in the port's layout and on
+// the left of the screen it steers that; lifted where it went down, it is a
+// tap, which the game takes (tap.odin).
 package psx_host
 
 import "base:runtime"
 import "core:c"
 import "core:math"
+import "core:math/linalg"
 import "core:sync"
 import "ps:core"
 import sdl "vendor:sdl2"
@@ -34,10 +36,25 @@ TAP_MS :: 400
 // The mouse drag, in window pixels, that a finger crossing the screen's whole
 // width is worth: half a turn at the default speed.
 DRAG_WIDTH_PX :: 600
+// The port's stick: the part of the screen's width a finger steers it in,
+// its reach in the screen's short side, and the part of that which holds
+// still.
+STICK_SIDE :: 0.45
+STICK_REACH :: 0.12
+STICK_DEAD :: 0.25
+// How far outside a button of the port's a finger still takes it, of the
+// short side.
+BUTTON_SLACK :: 0.025
+
+Finger_Kind :: enum u8 {
+	Down,
+	Move,
+	Up,
+}
 
 Touch_Event :: struct {
-	kind: sdl.EventType,
-	id:   sdl.FingerID,
+	kind: Finger_Kind,
+	id:   i64,
 	x, y: f32,
 	ms:   u32,
 }
@@ -53,11 +70,20 @@ touch_queue: struct {
 }
 
 Touch_Finger :: struct {
-	id:   sdl.FingerID,
+	id:   i64,
 	down: bool,
 	// Put down on the d-pad: it steers until lifted, however far it slides.
 	dpad: bool,
 	bits: u16,
+	// Put down on a button of the port's layout, which it holds until lifted:
+	// that button's action, if it has one.
+	button: bool,
+	action: u8,
+	// A drag that steers the stick: `start` is the stick's middle, which
+	// follows a finger that outruns its reach, and `tilt` where it leans.
+	stick_side: bool,
+	stick:      bool,
+	tilt:       [2]f32,
 	// Put down off the pad, on the picture: where and when, where it was last,
 	// and whether it has moved far enough to be a drag.
 	screen:   bool,
@@ -183,27 +209,39 @@ touch_init :: proc() {
 // Keep a finger's event for the pad, and out of SDL's queue.
 @(private)
 touch_filter :: proc "c" (_: rawptr, ev: ^sdl.Event) -> c.int {
+	kind: Finger_Kind
 	#partial switch ev.type {
-	case .FINGERDOWN, .FINGERMOTION, .FINGERUP:
+	case .FINGERDOWN:
+		kind = .Down
+	case .FINGERMOTION:
+		kind = .Move
+	case .FINGERUP:
+		kind = .Up
 	case:
 		return 1
 	}
 	context = runtime.default_context()
 	f := ev.tfinger
-	touch_push({ev.type, f.fingerId, f.x, f.y, f.timestamp})
+	finger_put(kind, i64(f.fingerId), {f.x, f.y}, f.timestamp)
 	return 0
+}
+
+// A finger at `p`, as fractions of the surface, for the game's thread.
+@(private)
+finger_put :: proc(kind: Finger_Kind, id: i64, p: [2]f32, ms: u32) {
+	touch_push({kind, id, p.x, p.y, ms})
 }
 
 @(private)
 touch_push :: proc(e: Touch_Event) {
 	sync.mutex_guard(&touch_queue.lock)
 	q := &touch_queue
-	if e.kind == .FINGERMOTION {
+	if e.kind == .Move {
 		#reverse for &last in q.events[:q.n] {
 			if last.id != e.id {
 				continue
 			}
-			if last.kind == .FINGERMOTION {
+			if last.kind == .Move {
 				last = e
 				return
 			}
@@ -252,8 +290,8 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 		}
 	}
 	x, y := e.x * l.w, e.y * l.h
-	#partial switch e.kind {
-	case .FINGERDOWN:
+	switch e.kind {
+	case .Down:
 		if slot < 0 {
 			slot = free
 		}
@@ -261,9 +299,14 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 			return
 		}
 		f := &touch[slot]
-		f^ = {id = e.id, down = true, dpad = pad_on_dpad(l, x, y)}
-		f.bits = f.dpad ? pad_dpad_bits(l, x, y) : pad_button_bits(l, x, y)
-		if !f.dpad && f.bits == 0 {
+		f^ = {id = e.id, down = true}
+		if touch_custom.on {
+			custom_down(l, f, {x, y})
+		} else {
+			f.dpad = pad_on_dpad(l, x, y)
+			f.bits = f.dpad ? pad_dpad_bits(l, x, y) : pad_button_bits(l, x, y)
+		}
+		if !f.dpad && !f.button && f.bits == 0 {
 			f.screen, f.start, f.last, f.at = true, {x, y}, {x, y}, e.ms
 			return
 		}
@@ -274,17 +317,22 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 			press_for(f.bits, TAP_HOLD)
 			core.device_used(.PlayStation)
 		}
-	case .FINGERMOTION:
+	case .Move:
 		if slot >= 0 {
 			f := &touch[slot]
 			if f.screen {
 				touch_drag(l, f, {x, y})
 				return
 			}
-			f.bits = f.dpad ? pad_dpad_bits(l, x, y) : pad_button_bits(l, x, y)
+			if f.dpad {
+				f.bits = pad_dpad_bits(l, x, y)
+			} else if !f.button {
+				// The console's pad lets a thumb roll across its buttons.
+				f.bits = pad_button_bits(l, x, y)
+			}
 			taps.stopped ||= f.bits != 0
 		}
-	case .FINGERUP:
+	case .Up:
 		if slot >= 0 {
 			f := touch[slot]
 			touch[slot] = {}
@@ -295,29 +343,153 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 	}
 }
 
+// A finger put down on the port's layout: one of its buttons, its cross, or
+// neither, which leaves it to the picture.
+@(private)
+custom_down :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
+	layout := &touch_custom.layout
+	if i, ok := custom_hit(l, p); ok {
+		c := layout.controls[i]
+		f.button, f.bits, f.action = true, c.bits, c.action
+		if c.action != 0 {
+			touch_custom.action = c.action
+		}
+		return
+	}
+	if layout.move == .Cross && pad_on_dpad(l, p.x, p.y) {
+		f.dpad = true
+		f.bits = pad_dpad_bits(l, p.x, p.y)
+		return
+	}
+	f.stick_side = layout.move == .Stick && p.x < STICK_SIDE * l.w
+}
+
+// The centre and half size of a control of the port's, in surface pixels;
+// false for one on an inset not shown.
+@(private)
+control_place :: proc(l: Pad_Layout, c: Touch_Control) -> (centre, half: [2]f32, ok: bool) {
+	u := min(l.w, l.h)
+	at := c.at * u
+	half, ok = c.size * u, true
+	switch c.anchor {
+	case .Top_Left:
+		centre = at
+	case .Top_Right:
+		centre = {l.w - at.x, at.y}
+	case .Bottom_Left:
+		centre = {at.x, l.h - at.y}
+	case .Bottom_Right:
+		centre = {l.w - at.x, l.h - at.y}
+	case .Bottom:
+		centre = {l.w / 2 + at.x, l.h - at.y}
+	case .Inset:
+		if !osd_inset_shown {
+			return {}, {}, false
+		}
+		r := inset_canvas_rect()
+		scale, corner := canvas_on_surface(l)
+		half = {f32(r.w), f32(r.h)} * scale / 2
+		centre = corner + {f32(r.x), f32(r.y)} * scale + half
+	}
+	return
+}
+
+// The control of the port's a finger at `p` takes: the nearest in reach.
+@(private)
+custom_hit :: proc(l: Pad_Layout, p: [2]f32) -> (index: int, ok: bool) {
+	slack := BUTTON_SLACK * min(l.w, l.h)
+	best := slack
+	for c, i in touch_custom.layout.controls[:touch_custom.layout.n] {
+		centre, half := control_place(l, c) or_continue
+		// How far outside the button's rounded edge.
+		round := min(half.x, half.y)
+		q := linalg.abs(p - centre) - half + round
+		d := linalg.length(linalg.max(q, [2]f32{})) + min(max(q.x, q.y), 0) - round
+		if d <= best {
+			index, ok, best = i, true, d
+		}
+	}
+	return
+}
+
+// Where the logical canvas lies on the surface, letterboxed: its pixels'
+// size and its corner.
+@(private)
+canvas_on_surface :: proc(l: Pad_Layout) -> (scale: f32, corner: [2]f32) {
+	cw := f32(canvas_width())
+	scale = min(l.w / cw, l.h / WINDOW_H)
+	corner = ([2]f32{l.w, l.h} - [2]f32{cw, WINDOW_H} * scale) / 2
+	return
+}
+
 // A finger on the picture moved to `p`.
 @(private)
 touch_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
+	u := min(l.w, l.h)
 	if !f.dragging {
-		if math.hypot(p.x - f.start.x, p.y - f.start.y) < DRAG_SLOP * min(l.w, l.h) {
+		if math.hypot(p.x - f.start.x, p.y - f.start.y) < DRAG_SLOP * u {
 			return
 		}
 		f.dragging = true
+		f.stick = f.stick_side
+	}
+	if f.stick {
+		taps.stopped = true
+		reach := STICK_REACH * u
+		v := p - f.start
+		if n := linalg.length(v); n > reach {
+			v *= reach / n
+			f.start = p - v
+		}
+		f.last = p
+		lean := linalg.length(v) / reach
+		f.tilt = lean <= STICK_DEAD ? {} : v / reach * ((lean - STICK_DEAD) / (1 - STICK_DEAD) / lean)
+		return
 	}
 	mouse_drag_add((p - f.last) / l.w * DRAG_WIDTH_PX)
 	f.last = p
+}
+
+// The stick of the port's layout: x right and y down, as host.sticks.
+@(private)
+touch_tilt :: proc() -> (tilt: [2]f32) {
+	if !touch_custom.on || touch_custom.layout.move != .Stick {
+		return
+	}
+	for f in touch {
+		if f.down && f.stick {
+			tilt = f.tilt
+		}
+	}
+	return
+}
+
+// Whether a finger holds a button of the port's with `action`.
+@(private)
+touch_holds_action :: proc(action: u8) -> bool {
+	for f in touch {
+		if f.down && f.action == action {
+			return true
+		}
+	}
+	return false
 }
 
 // A tap at surface pixel `p`: where that is on the game's screen, out of the
 // letterboxed canvas and past its sides' extra columns (logical_size_sync).
 @(private)
 touch_tap :: proc(l: Pad_Layout, p: [2]f32) {
+	if touch_custom.on && touch_custom.layout.tap_bits != 0 {
+		tap_mark = {p, sdl.GetTicks()}
+		press_for(touch_custom.layout.tap_bits, TAP_HOLD)
+		core.device_used(.PlayStation)
+		return
+	}
 	if gpu.display.w <= 0 || gpu.display.h <= 0 {
 		return
 	}
-	cw := f32(canvas_width())
-	scale := min(l.w / cw, l.h / WINDOW_H)
-	at := (p - [2]f32{l.w - cw * scale, l.h - WINDOW_H * scale} / 2) / scale
+	scale, corner := canvas_on_surface(l)
+	at := (p - corner) / scale
 	at.x -= f32(canvas_4x3().x)
 	tap_mark = {p, sdl.GetTicks()}
 	tap_put(at * {f32(gpu.display.w) / WINDOW_W, f32(gpu.display.h) / WINDOW_H})
