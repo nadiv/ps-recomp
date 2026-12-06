@@ -255,10 +255,12 @@ hw: struct {
 	dec_top:             u32,
 	dec_seq:             u64, // seq when the current state's texture was looked up
 	// Local memory's layout, holding the pages of the textures hw_snap
-	// copied; created on first use. A page's copy is current while
-	// page_seq < snap_seq (one past seq when it was copied).
+	// copied; created on first use. snap_wbits holds the bits of each
+	// page's words written since its last copy (all of them until the first
+	// copy): a page's copy is current for a read of none of them, as a
+	// PSMT4HL texture's read of the top byte of a PSMZ24 buffer drawn since.
 	snap:                core.Vk_Buf,
-	snap_seq:            [PAGES]u64,
+	snap_wbits:          [PAGES]u32,
 	// The transfer being gathered into one dispatch.
 	up:                  struct {
 		active:                                bool,
@@ -874,23 +876,61 @@ spans_union :: proc(spans: [][2]u32) -> [2]u32 {
 }
 
 // Mark pixels (x0, y0)..(x1, y1) of a buffer at block bp, bw 64-pixel units
-// wide, written at hw.seq: in each row of pages, the pages its columns
-// reach (one more when bp is not page-aligned, as in page_span), or every
-// page of the rows when it runs past the buffer's width.
+// wide, written at hw.seq in the word bits `bits`: in each row of pages,
+// the pages its columns reach (one more when bp is not page-aligned, as in
+// page_span), or every page of the rows when it runs past the buffer's
+// width.
 @(private)
-box_write :: proc(psm, bp, bw, x0, y0, x1, y1: u32) {
+box_write :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32) {
 	pw, ph := page_dims(psm)
 	per_row := bw * 64 / pw
 	if x1 >= bw * 64 || per_row == 0 {
 		s := page_span(psm, bp, bw, y0, y1)
-		for i in 0 ..< s[1] {hw.page_seq[(s[0] + i) % PAGES] = hw.seq}
+		for i in 0 ..< s[1] {
+			p := (s[0] + i) % PAGES
+			hw.page_seq[p] = hw.seq
+			hw.snap_wbits[p] |= bits
+		}
 		return
 	}
 	n := x1 / pw - x0 / pw + 1 + (bp % 32 != 0 ? 1 : 0)
 	for py in y0 / ph ..= y1 / ph {
 		first := bp / 32 + py * per_row + x0 / pw
-		for i in 0 ..< n {hw.page_seq[(first + i) % PAGES] = hw.seq}
+		for i in 0 ..< n {
+			p := (first + i) % PAGES
+			hw.page_seq[p] = hw.seq
+			hw.snap_wbits[p] |= bits
+		}
 	}
+}
+
+// The bits of local memory's words a draw can change in a frame of format
+// fpsm under FBMSK fbmsk (the 24-bit formats keep the top byte), or in a
+// depth buffer of format zpsm; every bit for the formats not proven here.
+@(private)
+frame_wbits :: proc(fpsm, fbmsk: u32) -> u32 {
+	switch fpsm {
+	case PSMCT32, PSMZ32: return ~fbmsk
+	case PSMCT24, PSMZ24: return ~fbmsk & 0xffffff
+	}
+	return 0xffffffff
+}
+
+@(private)
+depth_wbits :: proc(zpsm: u32) -> u32 {
+	return zpsm == PSMZ24 ? 0xffffff : 0xffffffff
+}
+
+// The bits of local memory's words a texture of format psm reads: the
+// index formats PSMT8H, PSMT4HL and PSMT4HH read part of the top byte.
+@(private)
+tex_rbits :: proc(psm: u32) -> u32 {
+	switch psm {
+	case PSMT8H: return 0xff000000
+	case PSMT4HL: return 0x0f000000
+	case PSMT4HH: return 0xf0000000
+	}
+	return 0xffffffff
 }
 
 // Mark the pages a primitive (its final vertices) writes, at a new seq: its
@@ -908,8 +948,8 @@ prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
 	if hi.y + 1 < y1 {y1 = math.ceil(hi.y + 1)}
 	hw.seq += 1
 	if x0 > x1 || y0 > y1 {return}
-	box_write(c.fpsm, c.fbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1))
-	if hw.z_pages[1] != 0 {box_write(c.zpsm, c.zbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1))}
+	box_write(c.fpsm, c.fbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1), frame_wbits(c.fpsm, c.fbmsk))
+	if hw.z_pages[1] != 0 {box_write(c.zpsm, c.zbp, c.fbw, u32(x0), u32(y0), u32(x1), u32(y1), depth_wbits(c.zpsm))}
 }
 
 // Pages a transfer of h rows from (x0, y0), w wide, writes; every page when
@@ -924,7 +964,11 @@ rect_pages :: proc(psm, bp, bw, x0, y0, w, h: u32) -> [2]u32 {
 @(private)
 pages_write :: proc(span: [2]u32) {
 	hw.seq += 1
-	for i in 0 ..< span[1] {hw.page_seq[(span[0] + i) % PAGES] = hw.seq}
+	for i in 0 ..< span[1] {
+		p := (span[0] + i) % PAGES
+		hw.page_seq[p] = hw.seq
+		hw.snap_wbits[p] = 0xffffffff
+	}
 }
 
 // The last write to a page of span.
@@ -985,13 +1029,16 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 
 // Copy the pages of span, in every layer, to the same addresses in hw.snap,
 // after every command before and ahead of every command after. Only pages
-// written since their last copy are copied; none written records nothing.
+// with bits of rbits (the bits the texture reads, tex_rbits) written since
+// their last copy are copied; a page skipped keeps its written bits for a
+// later read. None to copy records nothing.
 @(private)
-hw_snap :: proc(spans: [][2]u32) {
+hw_snap :: proc(spans: [][2]u32, rbits: u32) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
 	layers := hw.scale * hw.scale
 	if hw.snap.buf == 0 {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
+		for &b in hw.snap_wbits {b = 0xffffffff}
 	}
 	// Runs of stale pages, first page and count; a run never wraps. A page
 	// in two spans is copied once: the first marks it current. Only
@@ -1002,8 +1049,8 @@ hw_snap :: proc(spans: [][2]u32) {
 	for span in spans {
 		for i in 0 ..< span[1] {
 			p := (span[0] + i) % PAGES
-			if hw.page_seq[p] < hw.snap_seq[p] {continue}
-			hw.snap_seq[p] = hw.seq + 1
+			if hw.snap_wbits[p] & rbits == 0 {continue}
+			hw.snap_wbits[p] = 0
 			hw.snap_pages += 1
 			if nr > 0 && runs[nr - 1][0] + runs[nr - 1][1] == p {
 				runs[nr - 1][1] += 1
@@ -1265,7 +1312,7 @@ hw_state :: proc(c: ^Ctx, own: bool) -> u32 {
 				st.flags |= OWN_FLAG
 				hw.own_draws += 1
 			} else {
-				hw_snap(levels[:nl])
+				hw_snap(levels[:nl], tex_rbits(t.psm))
 				f += {.SNAP}
 				st.flags = transmute(u32)f
 				hw.snap_draws += 1

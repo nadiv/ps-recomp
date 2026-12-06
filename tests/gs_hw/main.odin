@@ -33,6 +33,10 @@
 // (copied once, never again), and two read level 1 of a mipmapped texture,
 // on the frame (copied) and on pages apart from it with level 0 beyond the
 // frame (no copy: the frame lies between the levels, on no page of either).
+// Three more read the top byte of a buffer drawn since its last copy, as
+// PSMT4HL or PSMT4HH: of a PSMZ24 depth buffer and of a frame under an
+// FBMSK of the top byte (no copy: the draws keep the bits read), and of a
+// PSMCT32 frame (copied).
 // One draws triangle strips on the frame, each pixel sampling its own
 // position, which the GPU GS reads in place with no copy; it is drawn
 // again through the copies and every layer compared (own_vs_snap); two
@@ -99,6 +103,9 @@ CASES := [?]Case {
 	{"untouched", untouched},
 	{"mip on frame", mip_frame},
 	{"mip apart", mip_apart},
+	{"mask z24", mask_z24},
+	{"mask ct32", mask_ct32},
+	{"mask fbmsk", mask_fbmsk},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -357,9 +364,18 @@ untouched_setup :: proc() {
 // Pass p: an untextured sprite over frame rows 0..31 in a colour of its
 // pass, then texture rows 0..31 copied to frame rows 64..95, two states.
 @(private = "file")
-copy_rows :: proc(p: u64) {
+copy_rows :: proc(p: u64) {rows_pass(p, 0x80000000 | p * 0x050709)}
+
+// As copy_rows, the sprite's alpha 1 + p mod 15 in both nibbles (never the
+// low nibble 0 of copy_rows' 0x80), so a read of the top byte sees each
+// pass's sprite, not an older case's.
+@(private = "file")
+alpha_rows :: proc(p: u64) {rows_pass(p, (p % 15 + 1) * 0x11 << 24 | p * 0x050709)}
+
+@(private = "file")
+rows_pass :: proc(p, rgba: u64) {
 	gs.gs_write(0x00, 6) // PRIM: SPRITE
-	gs.gs_write(0x01, 0x80000000 | p * 0x050709)
+	gs.gs_write(0x01, rgba)
 	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
 	gs.gs_write(0x05, W << 4 | (32 << 4) << 16 | p << 32) // XYZ2 (W, 32)
 	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
@@ -438,6 +454,55 @@ mip_frame :: proc() {
 mip_apart :: proc() {
 	mip_setup(64 * 32)
 	for p in 1 ..= u64(PASSES) {mip_pass(p)}
+}
+
+// The mask cases: pictures under the frame (page 0) and the depth buffer
+// (page MASK_ZBP), a CLUT of 16 colours at page 300, and rows 0..31 of the
+// frame or depth buffer as a PSMT4HL or PSMT4HH texture (CLD 1, MODULATE),
+// read by alpha_rows.
+@(private = "file")
+MASK_ZBP :: 64
+
+@(private = "file")
+mask_setup :: proc(frame, zbuf, tbp, psm: u64) {
+	CBP :: 9600 // page 300
+	ZTE_ALWAYS :: 1 << 16 | 1 << 17
+	picture(0, 4, W, 256)
+	picture(MASK_ZBP * 32, 4, W, 256, 0, 3)
+	picture(CBP, 1, 16, 16, 0, 7)
+	setup(frame, zbuf, ZTE_ALWAYS, 2 | 2 << 2 | 255 << 14 | 31 << 34, tex0(tbp, 4, 8, 5) &~ (1 << 35) | psm << 20 | CBP << 37 | 1 << 61)
+}
+
+// A PSMZ24 depth buffer, its top byte read as PSMT4HL: the depth writes
+// leave the bits read alone.
+@(private = "file")
+mask_z24_setup :: proc() {mask_setup(4 << 16, MASK_ZBP | 1 << 24, MASK_ZBP * 32, PSMT4HL)}
+
+// The PSMCT32 frame's top byte read as PSMT4HL: the frame writes change
+// the bits read.
+@(private = "file")
+mask_ct32_setup :: proc() {mask_setup(4 << 16, 0x100 | ZMSK, 0, PSMT4HL)}
+
+// The frame's top byte, which FBMSK keeps, read as PSMT4HH.
+@(private = "file")
+mask_fbmsk_setup :: proc() {mask_setup(4 << 16 | 0xff000000 << 32, 0x100 | ZMSK, 0, PSMT4HH)}
+
+@(private = "file")
+mask_z24 :: proc() {
+	mask_z24_setup()
+	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
+}
+
+@(private = "file")
+mask_ct32 :: proc() {
+	mask_ct32_setup()
+	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
+}
+
+@(private = "file")
+mask_fbmsk :: proc() {
+	mask_fbmsk_setup()
+	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
 }
 
 @(private = "file")
@@ -582,6 +647,8 @@ own_alpha :: proc(psm: u64) {
 PSMT8H :: 0x1b
 @(private = "file")
 PSMT4HH :: 0x2c
+@(private = "file")
+PSMT4HL :: 0x24
 
 @(private = "file")
 own_square :: proc() {
@@ -1199,6 +1266,9 @@ snap_pages :: proc(scale: u32) {
 		{"untouched", untouched_setup, copy_rows, true, 0, 0},
 		{"mip on frame", proc() {mip_setup(100 * 32)}, mip_pass, true, N, max(u64)},
 		{"mip apart", proc() {mip_setup(64 * 32)}, mip_pass, false, 0, 0},
+		{"mask z24", mask_z24_setup, alpha_rows, true, 0, 0},
+		{"mask ct32", mask_ct32_setup, alpha_rows, true, 4 * N, 8 * N},
+		{"mask fbmsk", mask_fbmsk_setup, alpha_rows, true, 0, 0},
 	}
 	for c in cases {
 		c.setup()
