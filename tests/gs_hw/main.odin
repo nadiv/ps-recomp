@@ -22,7 +22,12 @@
 // ring overflow, hits over each other replayed in order, a hit whose source
 // is written before a draw reading past it, a hit wrapping past entry 511,
 // 17 hits in a row (one more than a dispatch replays), and a TEX0_2 hit
-// before a context 1 draw. One case checks that a state's own frame and
+// before a context 1 draw. The clut pass cases keep loads in one render
+// pass, which the GPU GS runs ahead of the pass's draws: loads of new keys
+// each drawn, loads with no draw between that build on each other (CSM2,
+// PSMT4 at 16..31 and 32..47), a load whose source a draw of the pass wrote,
+// and loads queued and hits pending at a snapshot save, a state file save
+// and a frame's end. One case checks that a state's own frame and
 // depth writes outdate its texture lookup only when they meet the
 // texture's pages. Five check which pages the GPU GS copies for a texture
 // sharing pages with the frame: one draws a sprite then samples what it
@@ -127,6 +132,12 @@ CASES := [?]Case {
 	{"clut hit wrap", clut_hit_wrap},
 	{"clut hit full", clut_hit_full},
 	{"clut hit ctx2", clut_hit_ctx2},
+	{"clut pass", clut_pass},
+	{"clut chain", clut_chain},
+	{"clut pass drawn", clut_pass_drawn},
+	{"clut pass snap", clut_pass_snap},
+	{"clut pass state", clut_pass_state},
+	{"clut pass frame", clut_pass_frame},
 }
 
 // Local memory after each case of each software round.
@@ -993,6 +1004,32 @@ snap_load :: proc() {
 	if gs.hw_on {gs.hw_snap_load(SNAP_ID)}
 }
 
+// A state file's save and load (core/state_file.odin): the GS's regions as
+// snap_save takes them and, on the GPU, hw_state_put and hw_state_get; the
+// load does what the GS snap hook does, as snap_load.
+@(private = "file")
+state_file: [dynamic]u8
+
+@(private = "file")
+state_save :: proc() {
+	clear(&snap_parts)
+	clear(&snap_saved)
+	gs.snap_regions(proc(b: []u8, _: string, _: ^runtime.Type_Info) {append(&snap_parts, b)})
+	for b in snap_parts {append(&snap_saved, slice.clone(b, context.temp_allocator))}
+	clear(&state_file)
+	if gs.hw_on {gs.hw_state_put(&state_file)}
+}
+
+@(private = "file")
+state_load :: proc() {
+	for b, i in snap_parts {copy(b, snap_saved[i])}
+	gs.tc_flush()
+	if gs.hw_on {
+		pos := 0
+		gs.hw_state_get(state_file[:], &pos)
+	}
+}
+
 // A load, a save state, a load of another source with the same key, the
 // state loaded back, then a draw with no load: it must use the CLUT the
 // state holds, not the last load's.
@@ -1208,6 +1245,99 @@ clut_hit_ctx2 :: proc() {
 	clut_band(1, b)
 	gs.gs_write(0x07, t4) // TEX0_2
 	band_draw(2)
+}
+
+// The clut pass cases keep CLUT loads inside one render pass, which the GPU
+// GS queues and runs ahead of the pass's draws (hw_close_pass).
+
+// Three loads of new keys in one pass, each drawn, then a draw with no load:
+// each draw must read the copy of the load before it in GS order, not a
+// later load's.
+@(private = "file")
+clut_pass :: proc() {
+	hit_setup(30)
+	clut_band(0, clut_tex(HA))
+	clut_band(1, clut_tex(HB))
+	clut_band(2, clut_tex(H4, true, 1))
+	clut_band(3, no_load(clut_tex(HA)))
+}
+
+// After a draw, loads with no draw between that build on each other in one
+// pass: a CT16 CSM2 row (all 256 entries), PSMT4 loads at 16..31 and 32..47,
+// then one at 16..31 from another source; a draw with no load reads all 256.
+@(private = "file")
+clut_chain :: proc() {
+	CS :: 9728 // pages 304..307: a 256-wide CT16 buffer, two rows
+	hit_setup(40)
+	picture(CS, 4, 256, 2, PSMCT16, 44)
+	gs.gs_write(0x1c, 4 | 1 << 12) // TEXCLUT: CBW 4, COU 0, COV 1
+	clut_band(0, clut_tex(HA))
+	gs.gs_write(0x06, clut_tex(CS, csm2 = true))
+	gs.gs_write(0x06, clut_tex(H4, true, 1))
+	gs.gs_write(0x06, clut_tex(H4B, true, 2))
+	gs.gs_write(0x06, clut_tex(H4B, true, 1))
+	clut_band(1, no_load(clut_tex(HA)))
+	gs.gs_write(0x1c, 4)
+}
+
+// In one pass: a load and its draw, a sprite over the next load's source
+// (page 301), that load (its source drawn earlier in the pass, so the pass
+// must end before it), and a hit on the first load.
+@(private = "file")
+clut_pass_drawn :: proc() {
+	hit_setup(45)
+	clut_band(0, clut_tex(HA))
+	gs.gs_write(0x4c, 301 | 1 << 16) // FRAME_1: page 301, 64 wide
+	gs.gs_write(0x00, 6) // PRIM: SPRITE, flat
+	gs.gs_write(0x01, 0x80402010)
+	gs.gs_write(0x05, 0) // XYZ2 (0, 0)
+	gs.gs_write(0x05, 8 << 4 | (16 << 4) << 16) // XYZ2 (8, 16)
+	gs.gs_write(0x4c, 4 << 16) // FRAME_1 back
+	clut_band(1, clut_tex(HB))
+	clut_band(2, clut_tex(HA))
+}
+
+// Loads left in an open pass at a save state: a PSMT4 load drawn, a hit on
+// it pending, a new PSMT4 load queued with no draw; the save must hold both.
+// Then that source uploaded again and loaded, the state loaded back, and a
+// draw with no load of all 256 entries. save and load are snap_save and
+// snap_load, or a state file's (state_save, state_load); salt differs per
+// case, so a restore of the CLUT state the case started from shows.
+@(private = "file")
+clut_pass_restore :: proc(save, load: proc(), salt: u32) {
+	hit_setup(salt)
+	clut_band(0, clut_tex(HB))
+	clut_band(1, clut_tex(H4B, true, 2))
+	clut_band(2, clut_tex(HA))
+	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending
+	gs.gs_write(0x06, clut_tex(H4, true, 1)) // queued behind band 2
+	save()
+	picture(H4, 1, 8, 2, 0, salt + 5)
+	gs.gs_write(0x06, clut_tex(H4, true, 1))
+	load()
+	clut_band(3, no_load(clut_tex(HA)))
+}
+
+@(private = "file")
+clut_pass_snap :: proc() {clut_pass_restore(snap_save, snap_load, 50)}
+
+@(private = "file")
+clut_pass_state :: proc() {clut_pass_restore(state_save, state_load, 70)}
+
+// Loads left in an open pass at a frame's end: a load queued behind a draw
+// and a hit pending after it, then a draw with no load in the next frame (a
+// new slot on the GPU, which starts from clut_cur alone).
+@(private = "file")
+clut_pass_frame :: proc() {
+	hit_setup(60)
+	clut_band(0, clut_tex(HA))
+	clut_band(1, clut_tex(H4B, true, 2))
+	clut_band(2, clut_tex(HB))
+	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending
+	gs.gs_write(0x06, clut_tex(H4, true, 1)) // queued behind band 2
+	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending at the end
+	gs.scanout()
+	clut_band(3, no_load(clut_tex(HA)))
 }
 
 // After a state's first primitive writes its frame and depth pages, the

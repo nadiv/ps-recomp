@@ -37,10 +37,14 @@ VERT_CAP :: 1 << 18 // vertices per slot (20 MiB)
 STATE_CAP :: 1 << 14
 @(private)
 CLUT_CAP :: 1 << 13 // CLUT copies of 512 words (16 MiB)
-CLUT_PEND :: 16 // hits a dispatch brings into clut_cur (Clut_PC: 128 bytes)
-// clut.comp hardcodes pend[16] in its push constants and 16 as its replay
-// loop bound: change them with this.
+CLUT_PEND :: 16 // hits a load brings into clut_cur (Clut_Job.pend)
+// clut.comp hardcodes pend[16] in Clut_Job's layout (JOB, 25 words) and 16 as
+// its replay loop bound: change them with this.
 #assert(CLUT_PEND == 16)
+// Queued CLUT loads per slot: one per ring copy, plus the pending-hit-only
+// loads of snapshot and state saves and hw_submit (which takes the last).
+@(private)
+JOB_CAP :: CLUT_CAP + 64
 @(private)
 UP_CAP :: 1 << 22 // transfer words per slot (16 MiB)
 @(private)
@@ -117,11 +121,17 @@ Copy_PC :: struct {
 }
 @(private)
 Clut_PC :: struct {
-	vram, cur, ring:                            vk.DeviceAddress,
+	vram, cur, ring, jobs: vk.DeviceAddress,
+	first, count:          u32, // the jobs clut.comp runs, in order
+}
+// A queued CLUT load (hw_clut_job), as clut.comp reads it.
+@(private)
+Clut_Job :: struct {
 	cpsm, cbp, cbw, cou, cov, csm2, n, base: u32,
 	out:                                        u32, // ring copy index, or max(u32): none
 	pend:                                       [CLUT_PEND]u32, // hw.clut_pend
 }
+#assert(size_of(Clut_Job) == 25 * 4)
 @(private)
 Decode_PC :: struct {
 	vram, outp, pages:                         vk.DeviceAddress, // pages: see hw_dec
@@ -150,8 +160,10 @@ Slot :: struct {
 	fence:                         vk.Fence,
 	acquire:                       vk.Semaphore,
 	verts, states, cluts, up, scan: core.Vk_Buf,
+	jobs:                          core.Vk_Buf, // Clut_Job ring
 	fsr_a, fsr_b:                  core.Vk_Buf,
 	nverts, nstates, ncluts, nup:  int,
+	njobs:                         int,
 	scan_w, scan_h:                int,
 	pres_on:                       bool, // present shows hw.pres, not scan
 }
@@ -207,6 +219,7 @@ hw: struct {
 	state_key:           [2]u64, // a ctx_key whose context gives state
 	clut_off:            u32, // the CLUT's copy in the slot's ring
 	clut_ok:             bool,
+	clut_run:            int, // the slot's first job not yet dispatched
 	// The last load while clut_ok (it left clut_off), and seq after it.
 	clut_key:            Clut_Key,
 	clut_seq:            u64,
@@ -301,6 +314,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 		s.verts = core.vk_buf_create(VERT_CAP * size_of(Hw_Vert), {.STORAGE_BUFFER}, RING)
 		s.states = core.vk_buf_create(STATE_CAP * size_of(Hw_State), {.STORAGE_BUFFER}, RING)
 		s.cluts = core.vk_buf_create(CLUT_CAP * 512 * 4, {.STORAGE_BUFFER}, RING)
+		s.jobs = core.vk_buf_create(JOB_CAP * size_of(Clut_Job), {.STORAGE_BUFFER}, RING)
 		s.up = core.vk_buf_create(UP_CAP * 4, {.STORAGE_BUFFER, .TRANSFER_SRC}, RING) // also tpack_upload's source
 		s.scan = core.vk_buf_create(scan_size, {.STORAGE_BUFFER, .TRANSFER_SRC}, {.DEVICE_LOCAL})
 		s.cmd, s.fence = core.vk_cmd_create()
@@ -410,7 +424,8 @@ hw_barrier :: proc(cmd: vk.CommandBuffer) {
 hw_begin_slot :: proc() {
 	s := &hw.slots[hw.cur]
 	core.vk_begin(s.cmd, s.fence)
-	s.nverts, s.nstates, s.ncluts, s.nup = 0, 0, 0, 0
+	s.nverts, s.nstates, s.ncluts, s.nup, s.njobs = 0, 0, 0, 0, 0
+	hw.clut_run = 0
 	hw.batch = 0
 	hw.clip = CLIP_EMPTY
 	hw.state_ok, hw.clut_ok = false, false
@@ -478,11 +493,38 @@ hw_flush_draws :: proc() {
 @(private)
 CLIP_EMPTY :: [4]i32{max(i32), max(i32), min(i32), min(i32)}
 
+// End the open pass: the CLUT loads queued in it, then its draws. The loads
+// go first, as one dispatch, so a draw reads the ring copy of the last load
+// before it in GS order even with later loads in the same pass (each load's
+// copy is its own); hw_clut ends the pass at a load whose source one of the
+// pass's draws wrote.
+@(private)
+hw_close_pass :: proc() {
+	hw_clut_run()
+	hw_flush_draws()
+	hw_end_render()
+}
+
+// Record the CLUT loads queued since the last run as one dispatch: clut.comp
+// runs them in order, each invocation on its own entry.
+@(private)
+hw_clut_run :: proc() {
+	s := &hw.slots[hw.cur]
+	if hw.clut_run == s.njobs {return}
+	assert(!hw.rendering, "gs: CLUT loads queued behind recorded draws")
+	hw_barrier(s.cmd)
+	pc := Clut_PC{hw.vram.addr, hw.clut_cur.addr, s.cluts.addr, s.jobs.addr, u32(hw.clut_run), u32(s.njobs - hw.clut_run)}
+	vk.CmdBindPipeline(s.cmd, .COMPUTE, hw.clut)
+	vk.CmdPushConstants(s.cmd, hw.comp_layout, {.COMPUTE}, 0, size_of(pc), &pc)
+	vk.CmdDispatch(s.cmd, 512 / 64, 1, 1)
+	hw.clut_run = s.njobs
+	hw.barrier_due = true
+}
+
 // Make every draw so far visible to the commands after.
 @(private)
 hw_split :: proc() {
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	hw.barrier_due = true
 	hw.dirty, hw.tex_read = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
@@ -490,8 +532,7 @@ hw_split :: proc() {
 
 @(private)
 hw_dispatch :: proc(p: vk.Pipeline, pc: ^$T, gx, gy: u32) where size_of(T) <= 128 {
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	cmd := hw.slots[hw.cur].cmd
 	hw_barrier(cmd)
 	vk.CmdBindPipeline(cmd, .COMPUTE, p)
@@ -528,7 +569,9 @@ hw_flush_upload :: proc() {
 @(private)
 hw_submit :: proc(wait, signal: vk.Semaphore) {
 	// The next slot starts from clut_cur alone: bring the hits into it.
-	if hw.clut_npend != 0 {hw_clut_dispatch(0, 0, 0, 0, 0, false, 0, 0, false)}
+	// hw_clut_dispatch leaves it a free job.
+	if hw.clut_npend != 0 {hw_clut_job(0, 0, 0, 0, 0, false, 0, 0, false)}
+	hw_close_pass()
 	s := &hw.slots[hw.cur]
 	core.vk_submit(s.cmd, s.fence, wait, signal)
 }
@@ -538,9 +581,7 @@ hw_submit :: proc(wait, signal: vk.Semaphore) {
 @(private)
 hw_overflow :: proc() {
 	hw_flush_upload()
-	hw_flush_draws()
-	hw_end_render()
-	hw_submit(0, 0)
+	hw_submit(0, 0) // it ends the pass
 	hw.cur ~= 1
 	hw_begin_slot()
 }
@@ -563,8 +604,7 @@ hw_download_layer :: proc(layer: u32, out: []u8) {
 		hw.down = core.vk_buf_create(size, {.TRANSFER_DST}, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
 	}
 	hw_flush_upload()
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	s := &hw.slots[hw.cur]
 	hw_barrier(s.cmd)
 	r := vk.BufferCopy{vk.DeviceSize(layer) * size, 0, size}
@@ -626,9 +666,9 @@ Clut_Key :: struct {
 // base..base+n of clut_cur from those pages and only a load writes
 // clut_cur, so this one would store the same words and copy the same
 // table. Every write to local memory moves page_seq (pages_write): uploads,
-// copies, a restore, and draws, which mark their frame and depth pages at
-// the first draw after a barrier; the last load's dispatch was a barrier, so
-// any draw since into its source has moved page_seq past clut_seq. clut_ok
+// copies, a restore, and draws, each primitive at its box's frame and depth
+// pages (prim_write), so any draw since into its source has moved page_seq
+// past clut_seq. clut_ok
 // clears where clut_off stops naming that copy or clut_cur changes another
 // way: a new slot (hw_begin_slot, so also an overflow) and a snapshot
 // save or restore (hw_snap_copy).
@@ -656,6 +696,9 @@ hw_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
 		hw.clut_key, hw.clut_seq = key, e.seq
 		return
 	}
+	// The load runs ahead of the open pass's draws (hw_close_pass): end the
+	// pass first if one of them drew into its source.
+	if n != 0 && pages_hit(&hw.dirty, src) {hw_split()}
 	hw_clut_dispatch(cpsm, cbp, cbw, cou, cov, csm2, n, base, true)
 	hw.clut_key, hw.clut_seq = key, hw.seq
 	if n != 0 {hw_cluts[key] = {hw.seq, hw.clut_off}}
@@ -689,16 +732,20 @@ hw_clut_pend :: proc(e: u32) -> bool {
 	return true
 }
 
-// The pending hits, then the load, into clut_cur; with keep, the whole
-// table into a new copy at clut_off as well.
+// Queue the pending hits, then the load, into clut_cur; with keep, the
+// whole table into a new copy at clut_off as well. hw_close_pass runs it.
 @(private)
 hw_clut_dispatch :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32, keep: bool) {
-	if keep && hw.slots[hw.cur].ncluts == CLUT_CAP {hw_overflow()}
 	s := &hw.slots[hw.cur]
-	pc := Clut_PC {
-		vram = hw.vram.addr,
-		cur  = hw.clut_cur.addr,
-		ring = s.cluts.addr,
+	if (keep && s.ncluts == CLUT_CAP) || s.njobs >= JOB_CAP - 1 {hw_overflow()} // one left for hw_submit
+	hw_clut_job(cpsm, cbp, cbw, cou, cov, csm2, n, base, keep)
+}
+
+@(private)
+hw_clut_job :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32, keep: bool) {
+	s := &hw.slots[hw.cur]
+	assert(s.njobs < JOB_CAP, "gs: CLUT job ring full")
+	j := Clut_Job {
 		cpsm = cpsm,
 		cbp  = cbp,
 		cbw  = cbw,
@@ -712,12 +759,13 @@ hw_clut_dispatch :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32
 	}
 	hw.clut_pend, hw.clut_npend = {}, 0
 	if keep {
-		pc.out = u32(s.ncluts)
+		j.out = u32(s.ncluts)
 		hw.clut_off = u32(s.ncluts * 512)
 		s.ncluts += 1
 		hw.clut_ok, hw.clut_exact = true, {0, 512}
 	}
-	hw_dispatch(hw.clut, &pc, 512 / 64, 1)
+	([^]Clut_Job)(s.jobs.ptr)[s.njobs] = j // one store: the ring is write-combined
+	s.njobs += 1
 }
 
 // Whether a draw of texture t reads only entries of the copy at clut_off
@@ -1062,8 +1110,7 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32) {
 	}
 	if nr == 0 {return}
 	s := &hw.slots[hw.cur]
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	hw_barrier(s.cmd)
 	r: [64]vk.BufferCopy
 	n := 0
@@ -1529,8 +1576,7 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
 		pc := Scan_PC{hw.vram.addr, s.scan.addr, hw.last.addr, hw.pres.addr, psm, fbp, fbw, dbx, dby, u32(s.scan_w), u32(s.scan_h), hw.scale, blend}
 		hw_dispatch(hw.scan, &pc, (u32(s.scan_w) + 7) / 8, (u32(s.scan_h) + 7) / 8)
 	}
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	hw_barrier(s.cmd)
 	hw.barrier_due = false
 
@@ -1754,8 +1800,7 @@ hw_state_put :: proc(d: ^[dynamic]u8) {
 	// As a snapshot save: clut_cur with the hits in it.
 	if hw.clut_npend != 0 {hw_clut_dispatch(0, 0, 0, 0, 0, false, 0, 0, false)}
 	hw.clut_pend, hw.clut_npend = {}, 0
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	s := &hw.slots[hw.cur]
 	hw_barrier(s.cmd)
 	vsize, csize := vk.DeviceSize(VRAM_WORDS * 4), vk.DeviceSize(hw.clut_cur.size)

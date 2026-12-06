@@ -558,8 +558,7 @@ tpack_decode :: proc(data: []u8) -> (px: []u32, w, h: u32, ok: bool) {
 @(private)
 tpack_upload :: proc(off: u32, words: []u32) {
 	hw_flush_upload()
-	hw_flush_draws()
-	hw_end_render()
+	hw_close_pass()
 	done := 0
 	for done < len(words) {
 		s := &hw.slots[hw.cur]
