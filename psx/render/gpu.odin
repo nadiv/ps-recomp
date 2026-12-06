@@ -458,6 +458,11 @@ Raster :: struct {
 	band, bands: i32,
 	lo, hi:      [2]i32,
 	tm:          Texel_Map,
+	// While tri_span draws a row under a mask: the row's pixels the mask's
+	// shape holds (mask_row), so plot need not test each against it.
+	mask_row:    bool,
+	mask_lo:     i32,
+	mask_hi:     i32,
 }
 
 BAND_SHIFT :: 3
@@ -1029,8 +1034,11 @@ plot :: #force_inline proc($P: typeid, $F: Plot_Flags, ra: ^Raster, m: ^Prim_Mod
 	// Where the pixel samples the scene, as packets hold positions.
 	px := f32(x) * t.unit - f32(e.st.off_x)
 	py := f32(y) * t.unit - f32(e.st.off_y)
-	if e.portal != nil && !mask_lets(e.portal, px + 0.5 * t.unit, py + 0.5 * t.unit) {
-		return
+	if p := e.portal; p != nil {
+		lets := (ra.mask_lo <= x && x <= ra.mask_hi) == p.inside if ra.mask_row else mask_lets(p, px + 0.5 * t.unit, py + 0.5 * t.unit)
+		if !lets {
+			return
+		}
 	}
 	// The depth the depth buffer tests (depth_buffer.odin), 0 for none.
 	when P == u32 {
@@ -1598,8 +1606,20 @@ tri_span :: proc($P: typeid, $PERSP: bool, $F: Plot_Flags, ra: ^Raster, m: ^Prim
 	if read.ok {
 		su, sv = read.u, read.tv
 	}
+	// A mask's test is one per row here rather than one per pixel.
+	if p := ra.e.portal; p != nil {
+		ra.mask_lo, ra.mask_hi = mask_row(p, ra.t, ra.e, sp.y, sp.x, sp.x_end)
+		ra.mask_row = true
+	}
+	defer ra.mask_row = false
+	// A 16-bit target reads a pixel's depth for see-through alone, so the
+	// divide is left out without it.
+	depth := P == u32 || ra.e.see_active
 	for x := sp.x; x <= sp.x_end; x += 1 {
-		z := sp.iz > 0 ? 1 / sp.iz : 0
+		z: f32
+		if depth && sp.iz > 0 {
+			z = 1 / sp.iz
+		}
 		tu, tv := i32(sp.u.q), i32(sp.v.q)
 		sm: Smooth
 		smp: ^Smooth
