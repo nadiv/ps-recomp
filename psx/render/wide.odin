@@ -210,9 +210,18 @@ wide_polygon_draw :: proc(w: ^Plot_Env, st: ^Draw_State, m: ^Prim_Mode, vs: []Ve
 }
 
 // Columns a frame buffer drawn over itself may be off its own place: a blur or
-// a haze moves it a few pixels.
+// a haze moves it a few pixels, BOF4's encounter swirl up to 26 at its corners
+// by its last step (the angle grows each step), so a wide one is not dropped
+// from the margins half way through.
 @(private = "file")
-FEEDBACK_SLACK :: 4
+FEEDBACK_SLACK :: 32
+
+// Columns a feedback quad's side may lie off the console's edge to count as
+// at it. Kept tight: a quad away from the edge (a see-through shape's piece)
+// must not get a strip across the margin. A mesh turning about the centre,
+// the swirl, always has one corner of each side out past the edge.
+@(private = "file")
+FEEDBACK_EDGE :: 4
 
 // Whether quad vs lays a frame buffer over itself, as a game does to blur or
 // haze its last picture. Read from VRAM it can only cover the console's
@@ -231,9 +240,82 @@ wide_feedback :: proc(m: ^Prim_Mode, st: ^Draw_State, vs: []Vertex) -> bool {
 	return true
 }
 
+// Vertex v moved dx columns and dy rows.
+@(private = "file")
+wide_nudge :: #force_inline proc(v: Vertex, dx, dy: i32) -> Vertex {
+	w := v
+	w.x += dx
+	w.y += dy
+	w.sx += dx * gte.SUB_PIXEL
+	w.sy += dy * gte.SUB_PIXEL
+	return w
+}
+
+// Corner q of a quad's side p to q, shift columns on in the wide picture and
+// run columns further along the side: the side's own line continued, where it
+// is and what it reads. A turned mesh's sides lean, and a corner moved
+// straight across would shear what the quad reads; a quad that copies the
+// buffer onto itself reads its own place along any side.
+@(private = "file")
+wide_along :: proc(p, q: Vertex, shift, run: i32) -> Vertex {
+	dx := q.x - p.x
+	if abs(dx) < 8 {
+		// Too upright to follow: straight across.
+		r := wide_nudge(q, shift + run, 0)
+		r.u += run
+		return r
+	}
+	r := wide_nudge(q, shift + run, run * (q.y - p.y) / dx)
+	r.u += run * (q.u - p.u) / dx
+	r.v += run * (q.v - p.v) / dx
+	return r
+}
+
+// A quad's top side p to q, reading the buffer's first row, or its bottom
+// side, reading its last, lies off the drawing area's edge when the mesh
+// turns, and the quad leaves the strip between them undrawn: it keeps a
+// picture from long before, a line of the field along the swirl's bottom. The
+// strip is drawn as the side's own row, repeated out to the edge.
+@(private = "file")
+wide_strip :: proc(w: ^Plot_Env, m: ^Prim_Mode, p, q: Vertex, bottom: bool) {
+	st := &w.st
+	edge := bottom ? st.y2 : st.y1
+	last := st.y2 - st.y1
+	to := edge
+	vs := [2]Vertex{p, q}
+	for i in 0 ..< 2 {
+		v := vs[i]
+		if (bottom ? last - v.v : v.v) > FEEDBACK_EDGE || abs(v.v - (v.y - st.y1)) > FEEDBACK_SLACK {
+			return
+		}
+		to = bottom ? max(to, v.y) : min(to, v.y)
+	}
+	if (bottom ? min(p.y, q.y) >= edge : max(p.y, q.y) <= edge) {
+		return
+	}
+	// A row past the edge: the area cuts it.
+	to += bottom ? 1 : -1
+	p2, q2 := wide_nudge(p, 0, to - p.y), wide_nudge(q, 0, to - q.y)
+	if bottom {
+		draw_triangle(&wide.t, w, m, p, q, p2)
+		draw_triangle(&wide.t, w, m, q, p2, q2)
+	} else {
+		draw_triangle(&wide.t, w, m, p2, q2, p)
+		draw_triangle(&wide.t, w, m, q2, p, q)
+	}
+}
+
+// Whether two vertices lie at one place.
+@(private = "file")
+wide_same :: #force_inline proc(a, b: Vertex) -> bool {
+	return a.x == b.x && a.y == b.y
+}
+
 // wide_polygon for a wide_feedback quad (corners top left, top right, bottom
 // left, bottom right) under wide state w: itself, and beside whichever of its
-// sides lies at the console's edge, a quad out to the wide picture's.
+// sides lies at the console's edge, a quad out to the wide picture's. A
+// triangle (the GTE's fourth corner repeats the third) has no sides to follow,
+// and its corners are swept straight across.
 @(private = "file")
 wide_feed :: proc(w: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex) {
 	n := wide.margin
@@ -244,27 +326,90 @@ wide_feed :: proc(w: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex) {
 	defer raster_sync()
 	off := w.st.off_x - n
 	page := w.st.tex_x
-	quad :: proc(w: ^Plot_Env, m: ^Prim_Mode, a, b, c, d: Vertex) {
+	real := !(wide_same(vs[0], vs[1]) || wide_same(vs[2], vs[3]) || wide_same(vs[0], vs[2]) || wide_same(vs[1], vs[3]))
+	quad :: proc(w: ^Plot_Env, m: ^Prim_Mode, a, b, c, d: Vertex, strips: bool) {
 		draw_triangle(&wide.t, w, m, a, b, c)
 		draw_triangle(&wide.t, w, m, b, c, d)
+		if strips {
+			wide_strip(w, m, a, b, false)
+			wide_strip(w, m, c, d, true)
+		}
 	}
 	// A column of VRAM is n further right in the wide buffers.
 	w.st.tex_x = page + n
-	quad(w, &wm, wide_vertex(vs[0], n), wide_vertex(vs[1], n), wide_vertex(vs[2], n), wide_vertex(vs[3], n))
-	if max(vs[1].x, vs[3].x) - off >= WIDE_COLS - FEEDBACK_SLACK {
-		// Out to the far edge, as far as the page's 256 columns reach.
-		d := min(n + WIDE_COLS - (vs[1].x - off), 255 - max(vs[1].u, vs[3].u))
-		b, e := wide_vertex(vs[1], n + d), wide_vertex(vs[3], n + d)
-		b.u, e.u = b.u + d, e.u + d
-		quad(w, &wm, wide_vertex(vs[1], n), b, wide_vertex(vs[3], n), e)
+	quad(w, &wm, wide_vertex(vs[0], n), wide_vertex(vs[1], n), wide_vertex(vs[2], n), wide_vertex(vs[3], n), real)
+	right := max(vs[1].x, vs[3].x) - off >= WIDE_COLS - FEEDBACK_EDGE
+	left := min(vs[0].x, vs[2].x) - off <= FEEDBACK_EDGE
+	if !real {
+		if right {
+			// Out to the far edge. A page's 256 columns end 255 - u past the
+			// quad, short of the margin for one that already reads far along
+			// its page: the page then moves right in whole 64-column steps, as
+			// far as the lowest u allows, and u back by the same, so the
+			// texels read stay the same ones.
+			reach := n + WIDE_COLS - (vs[1].x - off)
+			top, low := max(vs[1].u, vs[3].u), min(vs[1].u, vs[3].u)
+			slide := min((max(top + reach - 255, 0) + 63) / 64 * 64, low / 64 * 64)
+			d := min(reach, 255 - top + slide)
+			w.st.tex_x = page + n + slide
+			a, c := wide_vertex(vs[1], n), wide_vertex(vs[3], n)
+			a.u, c.u = a.u - slide, c.u - slide
+			b, e := wide_vertex(vs[1], n + d), wide_vertex(vs[3], n + d)
+			b.u, e.u = b.u + d - slide, e.u + d - slide
+			quad(w, &wm, a, b, c, e, false)
+		}
+		if left {
+			// A texture coordinate cannot go below 0: the page stays, and the
+			// side moved out reads n columns less than the side it meets.
+			w.st.tex_x = page
+			b, e := wide_vertex(vs[0], n), wide_vertex(vs[2], n)
+			b.u, e.u = b.u + n, e.u + n
+			quad(w, &wm, wide_vertex(vs[0], 0), b, wide_vertex(vs[2], 0), e, false)
+		}
+		return
 	}
-	if min(vs[0].x, vs[2].x) - off <= FEEDBACK_SLACK {
-		// A texture coordinate cannot go below 0: the page stays, and the
-		// side moved out reads n columns less than the side it meets.
-		w.st.tex_x = page
-		b, e := wide_vertex(vs[0], n), wide_vertex(vs[2], n)
-		b.u, e.u = b.u + n, e.u + n
-		quad(w, &wm, wide_vertex(vs[0], 0), b, wide_vertex(vs[2], 0), e)
+	if right {
+		// Out to the far edge from the corner of the two that is the shorter of
+		// it (the sides lean: the swirl's by 36 columns at the last step): the
+		// quad runs on along its top and bottom sides, the other corner goes
+		// past the edge, and the drawing area cuts it. A page's 256 columns end
+		// 255 - u past the quad, short of the margin for one that already reads
+		// far along its page (the swirl's, up to u 191): the page then moves
+		// right in whole 64-column steps, as far as the lowest u allows, and u
+		// back by the same, so the texels read stay the same ones. The texels
+		// end with the wide buffer: what is left of the distance is stretched
+		// over them.
+		reach := n + WIDE_COLS - (min(vs[1].x, vs[3].x) - off) + 2
+		if reach > 0 {
+			b, e := wide_along(vs[0], vs[1], n, reach), wide_along(vs[2], vs[3], n, reach)
+			low := min(vs[1].u, vs[3].u)
+			slide := min((max(max(b.u, e.u) - 255, 0) + 63) / 64 * 64, low / 64 * 64)
+			tex_x := page + n + slide
+			w.st.tex_x = tex_x
+			umax := min(255, WIDE_COLS + 2 * n - 1 - tex_x)
+			a, c := wide_vertex(vs[1], n), wide_vertex(vs[3], n)
+			a.u, c.u = a.u - slide, c.u - slide
+			b.u, e.u = clamp(b.u - slide, 0, umax), clamp(e.u - slide, 0, umax)
+			b.v, e.v = clamp(b.v, 0, 255), clamp(e.v, 0, 255)
+			quad(w, &wm, a, b, c, e, true)
+		}
+	}
+	if left {
+		// The same out to the left edge: a texture coordinate cannot go below
+		// 0, so the page moves left by as much as the far corners need (and the
+		// wide buffer has), u forward by the same.
+		reach := n + max(vs[0].x, vs[2].x) - off + 2
+		if reach > 0 {
+			b, e := wide_along(vs[1], vs[0], n, -reach), wide_along(vs[3], vs[2], n, -reach)
+			top := max(max(vs[0].u, vs[2].u), max(b.u, e.u))
+			slide := clamp(-min(b.u, e.u), 0, max(min(page + n, 255 - top), 0))
+			w.st.tex_x = page + n - slide
+			a, c := wide_vertex(vs[0], n), wide_vertex(vs[2], n)
+			a.u, c.u = a.u + slide, c.u + slide
+			b.u, e.u = clamp(b.u + slide, 0, 255), clamp(e.u + slide, 0, 255)
+			b.v, e.v = clamp(b.v, 0, 255), clamp(e.v, 0, 255)
+			quad(w, &wm, b, a, e, c, true)
+		}
 	}
 }
 
