@@ -65,6 +65,10 @@ Touch_Control :: struct {
 	icon:   u8,
 	glyph:  Touch_Glyph,
 	label:  string, // kept as given: a constant
+	// Shown faded, holding nothing: the screen has no use for it, but it
+	// keeps its place. A finger on it is spent, or on a layout that taps
+	// (tap_bits) left to the picture.
+	dim:    bool,
 }
 
 // What moves: nothing, a stick that appears where a finger on the left of the
@@ -77,6 +81,15 @@ Touch_Move :: enum u8 {
 
 Touch_Layout :: struct {
 	move:     Touch_Move,
+	// The stick or the cross stays at one place, its centre `move_at` in from
+	// the bottom left corner and `move_r` its reach, in the screen's short
+	// side: a finger put down near it steers from its middle, wherever it
+	// lands. Both draw the same ring, so the thumb's place never changes;
+	// with move_dim it shows faded and steers nothing.
+	move_fixed: bool,
+	move_dim:   bool,
+	move_at:    [2]f32,
+	move_r:     f32,
 	// The buttons a tap on the picture presses; with 0 the tap is the game's
 	// (tap_take).
 	tap_bits: u16,
@@ -92,6 +105,45 @@ Touch_Layout :: struct {
 
 // A touch screen's controls are shown and take its fingers.
 touch_ui: bool
+
+// The colours of the port's buttons, as red, green, blue, opacity: a port
+// dresses them as its game's own windows (touch_theme_set).
+Touch_Theme :: struct {
+	// A button's face, from its top to its bottom, the line round it and the
+	// band just inside that; then the same while a finger holds it.
+	body, body_low, edge, rim:                     [4]f32,
+	held_body, held_body_low, held_edge, held_rim: [4]f32,
+	// Words and signs, and the shadow under them.
+	ink, ink_drop:                                 [4]f32,
+	// A pill's face and words: the shoulders, drawn as a window's tab.
+	tab, tab_ink:                                  [4]f32,
+	// How much of its opacity a dim control keeps.
+	dim:                                           f32,
+}
+
+// Dark wood in a gold ring over a soft shadow, as a phone game draws its own.
+TOUCH_THEME_WOOD :: Touch_Theme {
+	body          = {0.13, 0.09, 0.06, 0.62},
+	body_low      = {0.13, 0.09, 0.06, 0.62},
+	rim           = {0.90, 0.75, 0.45, 0.90},
+	held_body     = {0.55, 0.40, 0.20, 0.85},
+	held_body_low = {0.55, 0.40, 0.20, 0.85},
+	held_rim      = {1.00, 0.92, 0.70, 1.00},
+	ink           = {1.00, 0.95, 0.82, 0.96},
+	ink_drop      = {0, 0, 0, 0.60},
+	tab           = {0.13, 0.09, 0.06, 0.62},
+	tab_ink       = {1.00, 0.95, 0.82, 0.96},
+	dim           = 0.4,
+}
+
+@(private)
+touch_theme := TOUCH_THEME_WOOD
+
+// Dress the port's buttons in `t`; they are drawn again.
+touch_theme_set :: proc(t: Touch_Theme) {
+	touch_theme = t
+	pad_art_destroy()
+}
 
 @(private)
 touch_custom: struct {

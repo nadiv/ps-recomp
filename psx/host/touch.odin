@@ -52,6 +52,11 @@ SWIPE_QUEUE :: 8
 // How far outside a button of the port's a finger still takes it, of the
 // short side.
 BUTTON_SLACK :: 0.025
+// How far from a fixed stick or cross's middle a finger takes it, in its
+// reach: a thumb need not find the ring exactly.
+FIXED_ZONE :: 1.6
+// How far a fixed stick's knob travels, in its reach.
+FIXED_TRAVEL :: 0.6
 
 Finger_Kind :: enum u8 {
 	Down,
@@ -91,6 +96,8 @@ Touch_Finger :: struct {
 	stick_side: bool,
 	stick:      bool,
 	tilt:       [2]f32,
+	// The stick is the layout's fixed one: its middle stays put.
+	fixed:      bool,
 	// Put down off the pad, on the picture: where and when, where it was last,
 	// and whether it has moved far enough to be a drag.
 	screen:   bool,
@@ -339,7 +346,7 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 			f.dpad = pad_on_dpad(l, x, y)
 			f.bits = f.dpad ? pad_dpad_bits(l, x, y) : pad_button_bits(l, x, y)
 		}
-		if !f.dpad && !f.button && f.bits == 0 {
+		if !f.dpad && !f.button && !f.stick && f.bits == 0 {
 			f.screen, f.start, f.last, f.at = true, {x, y}, {x, y}, e.ms
 			return
 		}
@@ -357,8 +364,12 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event) {
 				touch_drag(l, f, {x, y})
 				return
 			}
+			if f.stick {
+				stick_lean(l, f, {x, y})
+				return
+			}
 			if f.dpad {
-				f.bits = pad_dpad_bits(l, x, y)
+				f.bits = pad_dpad_bits(dpad_of(l), x, y)
 			} else if !f.button {
 				// The console's pad lets a thumb roll across its buttons.
 				f.bits = pad_button_bits(l, x, y)
@@ -383,9 +394,28 @@ custom_down :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
 	layout := &touch_custom.layout
 	if i, ok := custom_hit(l, p); ok {
 		c := layout.controls[i]
+		if c.dim {
+			dim_down(f)
+			return
+		}
 		f.button, f.bits, f.action = true, c.bits, c.action
 		if c.action != 0 {
 			touch_custom.action = c.action
+		}
+		return
+	}
+	if centre, r, ok := move_place(l); ok {
+		if layout.move == .None || linalg.length(p - centre) > FIXED_ZONE * r {
+			return
+		}
+		if layout.move_dim {
+			dim_down(f)
+		} else if layout.move == .Cross {
+			f.dpad = true
+			f.bits = pad_dpad_bits(dpad_of(l), p.x, p.y)
+		} else {
+			f.stick, f.fixed, f.dragging, f.start = true, true, true, centre
+			stick_lean(l, f, p)
 		}
 		return
 	}
@@ -395,6 +425,35 @@ custom_down :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
 		return
 	}
 	f.stick_side = layout.move == .Stick && p.x < STICK_SIDE * l.w
+}
+
+// A finger on a control with nothing to do: spent, or on a layout that
+// taps, left to the picture underneath.
+@(private)
+dim_down :: proc(f: ^Touch_Finger) {
+	f.button = touch_custom.layout.tap_bits == 0
+}
+
+// The layout's fixed stick or cross: its middle and reach, in surface pixels.
+@(private)
+move_place :: proc(l: Pad_Layout) -> (centre: [2]f32, r: f32, ok: bool) {
+	m := &touch_custom.layout
+	if !touch_custom.on || !m.move_fixed {
+		return
+	}
+	u := min(l.w, l.h)
+	return {m.move_at.x * u, l.h - m.move_at.y * u}, m.move_r * u, true
+}
+
+// The pad layout a cross's finger is read on: the fixed cross's place when
+// the layout has one.
+@(private)
+dpad_of :: proc(l: Pad_Layout) -> Pad_Layout {
+	out := l
+	if centre, r, ok := move_place(l); ok {
+		out.dx, out.dy, out.dr = centre.x, centre.y, r
+	}
+	return out
 }
 
 // The centre and half size of a control of the port's, in surface pixels;
@@ -522,21 +581,34 @@ touch_drag :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
 		return
 	}
 	if f.stick {
-		taps.stopped = true
-		reach := STICK_REACH * u
-		v := p - f.start
-		if n := linalg.length(v); n > reach {
-			v *= reach / n
-			f.start = p - v
-		}
-		f.last = p
-		lean := linalg.length(v) / reach
-		tilt := clamp((lean - STICK_DEAD) / (STICK_FULL - STICK_DEAD), 0, 1)
-		f.tilt = tilt == 0 ? {} : v / reach * (tilt / lean)
+		stick_lean(l, f, p)
 		return
 	}
 	mouse_drag_add((p - f.last) / l.w * DRAG_WIDTH_PX)
 	f.last = p
+}
+
+// A stick's finger at `p`: where the stick leans. A floating stick's middle
+// follows a finger that outruns its reach; a fixed one's stays.
+@(private)
+stick_lean :: proc(l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) {
+	taps.stopped = true
+	reach := STICK_REACH * min(l.w, l.h)
+	if _, r, ok := move_place(l); ok && f.fixed {
+		// The knob stays on the ring.
+		reach = FIXED_TRAVEL * r
+	}
+	v := p - f.start
+	if n := linalg.length(v); n > reach {
+		v *= reach / n
+		if !f.fixed {
+			f.start = p - v
+		}
+	}
+	f.last = f.start + v
+	lean := linalg.length(v) / reach
+	tilt := clamp((lean - STICK_DEAD) / (STICK_FULL - STICK_DEAD), 0, 1)
+	f.tilt = tilt == 0 ? {} : v / reach * (tilt / lean)
 }
 
 // The stick of the port's layout: x right and y down, as host.sticks.
