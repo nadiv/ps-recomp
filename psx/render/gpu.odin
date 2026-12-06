@@ -2251,6 +2251,13 @@ exec_polygon :: proc(words: []u32) {
 		}
 	}
 	e := plot_env()
+	if packet_margin {
+		// Only the wide picture's margins take it (packet_margin).
+		if wide_takes(&e.st) {
+			wide_polygon(&e, &m, vs[:verts], shape.kind == .World ? shape.fan[:shape.n] : nil, true)
+		}
+		return
+	}
 	for &t in drawn_targets() {
 		if shape.kind == .World {
 			// A fan over a convex polygon: its triangles cover distinct
