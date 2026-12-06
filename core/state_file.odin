@@ -100,6 +100,18 @@ state_tmp: [dynamic]u8
 @(private = "file")
 state_cross: bool
 
+// A check that an encoded region's value in a state file must pass before
+// a load puts anything in place (state_check): given the region as the
+// file holds it, decoded into temp memory, why the file cannot load here,
+// or "". The IOP's open disc files must reopen in this process, for one.
+State_Check :: struct {
+	region: rawptr,
+	check:  proc(p: rawptr) -> string,
+}
+
+// Appended after the region's snap_add, on the host allocator.
+state_checks: [dynamic]State_Check
+
 when !FLAT {
 	// Set by a native console that loads a FLAT build's state file. check:
 	// why the state just put in place cannot go on here ("" when it can),
@@ -682,9 +694,10 @@ state_plain_xlate :: proc(parts: ^State_Parts, r: State_Record, j: int, dst: []u
 }
 
 // Encoded region j from record c, whose layout changed, through g (dry:
-// only check it, listing the fields added and dropped in parts.notes).
+// only check it, listing the fields added and dropped in parts.notes),
+// into the region or, when into is set, into that copy of it.
 @(private = "file")
-state_codec_xlate :: proc(parts: ^State_Parts, c: State_Record, j: int, g: ^Codec_Get) -> string {
+state_codec_xlate :: proc(parts: ^State_Parts, c: State_Record, j: int, g: ^Codec_Get, into: rawptr = nil) -> string {
 	d, ok := state_desc_of(parts, c.name)
 	if !ok {return fmt.tprintf("%s: its layout changed", c.name)}
 	if d.mode != region_mode(j) {return fmt.tprintf("%s: its snap tag changed", c.name)}
@@ -697,9 +710,30 @@ state_codec_xlate :: proc(parts: ^State_Parts, c: State_Record, j: int, g: ^Code
 		xlate_list(&x, 0, snap_region_info[j].ti, d.mode == .Own, "")
 	}
 	g.src, g.pos = c.b, 0
-	dst := rawptr(nil) if g.dry else rawptr(raw_data(snap_regions[j]))
+	dst := rawptr(nil) if g.dry else (into if into != nil else rawptr(raw_data(snap_regions[j])))
 	if !xlate(&x, g, 0, dst, snap_region_info[j].ti, d.mode, "") {return x.why}
 	if g.pos != len(c.b) {return fmt.tprintf("%s: its record does not decode", c.name)}
+	return ""
+}
+
+// Encoded region j from record c through each of its state_checks, decoded
+// (or translated) into a copy in temp memory: why the file cannot load, or "".
+@(private = "file")
+state_region_check :: proc(parts: ^State_Parts, c: State_Record, j: int) -> string {
+	for k in state_checks {
+		if k.region != raw_data(snap_regions[j]) {continue}
+		context.allocator = context.temp_allocator
+		tmp := make([]u8, len(snap_regions[j]))
+		g := Codec_Get {
+			src = c.b,
+		}
+		if c.hash != region_hash(j) {
+			if why := state_codec_xlate(parts, c, j, &g, raw_data(tmp)); why != "" {return why}
+		} else if !codec_get(&g, raw_data(tmp), snap_region_info[j].ti, region_mode(j)) {
+			return fmt.tprintf("%s: its record does not decode", c.name)
+		}
+		if why := k.check(raw_data(tmp)); why != "" {return why}
+	}
 	return ""
 }
 
@@ -724,11 +758,13 @@ state_check_pointers :: proc(parts: ^State_Parts) -> string {
 		if c, ok := take_record(codec, &cpos); ok && c.name == info.name {
 			if c.hash != region_hash(j) {
 				if why := state_codec_xlate(parts, c, j, &g); why != "" {return why}
+				if why := state_region_check(parts, c, j); why != "" {return why}
 				continue
 			}
 			g.src, g.pos = c.b, 0
 			ok = codec_get(&g, nil, info.ti, region_mode(j)) && g.pos == len(c.b)
 			if !ok {return fmt.tprintf("%s: its record does not decode", c.name)}
+			if why := state_region_check(parts, c, j); why != "" {return why}
 			continue
 		}
 		cpos = at

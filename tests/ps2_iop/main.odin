@@ -280,6 +280,7 @@ game :: proc(_: rawptr) {
 	test_cdvdman()
 	test_cdvd_search_server()
 	test_fileio_getstat()
+	test_state_disc()
 	test_cd_type()
 	test_sdrdrv()
 	test_sdr_thread()
@@ -300,6 +301,7 @@ game :: proc(_: rawptr) {
 	test_card_dirty()
 	test_mc2()
 	test_mc_get_info_reboot()
+	test_mc_side()
 	test_sd_mmix()
 	test_fmod_stream_sample()
 	test_sd_mvol() // last: it leaves the master volumes off unity
@@ -310,13 +312,15 @@ game :: proc(_: rawptr) {
 }
 
 main :: proc() {
-	core.snap_init(1 << 22) // room for the card tests' blocks
+	core.snap_init(1 << 23) // room for the card tests' blocks and a state file's load
 	iop.sif_snap()
 	iop.spu_snap()
 	iop.mcraw_snap()
+	iop.mcserv_snap()
 	mem.mem_init()
 	iop.sif_init()
 	context.allocator = core.emu_allocator()
+	iop.mcserv_init() // the cards on the emulator heap
 	when core.FLAT {
 		game(nil)
 	} else {
@@ -8222,6 +8226,158 @@ test_mc_get_info_reboot :: proc() {
 	check(info(0) == -1 && info(0) == 0 && info(1) == -1 && mem.rd32(OUT) == 2, "mc getinfo: new card once per port, then the same card")
 	send_pkt(iop.SIF_CMD_RESET, 0, 0, 0) // an empty path at +24
 	check(info(0) == -1 && info(0) == 0 && info(1) == -1, "mc getinfo: an IOP reset makes each card new again")
+}
+
+sd_loaded, mcs_loaded, mcs_back: bool // not emulated state
+sd_snap, mcs_snap: core.Snapshot
+
+// A state file names an open disc file under disc_dir by its path: with the
+// host files closed, as in a new process, a read reopens the path for the
+// same bytes. A load whose file cannot reopen is refused before anything is
+// put in place; a read of a file gone reads 0 (and says so once); the file
+// back, the fd reads on where it was.
+test_state_disc :: proc() {
+	REPLY :: 0x00100800
+	DST :: 0x00101000
+	MARK :: 0x00100c00
+	dir, err := os.make_directory_temp("", "ps_iop_state_disc_*", context.allocator)
+	if err != nil {
+		check(false, "state disc: no temp directory")
+		return
+	}
+	defer os.remove_all(dir)
+	saved := iop.disc_dir
+	defer iop.disc_dir = saved
+	iop.disc_dir = dir
+	defer iop.disc_host_close() // before the directory is removed
+	iop.disc_image_close()
+	data: [4096]u8
+	for &b, i in data {b = u8(i * 7 + 3)}
+	file := fmt.tprintf("%s/A.BIN", dir)
+	gone := fmt.tprintf("%s/A.OLD", dir)
+	state := fmt.tprintf("%s/s.state", dir)
+	_ = os.write_entire_file(file, data[:])
+	iop.fileio_reset()
+	fio := iop.sif.servers[0x80000001]
+	init: [8]u8
+	(^u32)(&init[0])^ = REPLY
+	check(fio(255, init[:], 8), "state disc: fileio init answers")
+	open: [0x420]u8
+	(^u32)(&open[12])^ = 1 // O_RDONLY in the IOP's ioman
+	copy(open[0x14:], `cdrom0:\A.BIN;1`)
+	check(fio(0, open[:], 0x420), "state disc: open answers")
+	fd := mem.rd32(REPLY + 0x10)
+	read :: proc(fio: iop.Rpc_Server, fd, n: u32) -> i32 {
+		b: [0x20]u8
+		w := ([^]u32)(raw_data(b[:]))
+		w[3], w[4], w[5] = fd, DST, n
+		check(fio(2, b[:], 0x20), "state disc: read answers")
+		return i32(mem.rd32(REPLY + 0x10))
+	}
+	check(i32(fd) >= 0 && read(fio, fd, 16) == 16 && slice.equal(mem.ram_slice(DST, 16), data[:16]), "state disc: the file opens and reads")
+	iop.disc_host_close()
+	check(read(fio, fd, 16) == 16 && slice.equal(mem.ram_slice(DST, 16), data[16:32]), "state disc: the host file closed, a read reopens the path, the same bytes")
+
+	mem.wr32(MARK, 1)
+	core.snap_op, core.state_path = .State_Save, state
+	core.snap_yield()
+	check(!sd_loaded, "state disc: the load with the file gone is refused")
+	check(os.exists(state), "state disc: the state file written")
+	mem.wr32(MARK, 2)
+	check(os.rename(file, gone) == nil, "state disc: the file moved away")
+	iop.disc_host_close()
+	if !sd_loaded {
+		sd_loaded = true
+		core.snap_op, core.state_path = .State_Load, state
+		core.snap_yield()
+	}
+	check(mem.rd32(MARK) == 2, "state disc: a refused load leaves the state as it was")
+	check(read(fio, fd, 16) == 0 && read(fio, fd, 16) == 0, "state disc: a read of the file gone reads 0")
+	check(os.rename(gone, file) == nil, "state disc: the file back")
+	check(read(fio, fd, 16) == 16 && slice.equal(mem.ram_slice(DST, 16), data[32:48]), "state disc: the file back, the fd reads on from where it was")
+	cl: [0x20]u8
+	(^u32)(&cl[12])^ = fd
+	check(fio(1, cl[:], 0x20) && i32(mem.rd32(REPLY + 0x10)) == 0, "state disc: the fd closes")
+	iop.fileio_reset()
+	drop_replies()
+}
+
+// mcserv over a temp mc_root: after a save state whose card differs from
+// the host directory's, guest writes go to memcard0.state-<vblank> and the
+// directory keeps its bytes; after a save state whose card is the
+// directory's, writes go to the directory again.
+test_mc_side :: proc() {
+	SRC :: 0x00110000
+	dir, err := os.make_directory_temp("", "ps_iop_mc_side_*", context.allocator)
+	if err != nil {
+		check(false, "mc side: no temp directory")
+		return
+	}
+	defer os.remove_all(dir)
+	root := iop.mc_root
+	defer iop.mc_root = root
+	iop.mc_root = dir
+	host := fmt.tprintf("%s/memcard0", dir)
+	host_a := fmt.tprintf("%s/SAVE/A", host)
+	mc :: proc(fno: u32, w: []u32, name := "") -> i32 {
+		buf: [0x420]u8
+		ww := ([^]u32)(raw_data(buf[:]))
+		for v, i in w {ww[i] = v}
+		if name != "" {copy(buf[0x14:], name)}
+		check(iop.sif.servers[0x80000400](fno, buf[:], 0x420), "mc side: served")
+		return i32(ww[0])
+	}
+	// Opens /SAVE/A on port 0 (made if new), writes s at its start, closes.
+	put :: proc(s: string) -> bool {
+		h := mc(2, {0, 0, iop.MC_CREAT | iop.MC_RDWR}, "/SAVE/A")
+		if h < 0 {return false}
+		copy(mem.ram_slice(SRC, u32(len(s))), s)
+		n := mc(6, {u32(h), 0, 0, u32(len(s)), 0, 0, SRC})
+		return n == i32(len(s)) && mc(3, {u32(h)}) == iop.MC_OK
+	}
+	text :: proc(path: string) -> string {
+		b, _ := os.read_entire_file(path, context.temp_allocator)
+		return string(b)
+	}
+	// The side copies of port 0 in dir.
+	sides :: proc(dir: string) -> (names: [dynamic]string) {
+		names = make([dynamic]string, context.temp_allocator)
+		infos, _ := core.read_dir(dir, context.temp_allocator)
+		for fi in infos {if strings.has_prefix(fi.name, "memcard0.state-") {append(&names, fi.fullpath)}}
+		return
+	}
+	check(mc(2, {0, 0, iop.MC_CREATE_DIR}, "/SAVE") == iop.MC_OK && put("AAAA"), "mc side: /SAVE/A made")
+	check(text(host_a) == "AAAA", "mc side: the write reaches the host directory")
+
+	mcs_snap.id = 0
+	core.snap_op, core.snap_target = .Save, &mcs_snap
+	core.snap_yield()
+	if !mcs_loaded {
+		check(put("BBBB") && text(host_a) == "BBBB", "mc side: written after the save, on the host")
+		mcs_loaded = true
+		core.snap_op, core.snap_target = .Load, &mcs_snap
+		core.snap_yield()
+	}
+	before, _ := core.read_dir(host, context.temp_allocator)
+	check(put("CCCC"), "mc side: written after the load")
+	side := sides(dir)
+	check(text(host_a) == "BBBB", "mc side: the host directory's file keeps its bytes")
+	after, _ := core.read_dir(host, context.temp_allocator)
+	check(len(before) == len(after), "mc side: the host directory gains no entry")
+	check(len(side) == 1 && text(fmt.tprintf("%s/SAVE/A", side[0])) == "CCCC", "mc side: the write goes to memcard0.state-<vblank>, the whole card")
+
+	// The side copy taken as the host card: a state whose card is the
+	// directory's writes to the directory.
+	check(os.remove_all(host) == nil && os.rename(side[0], host) == nil, "mc side: the side copy taken as the host card")
+	mcs_snap.id = 0
+	core.snap_op, core.snap_target = .Save, &mcs_snap
+	core.snap_yield()
+	if !mcs_back {
+		mcs_back = true
+		core.snap_op, core.snap_target = .Load, &mcs_snap
+		core.snap_yield()
+	}
+	check(put("DDDD") && text(host_a) == "DDDD" && len(sides(dir)) == 0, "mc side: a state whose card is the host's writes to the host card")
 }
 
 test_mc2 :: proc() {
