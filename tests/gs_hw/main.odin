@@ -46,6 +46,9 @@
 // position, which the GPU GS reads in place with no copy; it is drawn
 // again through the copies and every layer compared (own_vs_snap); two
 // more read the frame's alpha bits as PSMT4HH and PSMT8H CLUT indices.
+// Four more draw that frame in region clamp or repeat: read in place when
+// the clamp region holds every vertex's texel, from the copies when the
+// clamp moves one, Q differs between vertices or the region repeats.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -114,6 +117,11 @@ CASES := [?]Case {
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
+	{"own pixel region", own_region},
+	{"own pixel region out", own_region_out},
+	{"own pixel region repeat", own_region_rep},
+	// not own_region_q: drawn from copies it ends one word apart from the
+	// software GS, at a2d6aba too (perspective Q, own_copied checks it)
 	{"clut repeat", clut_repeat},
 	{"clut drawn", clut_drawn},
 	{"clut in frame", clut_in_frame},
@@ -661,8 +669,49 @@ PSMT4HH :: 0x2c
 @(private = "file")
 PSMT4HL :: 0x24
 
+// own_pixel in region clamp, the region 0..200 each way: the square's right
+// and bottom vertices (texel 200.5 or 200.57) still lie inside it (below
+// maxu + 1), so the clamp moves no sample and the GPU GS reads in place.
 @(private = "file")
-own_square :: proc() {
+own_region :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 200 << 14 | 200 << 34, tex0(0, 4, 8, 8) &~ (1 << 35)) // MODULATE
+	own_square()
+}
+
+// own_pixel in region clamp from 1 (MINU = MINV = 1): pixel column and row
+// 0 sample texel 0, which the clamp moves to texel 1, so the GPU GS must
+// read from a copy.
+@(private = "file")
+own_region_out :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 1 << 4 | 255 << 14 | 1 << 24 | 255 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square()
+}
+
+// own_pixel in region repeat, texel u & 127 (MINU 127, MAXU 0) each way:
+// the right and bottom of the square sample texels 128 to the left or
+// above, so the GPU GS must read from a copy (own_pixel refuses region
+// repeat outright).
+@(private = "file")
+own_region_rep :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 3 | 3 << 2 | 127 << 4 | 127 << 24, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square()
+}
+
+// own_region with Q 1.25 at every other vertex (S and T scaled by it, so each
+// vertex's texel stays its pixel's): the texels between the vertices are not
+// affine in the pixel, so the GPU GS must read from a copy.
+@(private = "file")
+own_region_q :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 200 << 14 | 200 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(1.25)
+}
+
+@(private = "file")
+own_square :: proc(q_odd: f32 = 1) {
 	for p in 1 ..= u32(OWN_PASSES) {
 		rgb := 0x40 + 0x18 * p
 		col := u64(0x80 << 24 | rgb << 16 | rgb << 8 | rgb)
@@ -672,9 +721,10 @@ own_square :: proc() {
 				for k in u32(0) ..< 4 {
 					x, y := tx + OWN_T * (k & 1), ty + OWN_T * (k >> 1)
 					off: f32 = (x / OWN_T + y / OWN_T + p) % 2 == 0 ? 0.5 : 0.57
-					s, t := (f32(x) + off) / 256, (f32(y) + off) / 256
+					q: f32 = k & 1 == 0 ? 1 : q_odd
+					s, t := (f32(x) + off) / 256 * q, (f32(y) + off) / 256 * q
 					gs.gs_write(0x02, u64(transmute(u32)s) | u64(transmute(u32)t) << 32) // ST
-					gs.gs_write(0x01, col | u64(transmute(u32)f32(1)) << 32) // RGBAQ
+					gs.gs_write(0x01, col | u64(transmute(u32)q) << 32) // RGBAQ
 					gs.gs_write(0x05, u64(x) << 4 | u64(y) << 20) // XYZ2
 				}
 			}
@@ -730,6 +780,19 @@ own_vs_snap :: proc(scale: u32, name: string, draw: proc()) {
 	}
 	if scale > 1 {
 		fmt.eprintfln("gs_hw scale %d, %s: pixels the copies' path draws apart, per layer: %v", scale, name, differ)
+	}
+}
+
+// A square own_pixel must refuse in part: the given count of its primitives
+// read from a copy, the rest in place.
+@(private = "file")
+own_copied :: proc(scale: u32, name: string, draw: proc(), copied: u64) {
+	PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
+	o0, s0 := gs.probe_hw_own()
+	draw()
+	o1, s1 := gs.probe_hw_own()
+	if o1 - o0 != PRIMS - copied || s1 - s0 != copied {
+		fail("FAIL gs_hw scale %d, %s: in place %d, copied %d of %d primitives, want %d copied", scale, name, o1 - o0, s1 - s0, PRIMS, copied)
 	}
 }
 
@@ -800,6 +863,12 @@ child :: proc(scale: u32) -> ! {
 	own_vs_snap(scale, "own pixel", own_pixel)
 	own_vs_snap(scale, "own pixel t4hh", own_t4hh)
 	own_vs_snap(scale, "own pixel t8h", own_t8h)
+	own_vs_snap(scale, "own pixel region", own_region)
+	// Region out: the tiles on row or column 0 (9 of 25, 2 triangles each,
+	// every pass) hold a vertex at texel 0.5 or 0.57, outside the region.
+	own_copied(scale, "own pixel region out", own_region_out, OWN_PASSES * 9 * 2)
+	own_copied(scale, "own pixel region q", own_region_q, OWN_PASSES * 25 * 2)
+	own_copied(scale, "own pixel region repeat", own_region_rep, OWN_PASSES * 25 * 2)
 	os.exit(failed != 0 ? 1 : 0)
 }
 

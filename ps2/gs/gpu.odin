@@ -1208,16 +1208,19 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 // PSMT8H, PSMT4HL or PSMT4HH (an index in the alpha bits of the pixel,
 // looked up in the CLUT as it stands), point sampled at level 0, and at
 // each vertex the texel less than half a texel off the pixel's centre
-// (|u - x - 0.5| < 0.5) and inside the texture, so no wrap moves it. With
-// Q the same at each vertex the texel is affine in the pixel, so the
-// pixels between the vertices sample their own positions too: floor(u) is
-// x. prim.frag reads such a texel in place inside the interlock, where it
+// (|u - x - 0.5| < 0.5) and inside the texture, so no wrap moves it; in
+// region clamp also inside the region (minu <= u < maxu + 1), so the clamp
+// cannot move it either (region repeat is refused). With Q the same at
+// each vertex the texel is affine in the pixel, so the pixels between the
+// vertices, and every sample point of a pixel at scale > 1, sample their
+// own positions and stay inside the region too: floor(u) is x. prim.frag
+// reads such a texel in place inside the interlock, where it
 // reads the pixel to blend, which in primitive order is the value hw_snap's
 // copy before the primitive holds.
 @(private)
 own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 	t := &c.tex
-	if t.tbp != c.fbp || t.tbw != c.fbw || !t.flat || t.bilinear || t.wms > 1 || t.wmt > 1 {return false}
+	if t.tbp != c.fbp || t.tbw != c.fbw || !t.flat || t.bilinear || t.wms == 3 || t.wmt == 3 {return false}
 	switch t.psm {
 	case PSMCT32, PSMCT24, PSMCT16, PSMCT16S:
 		if t.psm != c.fpsm {return false}
@@ -1245,6 +1248,8 @@ own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 		du, dv := u - v.x - 0.5, w - v.y - 0.5
 		// Negated, so a NaN fails.
 		if !(abs(du) < 0.5 && abs(dv) < 0.5 && u >= 0 && w >= 0 && u < f32(t.w) && w < f32(t.h)) {return false}
+		if t.wms == 2 && !(u >= f32(t.minu) && u < f32(t.maxu + 1)) {return false}
+		if t.wmt == 2 && !(w >= f32(t.minv) && w < f32(t.maxv + 1)) {return false}
 	}
 	return true
 }
