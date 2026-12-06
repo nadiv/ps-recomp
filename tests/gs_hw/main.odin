@@ -35,7 +35,8 @@
 // frame (no copy: the frame lies between the levels, on no page of either).
 // One draws triangle strips on the frame, each pixel sampling its own
 // position, which the GPU GS reads in place with no copy; it is drawn
-// again through the copies and every layer compared (own_vs_snap).
+// again through the copies and every layer compared (own_vs_snap); two
+// more read the frame's alpha bits as PSMT4HH and PSMT8H CLUT indices.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -99,6 +100,8 @@ CASES := [?]Case {
 	{"mip on frame", mip_frame},
 	{"mip apart", mip_apart},
 	{"own pixel", own_pixel},
+	{"own pixel t4hh", own_t4hh},
+	{"own pixel t8h", own_t8h},
 	{"clut repeat", clut_repeat},
 	{"clut drawn", clut_drawn},
 	{"clut in frame", clut_in_frame},
@@ -554,6 +557,34 @@ OWN_PASSES :: 4
 own_pixel :: proc() {
 	picture(0, 4, W, 256)
 	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35)) // MODULATE
+	own_square()
+}
+
+// own_pixel with the frame read as PSMT4HH (bits 28-31 of each pixel) or
+// PSMT8H (bits 24-31), an index into a CLUT of PSMCT32 entries loaded from
+// page 300: the GPU GS reads the pixel in place and looks it up.
+@(private = "file")
+own_t4hh :: proc() {own_alpha(PSMT4HH)}
+
+@(private = "file")
+own_t8h :: proc() {own_alpha(PSMT8H)}
+
+@(private = "file")
+own_alpha :: proc(psm: u64) {
+	CBP :: 9600 // page 300
+	picture(0, 4, W, 256)
+	picture(CBP, 1, 16, 16, 0, 7)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35) | psm << 20 | CBP << 37 | 1 << 61) // MODULATE, CLD 1
+	own_square()
+}
+
+@(private = "file")
+PSMT8H :: 0x1b
+@(private = "file")
+PSMT4HH :: 0x2c
+
+@(private = "file")
+own_square :: proc() {
 	for p in 1 ..= u32(OWN_PASSES) {
 		rgb := 0x40 + 0x18 * p
 		col := u64(0x80 << 24 | rgb << 16 | rgb << 8 | rgb)
@@ -582,11 +613,11 @@ own_pixel :: proc() {
 // sample point right or below of a pixel's centre and an offset of 0.57
 // put in the next pixel: those layers differ, which is said, not failed.
 @(private = "file")
-own_vs_snap :: proc(scale: u32) {
-	layers :: proc(scale: u32, off: bool) -> (out: [][]u32, own, snap: u64) {
+own_vs_snap :: proc(scale: u32, name: string, draw: proc()) {
+	layers :: proc(scale: u32, off: bool, draw: proc()) -> (out: [][]u32, own, snap: u64) {
 		gs.probe_hw_own_off(off)
 		o0, s0 := gs.probe_hw_own()
-		own_pixel()
+		draw()
 		o1, s1 := gs.probe_hw_own()
 		gs.probe_hw_own_off(false)
 		out = make([][]u32, scale * scale, context.temp_allocator)
@@ -597,10 +628,10 @@ own_vs_snap :: proc(scale: u32) {
 		return out, o1 - o0, s1 - s0
 	}
 	PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
-	own, own_n, own_snap_n := layers(scale, false)
-	snap, snap_own_n, snap_n := layers(scale, true)
+	own, own_n, own_snap_n := layers(scale, false, draw)
+	snap, snap_own_n, snap_n := layers(scale, true, draw)
 	if own_n != PRIMS || own_snap_n != 0 || snap_own_n != 0 || snap_n != PRIMS {
-		fail("FAIL gs_hw scale %d, own pixel: in place %d of %d primitives (%d copied), copies %d (%d in place)", scale, own_n, PRIMS, own_snap_n, snap_n, snap_own_n)
+		fail("FAIL gs_hw scale %d, %s: in place %d of %d primitives (%d copied), copies %d (%d in place)", scale, name, own_n, PRIMS, own_snap_n, snap_n, snap_own_n)
 	}
 	bad := 0
 	differ := make([]int, len(own), context.temp_allocator)
@@ -614,13 +645,13 @@ own_vs_snap :: proc(scale: u32) {
 		}
 	}
 	if bad != 0 {
-		fail("FAIL gs_hw scale %d, own pixel: %d pixels of a layer differ from layer 0", scale, bad)
+		fail("FAIL gs_hw scale %d, %s: %d pixels of a layer differ from layer 0", scale, name, bad)
 	}
 	if scale == 1 && differ[0] != 0 {
-		fail("FAIL gs_hw scale 1, own pixel: %d pixels differ from the copies' path", differ[0])
+		fail("FAIL gs_hw scale 1, %s: %d pixels differ from the copies' path", name, differ[0])
 	}
 	if scale > 1 {
-		fmt.eprintfln("gs_hw scale %d, own pixel: pixels the copies' path draws apart, per layer: %v", scale, differ)
+		fmt.eprintfln("gs_hw scale %d, %s: pixels the copies' path draws apart, per layer: %v", scale, name, differ)
 	}
 }
 
@@ -688,7 +719,9 @@ child :: proc(scale: u32) -> ! {
 	screen_overflow(scale)
 	dec_fresh(scale)
 	snap_pages(scale)
-	own_vs_snap(scale)
+	own_vs_snap(scale, "own pixel", own_pixel)
+	own_vs_snap(scale, "own pixel t4hh", own_t4hh)
+	own_vs_snap(scale, "own pixel t8h", own_t8h)
 	os.exit(failed != 0 ? 1 : 0)
 }
 

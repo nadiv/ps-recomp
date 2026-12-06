@@ -49,11 +49,9 @@ uint wrap_coord(int i, uint mode, uint size, uint lo, uint hi) {
 
 uint expand16(uint c) { return texel16(c, S.ta, (S.flags & F_AEM) != 0u); }
 
-// Texel as RGBA8888 (R in the low byte).
-uint fetch(uint x, uint y) {
-	if (DEC != 0u) return PACK && (S.flags & F_PACK) != 0u ? pc.pack.w[DEC + y * DW + x] : pc.dec.w[DEC + y * DW + x];
-	Pixel p = pixel(S.tpsm, TBP, TBW, x, y);
-	uint raw = (S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load(p);
+// The texel of a raw value of the texture's format (pixel()'s shift and
+// mask applied) as RGBA8888 (R in the low byte): direct, or through the CLUT.
+uint texel_of(uint raw) {
 	switch (S.tpsm) {
 	case PSMCT32: case PSMCT24: case PSMCT16: case PSMCT16S:
 		return texel_direct(S.tpsm, raw, S.ta, (S.flags & F_AEM) != 0u);
@@ -61,6 +59,13 @@ uint fetch(uint x, uint y) {
 	uint e = pc.cluts.w[S.clut + ((S.csa * 16u + raw) & 511u)];
 	if (S.cpsm == PSMCT32) return e;
 	return expand16(e & 0xffffu);
+}
+
+// Texel as RGBA8888 (R in the low byte).
+uint fetch(uint x, uint y) {
+	if (DEC != 0u) return PACK && (S.flags & F_PACK) != 0u ? pc.pack.w[DEC + y * DW + x] : pc.dec.w[DEC + y * DW + x];
+	Pixel p = pixel(S.tpsm, TBP, TBW, x, y);
+	return texel_of((S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load(p));
 }
 
 ivec4 unpack(uint c) {
@@ -268,7 +273,7 @@ void main() {
 	// fragment's own layer.
 	if ((fl & F_OWN) != 0u) {
 		ivec4 t = ivec4(0);
-		if (alive) t = unpack(texel_direct(S.tpsm, read_raw(S.tpsm, S.tbp, S.tbw, px, py), S.ta, (fl & F_AEM) != 0u));
+		if (alive) t = unpack(texel_of(read_raw(S.tpsm, S.tbp, S.tbw, px, py)));
 		shade(t, alive, fl, src, alive, write_fb, write_z, write_alpha);
 	}
 	uint fpsm = S.fpsm;

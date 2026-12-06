@@ -1109,8 +1109,10 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 }
 
 // A primitive of `kind` from the vertex queue whose texture is its frame
-// and whose every pixel samples its own position: base, format and width
-// as the frame's, a direct-colour format, point sampled at level 0, and at
+// and whose every pixel samples its own position: base and width as the
+// frame's, the frame's own direct-colour format or, on a PSMCT32 frame,
+// PSMT8H, PSMT4HL or PSMT4HH (an index in the alpha bits of the pixel,
+// looked up in the CLUT as it stands), point sampled at level 0, and at
 // each vertex the texel less than half a texel off the pixel's centre
 // (|u - x - 0.5| < 0.5) and inside the texture, so no wrap moves it. With
 // Q the same at each vertex the texel is affine in the pixel, so the
@@ -1121,9 +1123,12 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 @(private)
 own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 	t := &c.tex
-	if t.tbp != c.fbp || t.psm != c.fpsm || t.tbw != c.fbw || !t.flat || t.bilinear || t.wms > 1 || t.wmt > 1 {return false}
+	if t.tbp != c.fbp || t.tbw != c.fbw || !t.flat || t.bilinear || t.wms > 1 || t.wmt > 1 {return false}
 	switch t.psm {
 	case PSMCT32, PSMCT24, PSMCT16, PSMCT16S:
+		if t.psm != c.fpsm {return false}
+	case PSMT8H, PSMT4HL, PSMT4HH:
+		if c.fpsm != PSMCT32 {return false}
 	case:
 		return false
 	}
