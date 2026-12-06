@@ -210,9 +210,18 @@ wide_polygon_draw :: proc(w: ^Plot_Env, st: ^Draw_State, m: ^Prim_Mode, vs: []Ve
 }
 
 // Columns a frame buffer drawn over itself may be off its own place: a blur or
-// a haze moves it a few pixels.
+// a haze moves it a few pixels, BOF4's encounter swirl up to 26 at its corners
+// by its last step (the angle grows each step), so a wide one is not dropped
+// from the margins half way through.
 @(private = "file")
-FEEDBACK_SLACK :: 4
+FEEDBACK_SLACK :: 32
+
+// Columns a feedback quad's side may lie off the console's edge to count as
+// at it. Kept tight: a quad away from the edge (a see-through shape's piece)
+// must not get a strip across the margin. A mesh turning about the centre,
+// the swirl, always has one corner of each side out past the edge.
+@(private = "file")
+FEEDBACK_EDGE :: 4
 
 // Whether quad vs lays a frame buffer over itself, as a game does to blur or
 // haze its last picture. Read from VRAM it can only cover the console's
@@ -251,14 +260,24 @@ wide_feed :: proc(w: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex) {
 	// A column of VRAM is n further right in the wide buffers.
 	w.st.tex_x = page + n
 	quad(w, &wm, wide_vertex(vs[0], n), wide_vertex(vs[1], n), wide_vertex(vs[2], n), wide_vertex(vs[3], n))
-	if max(vs[1].x, vs[3].x) - off >= WIDE_COLS - FEEDBACK_SLACK {
-		// Out to the far edge, as far as the page's 256 columns reach.
-		d := min(n + WIDE_COLS - (vs[1].x - off), 255 - max(vs[1].u, vs[3].u))
+	if max(vs[1].x, vs[3].x) - off >= WIDE_COLS - FEEDBACK_EDGE {
+		// Out to the far edge. A page's 256 columns end 255 - u past the
+		// quad, short of the margin for one that already reads far along its
+		// page (the swirl's, up to u 191): the page then moves right in whole
+		// 64-column steps, as far as the lowest u allows, and u back by the
+		// same, so the texels read stay the same ones.
+		reach := n + WIDE_COLS - (vs[1].x - off)
+		top, low := max(vs[1].u, vs[3].u), min(vs[1].u, vs[3].u)
+		slide := min((max(top + reach - 255, 0) + 63) / 64 * 64, low / 64 * 64)
+		d := min(reach, 255 - top + slide)
+		w.st.tex_x = page + n + slide
+		a, c := wide_vertex(vs[1], n), wide_vertex(vs[3], n)
+		a.u, c.u = a.u - slide, c.u - slide
 		b, e := wide_vertex(vs[1], n + d), wide_vertex(vs[3], n + d)
-		b.u, e.u = b.u + d, e.u + d
-		quad(w, &wm, wide_vertex(vs[1], n), b, wide_vertex(vs[3], n), e)
+		b.u, e.u = b.u + d - slide, e.u + d - slide
+		quad(w, &wm, a, b, c, e)
 	}
-	if min(vs[0].x, vs[2].x) - off <= FEEDBACK_SLACK {
+	if min(vs[0].x, vs[2].x) - off <= FEEDBACK_EDGE {
 		// A texture coordinate cannot go below 0: the page stays, and the
 		// side moved out reads n columns less than the side it meets.
 		w.st.tex_x = page
