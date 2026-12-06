@@ -370,6 +370,48 @@ wide_move :: proc(sx, sy, dx, dy, w, h: i32) #no_bounds_check {
 	}
 }
 
+// Whether a copy is a grab the wide buffers serve: from the frame buffer being
+// drawn, starting left of the console's right edge, into texture memory. An
+// effect that draws itself with a picture of what is behind it (a see-through
+// monster) copies a box around itself this way. `sx` is the source column as
+// the command gives it, signed; a box wholly right of the console's columns
+// cannot be told from a copy between textures.
+@(private)
+wide_grabs :: #force_inline proc(sx, sy, dx: i32) -> bool {
+	return wide_takes(&gpu) && dx >= WIDE_COLS && sx < WIDE_COLS && sy >= gpu.y1 && sy <= gpu.y2
+}
+
+// A grab's columns from the wide buffers (wide_grabs), after VRAM is moved. A
+// game culling to the wide picture asks for boxes off the console's screen,
+// where VRAM has texture pages (left of column 0 it wraps round to the last
+// ones), which showed as noise in the margins: the columns past the console's
+// take the margins instead, and what lies past a margin its outermost column.
+// The console's own screen never shows what samples them. In a pass that
+// leaves VRAM undrawn (hi_only) the console's columns come from here too.
+@(private)
+wide_grab :: proc(sx, sy, dx, dy, w, h: i32) #no_bounds_check {
+	whole := hi_only.on
+	if !whole && sx >= 0 && sx + w <= WIDE_COLS {
+		return
+	}
+	raster_sync()
+	t := &wide.t
+	k := t.shift
+	last := WIDE_COLS + 2 * wide.margin - 1
+	for y in 0 ..< h {
+		from := (((sy + y) & (VRAM_H - 1)) << k) * t.w
+		to := vram_row(dy + y)
+		for x in 0 ..< w {
+			at := sx + x
+			if !whole && at >= 0 && at < WIDE_COLS {
+				continue
+			}
+			col := from + clamp(at + wide.margin, 0, last) << k
+			vram[to + ((dx + x) & (VRAM_W - 1))] = k == 0 ? t.pix[col] : lo_pixel(t.rgb[col])
+		}
+	}
+}
+
 // Lay the wide target's ghost layer over it (gpu_ghost_flush).
 @(private)
 wide_ghost_flush :: proc() {
