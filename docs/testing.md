@@ -55,6 +55,7 @@ odin build tests/ee_access_cycles -collection:ps=. -target:wasi_wasm32 -target-f
 node tests/ee_access_cycles/run.mjs ee_access_cycles.wasm
 odin run tests/psx_gpu_upload -collection:ps=.
 odin run tests/psx_wide_grab -collection:ps=.
+odin run tests/psx_wide_margin -collection:ps=.
 odin run tests/ps2_kernel -collection:ps=.
 odin run tests/ee_flush -collection:ps=.
 odin run tests/ps2_iop -collection:ps=.
@@ -192,6 +193,7 @@ off, see [CI](#ci)); a new test goes there and here.
 | `ee_access_cycles` | The cycles an EE COP0 Count read sees (a write of Count sets what it counts from), interpreted and learned alike, on the host and built for `wasi_wasm32` (`run.mjs`, Node 24 or newer, the learned function as wasm32 code, whose cycles are charged in batches): every instruction before it and its own, right after a label the block before falls into, after instructions whose cycles wait for a flush, after a call to interpreted code returns, in a delay slot, in a branch-likely's and in one that is a branch's target; and the cycles the whole call takes |
 | `psx_gpu_upload` | VRAM uploads a run at a time, as a pixel at a time: row wrap, a dropped half word, mask bits |
 | `psx_wide_grab` | In the wide picture, a copy from the frame buffer being drawn into texture memory takes the columns past the console's from the wide buffer's margins |
+| `psx_wide_margin` | In the wide picture, a polygon the game keeps to the margins (`packet_margin`) draws beside the console's columns only: not in VRAM, nor over the wide buffers' console columns |
 | `psx_bios` | BIOS events, counters and IRQs, the executable loaders |
 | `psx_bios_libc` | The BIOS C library |
 | `psx_interp` | The PS1 interpreter's jumps into the BIOS |

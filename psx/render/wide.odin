@@ -13,6 +13,8 @@
 // console's width (fades, bars, gradients) are stretched over the margins
 // too; textured ones (menus, text boxes) keep their size, in the middle.
 //
+// A polygon the game marks (packet_margin) draws in the margins only.
+//
 // VRAM, which textures and the game read, is not touched. The game still
 // culls to the console's width unless it widens its tests (wide_margin, and
 // cpu.host_wide which follows it). The target is drawn in software, beside a Vulkan hi-res target too.
@@ -150,39 +152,60 @@ wide_stretches :: #force_inline proc(m: ^Prim_Mode, st: ^Draw_State) -> bool {
 	return !m.textured && !m.depth && st.x1 == 0 && st.x2 == WIDE_COLS - 1
 }
 
-// A polygon's wide copy: its corners vs, or for a world polygon its fan.
+// A polygon's wide copy: its corners vs, or for a world polygon its fan. With
+// `margins` (the game keeps the polygon off the console's columns), only the
+// margins take it: the drawing area is cut to the strip left of the console's
+// columns and the one right of them, so what the polygon leaves of the 4:3
+// picture's pixels is the 4:3 picture's own.
 @(private)
-wide_polygon :: proc(e: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex, fan: []Vertex) {
+wide_polygon :: proc(e: ^Plot_Env, m: ^Prim_Mode, vs: []Vertex, fan: []Vertex, margins := false) {
 	w := wide_env(e)
+	if !margins {
+		wide_polygon_draw(&w, &e.st, m, vs, fan)
+		return
+	}
+	left, right := w, w
+	left.st.x2 = min(w.st.x2, wide.margin - 1)
+	right.st.x1 = max(w.st.x1, wide.margin + WIDE_COLS)
+	for strip in ([2]^Plot_Env{&left, &right}) {
+		if strip.st.x1 <= strip.st.x2 {
+			wide_polygon_draw(strip, &e.st, m, vs, fan)
+		}
+	}
+}
+
+// wide_polygon's draw under wide environment w, from the console's state st.
+@(private = "file")
+wide_polygon_draw :: proc(w: ^Plot_Env, st: ^Draw_State, m: ^Prim_Mode, vs: []Vertex, fan: []Vertex) {
 	n := wide.margin
 	if len(fan) > 0 {
 		first := wide_vertex(fan[0], n)
 		for k in 2 ..< len(fan) {
-			draw_triangle(&wide.t, &w, m, first, wide_vertex(fan[k - 1], n), wide_vertex(fan[k], n))
+			draw_triangle(&wide.t, w, m, first, wide_vertex(fan[k - 1], n), wide_vertex(fan[k], n))
 		}
 		return
 	}
-	if wide_feedback(m, &e.st, vs) {
-		wide_feed(&w, m, vs)
+	if wide_feedback(m, st, vs) {
+		wide_feed(w, m, vs)
 		return
 	}
 	lo, hi := max(i32), min(i32)
 	for v in vs {
-		lo, hi = min(lo, v.x - e.st.off_x), max(hi, v.x - e.st.off_x)
+		lo, hi = min(lo, v.x - st.off_x), max(hi, v.x - st.off_x)
 	}
-	stretch := wide_stretches(m, &e.st) && lo <= 0 && hi >= WIDE_COLS
+	stretch := wide_stretches(m, st) && lo <= 0 && hi >= WIDE_COLS
 	q: [4]Vertex
 	for v, i in vs {
 		dx := n
 		if stretch {
-			at := v.x - e.st.off_x
+			at := v.x - st.off_x
 			dx = at <= 0 ? 0 : at >= WIDE_COLS ? 2 * n : n
 		}
 		q[i] = wide_vertex(v, dx)
 	}
-	draw_triangle(&wide.t, &w, m, q[0], q[1], q[2])
+	draw_triangle(&wide.t, w, m, q[0], q[1], q[2])
 	if len(vs) == 4 {
-		draw_triangle(&wide.t, &w, m, q[1], q[2], q[3])
+		draw_triangle(&wide.t, w, m, q[1], q[2], q[3])
 	}
 }
 
