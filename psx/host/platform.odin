@@ -111,6 +111,10 @@ host: struct {
 	fast_start:  time.Tick,
 	fast_vblank: u64,
 	fast_cycles: u64,
+	// The present whose mix last had sound in it (see keep_sound), and the
+	// frames of such sound mixed in the current fast-forward.
+	sound_at:    u64,
+	fast_heard:  int,
 	quit:        bool,
 	// Display area (x, y, w, h) at the previous present, to tell a repeated
 	// game frame from a new one.
@@ -341,6 +345,12 @@ platform_init :: proc(title: cstring) -> bool {
 
 // A batch of mixed SPU output.
 platform_audio :: proc(frames: [][2]i16) {
+	if batch_audible(frames) {
+		host.sound_at = cpu.presents
+		if host.fast {
+			host.fast_heard += len(frames)
+		}
+	}
 	pace := core.Audio_Pace.Paced
 	if host.unpaced || skipping {
 		pace = .Off
@@ -351,6 +361,21 @@ platform_audio :: proc(frames: [][2]i16) {
 		pace = ODIN_PLATFORM_SUBTARGET == .Android ? .Off : .Fast
 	}
 	core.audio_push(frames, host.speed, pace)
+}
+
+// Peak sample, either channel, from which mixed sound counts as heard:
+// -48 dBFS, over the SPU's hiss and the last of a reverb's tail.
+@(private = "file")
+AUDIBLE_PEAK :: 128
+
+@(private = "file")
+batch_audible :: proc(frames: [][2]i16) -> bool {
+	for f in frames {
+		if abs(i32(f.x)) >= AUDIBLE_PEAK || abs(i32(f.y)) >= AUDIBLE_PEAK {
+			return true
+		}
+	}
+	return false
 }
 
 platform_shutdown :: proc() {
@@ -979,8 +1004,23 @@ STILL_PRESENTS :: 8
 // Black screens: while the picture shown is all black (the game holding a
 // blank screen between scenes, with only music playing), pacing is off. The
 // game still counts every tick of the wait; only the wall-clock wait goes
-// away. Music queued during the skip is dropped, as in any fast-forward.
+// away. Music queued during the skip is dropped, as in any fast-forward
+// (keep_sound spares what is playing).
 skip_black := false
+
+// Sound plays through its own time: while sound has been heard in the last
+// half second, a load (instant_loading) or a black screen (skip_black) keeps
+// real time instead of being hurried, since the music goes on in emulated
+// time and would be dropped, then be seconds further on when pacing
+// resumes. Silent stretches are still hurried, and pacing returns the
+// present sound starts. Picture holds and skipped scenes are the port's own
+// and stay hurried.
+keep_sound := false
+
+// Presents after the last sound that still count as sound playing, so a
+// rest between two notes does not read as silence.
+@(private = "file")
+SOUND_HOLD :: 30
 
 // Brightest channel value still counted as black: the dither of a fade's
 // last steps leaves values this low.
@@ -1053,13 +1093,17 @@ picture_still :: proc() {
 // waiting out the skipped time.
 @(private)
 fast_forward :: proc() -> bool {
-	loading := instant_loading && spu.cd_loading() && host.still >= STILL_PRESENTS
-	if (loading || skip_black && host.black || skipping || hold_picture > 0) && !mdec.movie_playing() {
-		if !host.fast && .Perf in core.trace.active {
-			core.tracef(.Perf, "fast-forward on")
-			host.fast_start = time.tick_now()
-			host.fast_vblank = cpu.presents
-			host.fast_cycles = io.video.elapsed
+	heard := keep_sound && host.sound_at != 0 && cpu.presents - host.sound_at <= SOUND_HOLD
+	loading := instant_loading && spu.cd_loading() && host.still >= STILL_PRESENTS && !heard
+	if (loading || skip_black && host.black && !heard || skipping || hold_picture > 0) && !mdec.movie_playing() {
+		if !host.fast {
+			host.fast_heard = 0
+			if .Perf in core.trace.active {
+				core.tracef(.Perf, "fast-forward on")
+				host.fast_start = time.tick_now()
+				host.fast_vblank = cpu.presents
+				host.fast_cycles = io.video.elapsed
+			}
 		}
 		host.fast = true
 		return true
@@ -1068,7 +1112,7 @@ fast_forward :: proc() -> bool {
 		if .Perf in core.trace.active {
 			ms := time.duration_milliseconds(time.tick_since(host.fast_start))
 			n := cpu.presents - host.fast_vblank
-			core.tracef(.Perf, "fast-forward off: %d vblanks in %.1f ms (%.1f ms at console speed), audio queued %.1f ms", n, ms, f64(io.cycles_ns(io.video.elapsed - host.fast_cycles)) / 1e6, core.audio_queued_ms())
+			core.tracef(.Perf, "fast-forward off: %d vblanks in %.1f ms (%.1f ms at console speed), audio queued %.1f ms, %.1f ms of sound went by", n, ms, f64(io.cycles_ns(io.video.elapsed - host.fast_cycles)) / 1e6, core.audio_queued_ms(), f64(host.fast_heard) * 1000 / f64(AUDIO_HZ))
 		}
 		host.fast = false
 		pacing_rebase()
