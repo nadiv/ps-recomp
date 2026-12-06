@@ -251,6 +251,12 @@ hi_pixel :: #force_inline proc(c: u16) -> u32 {
 	return u32(c & 31) << 19 | u32(c >> 5 & 31) << 11 | u32(c >> 10 & 31) << 3 | u32(c & 0x8000) << 16
 }
 
+// The VRAM pixel of hi-res target pixel c, each channel cut to 5 bits.
+@(private)
+lo_pixel :: #force_inline proc(c: u32) -> u16 {
+	return u16(c >> 19 & 31) | u16(c >> 11 & 31) << 5 | u16(c >> 3 & 31) << 10 | u16(c >> 16 & 0x8000)
+}
+
 // What a filed sprite's additive texels lose on each channel (8 bits), for
 // the hi-res target only. The footstep dust puff's soft gray runs out at
 // 6 / 31, not 0, at the edges of its quad, so under the close camera it
@@ -2432,7 +2438,14 @@ gp0_exec :: proc(words: []u32) {
 			sx, sy := i32(cmd[1] & 0x3ff), i32((cmd[1] >> 16) & 0x1ff)
 			dx, dy := i32(cmd[2] & 0x3ff), i32((cmd[2] >> 16) & 0x1ff)
 			cw, ch := i32(cmd[3] & 0x3ff), i32((cmd[3] >> 16) & 0x1ff)
-			move_image(sx, sy, dx, dy, cw, ch)
+			column := i32(i16(u16(cmd[1]))) // sx, signed
+			grab := wide_grabs(column, sy, dx)
+			// In a pass that leaves VRAM undrawn, the wide buffers hold
+			// all a grab takes: it is no read of VRAM.
+			move_image(sx, sy, dx, dy, cw, ch, !(grab && hi_only.on))
+			if grab {
+				wide_grab(column, sy, dx, dy, cw, ch)
+			}
 		case 7:
 			exec_env(w)
 		case 0:
@@ -2448,13 +2461,17 @@ gp0_exec :: proc(words: []u32) {
 	}
 }
 
-move_image :: proc(sx, sy, dx, dy, w, h: i32) #no_bounds_check {
+// VRAM's area sx, sy, w x h copied to dx, dy; `reads` false when a hi-only
+// pass need not count the source as read (wide_grab replaces it).
+move_image :: proc(sx, sy, dx, dy, w, h: i32, reads := true) #no_bounds_check {
 	// The game moves an area onto itself every frame: no pixel changes.
 	if sx == dx && sy == dy {
 		return
 	}
 	raster_sync()
-	hi_only_read(sx, sy, w, h)
+	if reads {
+		hi_only_read(sx, sy, w, h)
+	}
 	hi_touch(sx, sy, w, h)
 	hi_touch(dx, dy, w, h)
 	wide_move(sx, sy, dx, dy, w, h)
