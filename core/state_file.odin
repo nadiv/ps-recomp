@@ -175,11 +175,27 @@ state_zero :: proc(m: Snap_Model) {
 }
 
 // Whether region i is in the state files read or written now: one of this
-// build's model, or of a FLAT build's in state_cross.
+// build's model, or of a FLAT build's in state_cross (never Host).
 @(private = "file")
 region_in :: proc(i: int) -> bool {
 	m := snap_region_info[i].model
 	return m == .Both || m == (Snap_Model.Flat if state_cross else Snap_Model.Native)
+}
+
+// Whether a plain record is of the press script's regions, which a file
+// saved before they were host input (Snap_Model.Host) holds: a load skips it.
+@(private = "file")
+host_record :: proc(name: string) -> bool {
+	return name == "core/input.odin:&input.watch" || name == "core/input.odin:input.script"
+}
+
+// The next plain record, past any host_record.
+@(private = "file")
+take_plain :: proc(sec: []u8, pos: ^int) -> (r: State_Record, ok: bool) {
+	for {
+		r = take_record(sec, pos) or_return
+		if !host_record(r.name) {return r, true}
+	}
 }
 
 @(private = "file")
@@ -589,6 +605,7 @@ state_check_plain :: proc(parts: ^State_Parts, sec: []u8, regions: bool) -> stri
 	for pos < len(sec) {
 		r, ok := take_record(sec, &pos)
 		if !ok {return "a record runs past its section"}
+		if regions && host_record(r.name) {continue}
 		want, j, found := state_nth(regions, i)
 		if !found {return fmt.tprintf("file has %s, this build does not", r.name)}
 		i += 1
@@ -762,7 +779,7 @@ state_apply :: proc(parts: ^State_Parts) -> string {
 	pos := 0
 	for r, j in snap_regions {
 		if !snap_region_info[j].plain || !region_in(j) {continue}
-		rec, _ := take_record(parts.sec[SEC_PLAIN], &pos)
+		rec, _ := take_plain(parts.sec[SEC_PLAIN], &pos)
 		if rec.hash == region_hash(j) && len(rec.b) == len(r) {
 			copy(r, rec.b)
 			continue

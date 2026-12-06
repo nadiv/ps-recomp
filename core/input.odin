@@ -776,6 +776,8 @@ script_region: int
 // Keep the script's entries and conditional state in snapshots once the
 // script has a condition: input_script_frame changes them. The region is
 // registered once and then follows the entries (only a test loads twice).
+// Both regions are host input (Snap_Model.Host): a state file leaves them
+// out, and its load keeps this process's PS_PRESS.
 @(private = "file")
 script_snap :: proc() {
 	if script_region == 0 && input.watch.gate == len(input.script) {
@@ -784,7 +786,9 @@ script_snap :: proc() {
 	b := mem.slice_to_bytes(input.script[:])
 	if script_region == 0 {
 		snap_add(&input.watch)
+		snap_region_info[len(snap_region_info) - 1].model = .Host
 		snap_add_bytes(b, "core/input.odin:input.script", type_info_of(Scripted_Press))
+		snap_region_info[len(snap_region_info) - 1].model = .Host
 		script_region = len(snap_regions)
 	} else {
 		snap_regions[script_region - 1] = b

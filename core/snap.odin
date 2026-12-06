@@ -101,12 +101,16 @@ Snap_Region_Info :: struct {
 // all Both). Flat: registered only to read a FLAT build's state file into
 // (state_file.odin, state_cross); snapshots, rollback and this build's own
 // state files leave it out. Native: the coroutines' state, which a FLAT
-// build's state file lacks.
+// build's state file lacks. Host (any build): host input, such as the press
+// script (input.odin, script_snap), that snapshots, rollback and rewind
+// keep but state files leave out, so a state file loads under the
+// process's own input.
 @(private)
 Snap_Model :: enum u8 {
 	Both,
 	Flat,
 	Native,
+	Host,
 }
 @(private)
 snap_region_info: [dynamic]Snap_Region_Info
