@@ -301,6 +301,7 @@ game :: proc(_: rawptr) {
 	test_mc2()
 	test_mc_get_info_reboot()
 	test_sd_mmix()
+	test_fmod_stream_sample()
 	test_sd_mvol() // last: it leaves the master volumes off unity
 
 	if failed {os.exit(1)}
@@ -8564,4 +8565,62 @@ test_mc2 :: proc() {
 	check(os.remove(path0) == nil && os.remove(path1) == nil, "mc2: images removed")
 	iop.mcraw_init()
 	iop.mcraw[0].present = false
+}
+
+FMOD_FSB :: 0x1e0000 // an FSB3 bank in IOP RAM, for FSOUND_LOADMEMORY
+
+// FMOD's Sample_Free (op 0x0b) of a stream's subsound sample leaves it to the
+// stream, which still reads it: its name still answers and the stream stops.
+// A load takes a new slot, not the stream's, and a load at the stream's
+// slot index takes the slot but not the stream's sample. Stream_Close frees
+// the stream's own sample and clears no slot another sample has taken.
+test_fmod_stream_sample :: proc() {
+	fresh()
+	drop_replies()
+	// One mono VAG subsound of 28 frames, one 16-byte block.
+	b := iop.iop_mem(FMOD_FSB, 24 + 0x40 + 16)
+	slice.zero(b)
+	copy(b, "FSB3")
+	endian.put_u32(b[4:], .Little, 1)
+	endian.put_u32(b[8:], .Little, 0x40)
+	endian.put_u32(b[12:], .Little, 16)
+	h := b[24:]
+	endian.put_u16(h, .Little, 0x40)
+	copy(h[2:], "sub")
+	endian.put_u32(h[32:], .Little, 28)
+	endian.put_u32(h[36:], .Little, 16)
+	endian.put_u32(h[44:], .Little, 27)
+	endian.put_u32(h[48:], .Little, 0x800000) // FSOUND_VAG
+	endian.put_u32(h[52:], .Little, 48000)
+	endian.put_u16(h[62:], .Little, 1)
+	// An fmod packet: op at +0x14, a reply wanted (+0x18), payload at +0x20;
+	// the result comes back in word 8.
+	fm :: proc(op: u32, args: ..u32) -> u32 {
+		w := make([dynamic]u32, context.temp_allocator)
+		append(&w, 0, op, 1, 0)
+		append(&w, ..args)
+		send_pkt(0x10, ..w[:])
+		r := len(iop.sif.replies) == 1 ? reply_word(0, 8) : 0xdeadbeef
+		drop_replies()
+		return r
+	}
+	n := u32(len(b))
+	check(fm(0x00, 0, 8, 0, 0) == 1, "fmod: init")
+	st := fm(0x1c, 0x1234, FMOD_FSB, 0x8000, 0, n)
+	check(st & 0xff000000 == 0x5c000000, "fmod: a stream opens from memory")
+	sh := fm(0x53, st, 0)
+	check(sh & 0xff000000 == 0x5a000000, "fmod: the stream's subsound has a sample handle")
+	fm(0x0b, sh)
+	check(fm(0x14, sh) == 1, "fmod: a free of a stream's subsound leaves it to the stream")
+	check(fm(0x1f, st) == 1, "fmod: the stream stops after it")
+	s2 := fm(0x09, 0xffffffff, FMOD_FSB, 0x8000, 0, n)
+	check(s2 & 0xff000000 == 0x5a000000 && s2 != sh, "fmod: a load takes a new slot, not the stream's")
+	check(fm(0x09, sh &~ 0xff000000, FMOD_FSB, 0x8000, 0, n) == sh, "fmod: a load at the stream's slot index takes the slot")
+	fm(0x20, st)
+	check(fm(0x14, s2) == 1 && fm(0x14, sh) == 1, "fmod: Stream_Close frees no sample but its own")
+	fm(0x0b, sh)
+	check(fm(0x14, sh) == 0, "fmod: a free of a plain sample frees it")
+	fm(0x01)
+	iop.fmod_vblank()
+	drop_replies()
 }
