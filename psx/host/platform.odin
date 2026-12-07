@@ -741,6 +741,17 @@ convert_rows :: proc(c: ^Convert, r0, r1: i32) #no_bounds_check {
 			continue
 		}
 		line := t.pix[vy * t.w:][:t.w]
+		if x << k + fw <= t.w {
+			// No wrap: a straight run the compiler can widen. At the
+			// console's resolution this runs on the main thread alone, for
+			// every picture a phone shows.
+			for c, i in line[x << k:][:fw] {
+				p := u32(c)
+				dst[o + i] = (p & 0x1f) << 19 | (p >> 5 & 0x1f) << 11 | (p >> 10 & 0x1f) << 3
+			}
+			o += int(fw)
+			continue
+		}
 		for px in 0 ..< fw {
 			c := u32(line[(x << k + px) & (t.w - 1)])
 			dst[o] = (c & 0x1f) << 19 | (c >> 5 & 0x1f) << 11 | (c >> 10 & 0x1f) << 3
