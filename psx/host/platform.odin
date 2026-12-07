@@ -61,6 +61,13 @@ host: struct {
 	// The edges of those pictures when they are not wide (side_fill).
 	shown_edges: Side_Edges,
 	held_edges:  Side_Edges,
+	// Whether the display was in 24-bit colour at the last present; after it
+	// leaves it (movie_end_hold), presents the picture before may still stay
+	// up, the display start it left at, and the present it left at.
+	depth24:     bool,
+	end_hold:    int,
+	end_at:      [2]i32,
+	left_24:     u64,
 	// Columns each side the wide picture is forced to (WIDE=<n>, a debug
 	// aid for another screen's shape); 0 follows the window.
 	wide_forced: i32,
@@ -923,6 +930,7 @@ present :: proc() {
 		host.still = 0
 	}
 	dump_frame()
+	movie_end_hold()
 	if hold_picture > 0 {
 		// The picture on screen stays in its texture; the next live one
 		// goes to the other.
@@ -937,7 +945,8 @@ present :: proc() {
 	} else {
 		if host.holding {
 			host.holding = false
-			host.fade = HOLD_FADE
+			host.fade = hold_cut ? 0 : HOLD_FADE
+			hold_cut = false
 		} else if host.fade > 0 {
 			host.fade -= 1
 		}
@@ -956,7 +965,11 @@ present :: proc() {
 				// picture, they changed with its content (the opening
 				// movie's 57 times in 3600 presents, a side every few
 				// presents, one carried while the other was mirrored).
-				host.shown_edges = mdec.movie_playing() ? {} : side_edges(frame_pixels(), fw, fh, host.shown_edges)
+				// A movie is over once the display leaves 24-bit colour,
+				// though movie_playing still holds for its grace: the
+				// title after a skip had its own logo mirrored beside it.
+				movie := mdec.movie_playing() && mdec.decoded_at() > host.left_24
+				host.shown_edges = movie ? {} : side_edges(frame_pixels(), fw, fh, host.shown_edges)
 			}
 		}
 	}
@@ -967,6 +980,45 @@ present :: proc() {
 // of the displayed area: the game sets it while the game draws
 // something not meant to be seen (a section change's set-up frame).
 hold_picture := 0
+
+// Set while a hold is under way, it ends in a cut to the live picture rather
+// than the held one fading out over it: for when the two do not line up, and
+// the fade would show one through the other.
+hold_cut := false
+
+// The most presents movie_end_hold keeps the picture before up.
+@(private = "file")
+END_HOLD :: 8
+
+// The display leaves 24-bit colour, at a movie's end or when it is skipped,
+// before the game has drawn the frame buffer it now shows: VRAM there still
+// holds the movie's last picture, which read as 15-bit colour is a screen of
+// noise (two presents of it when the opening was skipped). The picture
+// before stays up, and is cut from rather than faded, until the game shows a
+// buffer it has drawn, which it does by moving the display start.
+@(private = "file")
+movie_end_hold :: proc() {
+	if !gpu.display.enabled {
+		return
+	}
+	start := [2]i32{gpu.display.x, gpu.display.y}
+	if host.depth24 && !gpu.display.depth24 {
+		host.end_hold, host.end_at, host.left_24 = END_HOLD, start, cpu.presents
+	}
+	host.depth24 = gpu.display.depth24
+	if host.end_hold <= 0 {
+		return
+	}
+	if start != host.end_at {
+		host.end_hold = 0
+		return
+	}
+	host.end_hold -= 1
+	if hold_picture == 0 && !host.holding {
+		hold_cut = true
+	}
+	hold_picture = max(hold_picture, 1)
+}
 
 // While set, emulated time runs as fast as the host allows with the sound
 // muted: the game sets it to hurry through a scene the player chose
