@@ -1591,6 +1591,12 @@ Tri_Span :: struct {
 // setup's.
 @(private)
 tri_span :: proc($P: typeid, $PERSP: bool, $F: Plot_Flags, ra: ^Raster, m: ^Prim_Mode, tri: ^Tri, span: Tri_Span) #no_bounds_check {
+	when P == u16 && .Generic not_in F {
+		if ra.e.portal == nil && !ra.e.see_active {
+			tri_span_plain(PERSP, F, ra, m, tri, span)
+			return
+		}
+	}
 	sp := span
 	v0, area := tri.v0, tri.area
 	when PERSP {
@@ -1667,6 +1673,106 @@ tri_span :: proc($P: typeid, $PERSP: bool, $F: Plot_Flags, ra: ^Raster, m: ^Prim
 			attr_next(&sp.b, area)
 		}
 		if linear {
+			attr_next(&sp.u, area)
+			attr_next(&sp.v, area)
+		}
+	}
+}
+
+// tri_span for a row of VRAM's kind of pixel (VRAM, the wide target at the
+// console's resolution) that plot would only colour: no mask shape, no
+// see-through, flags F specialized. What plot reads through ra, m and the
+// target is copied out before the loop: a store through the target's pixels
+// may alias any of it, so plot reloads all of it at every pixel. On a phone,
+// Fou-Lu's scenes spent about half the CPU in this loop through plot.
+@(private)
+tri_span_plain :: proc($PERSP: bool, $F: Plot_Flags, ra: ^Raster, m: ^Prim_Mode, tri: ^Tri, span: Tri_Span) #no_bounds_check {
+	TEXTURED :: .Textured in F
+	GOURAUD :: .Gouraud in F
+	LINEAR :: TEXTURED && !PERSP
+	sp := span
+	v0 := tri.v0
+	// Only what the flags use: `when` blocks share the procedure's scope.
+	when GOURAUD || LINEAR {
+		area := tri.area
+	}
+	when PERSP {
+		v1, v2 := tri.v1, tri.v2
+		d0, d1, d2 := tri.d0, tri.d1, tri.d2
+		pw := tri.pw
+		u_lo, u_hi, v_lo, v_hi := tri.u_lo, tri.u_hi, tri.v_lo, tri.v_hi
+	}
+	when TEXTURED {
+		tm := ra.tm
+	}
+	read := tri.read
+	t := ra.t
+	pix := raw_data(t.pix)
+	row, wrap := (sp.y & (t.h - 1)) * t.w, t.w - 1
+	abr := ra.e.st.abr
+	dither := m.dither
+	ds := DITHER[sp.y & 3]
+	doors := ra.e.depth_on
+	door, walk := m.door, depth_walk.now
+	door_pix, walk_pix := raw_data(t.door), raw_data(t.walk)
+	for x := sp.x; x <= sp.x_end; x += 1 {
+		tu, tv: i32
+		when LINEAR {
+			tu, tv = i32(sp.u.q), i32(sp.v.q)
+		}
+		when PERSP {
+			if pw.shift > 0 {
+				sp.pu, sp.pv, sp.pd = persp_sums(sp.a0, sp.a1, sp.a2, v0, v1, v2, pw)
+				sp.a0 += d0
+				sp.a1 += d1
+				sp.a2 += d2
+			}
+			// Nearest texel, kept within the corners' coordinates.
+			tu = clamp((persp_coord(sp.pu, sp.pd) + 128) >> 8, u_lo, u_hi)
+			tv = clamp((persp_coord(sp.pv, sp.pd) + 128) >> 8, v_lo, v_hi)
+			sp.pu += sp.dpu
+			sp.pv += sp.dpv
+			sp.pd += sp.dpd
+		}
+		if read.ok {
+			tu = clamp(tu, read.u.x, read.u.y)
+			tv = clamp(tv, read.tv.x, read.tv.y)
+		}
+		r, g, b := v0.r, v0.g, v0.b
+		when GOURAUD {
+			r, g, b = i32(sp.r.q), i32(sp.g.q), i32(sp.b.q)
+		}
+		// plot's u16 colour, blend and mask bit, as it does them.
+		tx := u16(0)
+		semi := .Semi in F
+		when TEXTURED {
+			tx = map_texel(&tm, tu, tv)
+			semi = semi && tx & 0x8000 != 0
+		}
+		if !TEXTURED || tx != 0 {
+			i := row + (x & wrap)
+			d := dither ? ds[x & 3] : 0
+			c: u16
+			when TEXTURED {
+				c = to5(i32(tx & 31) * r >> 4, d) | to5(i32((tx >> 5) & 31) * g >> 4, d) << 5 | to5(i32((tx >> 10) & 31) * b >> 4, d) << 10 | (tx & 0x8000)
+			} else {
+				c = to5(r, d) | to5(g, d) << 5 | to5(b, d) << 10
+			}
+			if semi {
+				c = blend5(abr, pix[i], c)
+			}
+			if doors {
+				door_pix[i] = door
+				walk_pix[i] = walk
+			}
+			pix[i] = c | 0x8000
+		}
+		when GOURAUD {
+			attr_next(&sp.r, area)
+			attr_next(&sp.g, area)
+			attr_next(&sp.b, area)
+		}
+		when LINEAR {
 			attr_next(&sp.u, area)
 			attr_next(&sp.v, area)
 		}
