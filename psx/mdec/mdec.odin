@@ -352,3 +352,8 @@ mdec_mono_block :: proc(rd: ^Mdec_Reader, depth: u32) -> bool {
 movie_playing :: proc() -> bool {
 	return mdec.last_decode != 0 && cpu.presents - mdec.last_decode < MOVIE_GRACE
 }
+
+// The present at which the last movie frame began to decode; 0 before any.
+decoded_at :: proc() -> u64 {
+	return mdec.last_decode
+}
