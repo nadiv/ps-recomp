@@ -3,7 +3,9 @@
 // title screen, a movie) a side whose edge hardly changes along the rows (a
 // plain or graded backdrop) is carried on from its outermost column; any other
 // is mirrored out and dimmed toward the screen's edge, so it reads as a
-// surround and not as more of the picture.
+// surround and not as more of the picture. A movie's sides are always
+// mirrored: which kind a picture's edge calls for changes from one to the
+// next as the scene does, and the fill flickered between the two.
 package psx_host
 
 import sdl "vendor:sdl2"
