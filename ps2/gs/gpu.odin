@@ -915,6 +915,82 @@ tex_spans :: proc(t: ^Tex) -> (spans: [7][2]u32, n: int) {
 	return
 }
 
+// The texels one axis of a primitive's samples reads, given the box of its
+// vertices' coordinates on it, a0..a1 (wrap_coord in prim.frag): one or two
+// ranges, two when a repeat runs past the texture's edge to the other side.
+// A repeat that covers the axis, and a region repeat, read every texel up to
+// the last tex_spans takes.
+@(private)
+box_axis :: proc(a0, a1: i32, wm, size, lo, hi: u32) -> (r: [2][2]i32, n: int) {
+	s := i32(size)
+	switch wm {
+	case 0:
+		if a1 - a0 + 1 >= s {return {{0, s - 1}, {}}, 1}
+		b0, b1 := a0 & (s - 1), a1 & (s - 1)
+		if b0 <= b1 {return {{b0, b1}, {}}, 1}
+		return {{0, b1}, {b0, s - 1}}, 2
+	case 1:
+		return {{clamp(a0, 0, s - 1), clamp(a1, 0, s - 1)}, {}}, 1
+	case 2:
+		if lo <= hi {return {{clamp(a0, i32(lo), i32(hi)), clamp(a1, i32(lo), i32(hi))}, {}}, 1}
+		return {{0, max(s - 1, i32(hi))}, {}}, 1 // an empty region: GLSL leaves clamp's result undefined
+	}
+	return {{0, max(s - 1, i32(lo | hi))}, {}}, 1
+}
+
+// The pages of level 0 a primitive of kind samples, for hw_snap: the box of
+// its vertices' texture coordinates, one texel wider each way (bilinear's
+// second tap, the interpolation's rounding), under the texture's wrap, as
+// one span per row of pages and range of columns. Perspective interpolation
+// with every Q above 0 keeps each sample's coordinates inside that box; a
+// sprite divides both corners by its second vertex's Q (hw_draw). ok is
+// false where the box bounds nothing: points and lines, a Q of 0 or below
+// (or NaN), levels past 0 in use, a base off a page's start, a texture not
+// a power of two a side or wider than its buffer.
+@(private)
+tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: bool) {
+	t := &c.tex
+	nv := 0
+	switch kind {
+	case 3, 4, 5: nv = 3
+	case 6: nv = 2
+	case: return
+	}
+	if t.mmin >= 2 && t.mxl > 0 || t.tbp % 32 != 0 {return}
+	if t.w & (t.w - 1) != 0 || t.h & (t.h - 1) != 0 {return}
+	lo, hi := [2]f32{max(f32), max(f32)}, [2]f32{-max(f32), -max(f32)}
+	for &v in queue[:nv] {
+		uv := [2]f32{v.u, v.v}
+		if !c.fst {
+			q := kind == 6 ? queue[1].q : v.q
+			if !(q > 0) {return} // negated, so a NaN fails
+			uv = {v.s / q * f32(t.w), v.t / q * f32(t.h)}
+		}
+		lo, hi = linalg.min(lo, uv), linalg.max(hi, uv)
+	}
+	BIG :: f32(1 << 20)
+	if !(lo.x > -BIG && lo.y > -BIG && hi.x < BIG && hi.y < BIG) {return}
+	xs, nx := box_axis(i32(math.floor(lo.x)) - 1, i32(math.floor(hi.x)) + 1, t.wms, t.w, t.minu, t.maxu)
+	ys, ny := box_axis(i32(math.floor(lo.y)) - 1, i32(math.floor(hi.y)) + 1, t.wmt, t.h, t.minv, t.maxv)
+	pw, ph := page_dims(t.psm)
+	per_row := t.tbw
+	if t.psm == PSMT8 || t.psm == PSMT4 {per_row >>= 1}
+	for x in xs[:nx] {
+		if per_row == 0 || u32(x[1]) / pw >= per_row {return}
+	}
+	for y in ys[:ny] {
+		for py in u32(y[0]) / ph ..= u32(y[1]) / ph {
+			for x in xs[:nx] {
+				if n == len(spans) {return 0, false}
+				px := u32(x[0]) / pw
+				spans[n] = {t.tbp / 32 + py * per_row + px, u32(x[1]) / pw - px + 1}
+				n += 1
+			}
+		}
+	}
+	return n, true
+}
+
 // The pages from the first of spans to the last, as one span.
 @(private)
 spans_union :: proc(spans: [][2]u32) -> [2]u32 {
@@ -1268,10 +1344,11 @@ own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 	return true
 }
 
-// The primitive's state index, appending the state if it changed. own:
+// The primitive's state index, appending the state if it changed, for a
+// primitive of kind (hw_draw). own:
 // own_pixel holds for the primitive.
 @(private)
-hw_state :: proc(c: ^Ctx, own: bool) -> u32 {
+hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 	t := &c.tex
 	// c is draw's ctx_cur, decoded at ctx_key. The same context gives the
 	// same state while its CLUT copy and decoded texture stand: the CLUT's
@@ -1378,7 +1455,17 @@ hw_state :: proc(c: ^Ctx, own: bool) -> u32 {
 				st.flags |= OWN_FLAG
 				hw.own_draws += 1
 			} else {
-				hw_snap(levels[:nl], tex_rbits(t.psm))
+				// Only the pages the primitive samples: the rest keep their
+				// written bits for the primitive that samples them. The fast
+				// paths above never skip that one's copy: this primitive's
+				// prim_write moves hw.seq past hw.dec_seq (hw_draw keeps
+				// dec_seq behind when the texture meets the frame).
+				box: [128][2]u32 = ---
+				if nb, ok := tex_box_spans(c, kind, &box); ok {
+					hw_snap(box[:nb], tex_rbits(t.psm))
+				} else {
+					hw_snap(levels[:nl], tex_rbits(t.psm))
+				}
 				f += {.SNAP}
 				st.flags = transmute(u32)f
 				hw.snap_draws += 1
@@ -1481,7 +1568,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		s = &hw.slots[hw.cur]
 	}
 	hw_flush_upload()
-	st := hw_state(c, c.tme && !own_off && own_pixel(c, kind))
+	st := hw_state(c, kind, c.tme && !own_off && own_pixel(c, kind))
 	if !hw.fb_marked && (pages_alias(hw.fb_pages, hw.fb_key) || pages_alias(hw.z_pages, hw.z_key) || pages_hit(&hw.tex_read, hw.fb_pages) || pages_hit(&hw.tex_read, hw.z_pages)) {
 		hw_split()
 	}

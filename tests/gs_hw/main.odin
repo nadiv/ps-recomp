@@ -121,6 +121,10 @@ CASES := [?]Case {
 	{"mask z24", mask_z24},
 	{"mask ct32", mask_ct32},
 	{"mask fbmsk", mask_fbmsk},
+	{"box far", box_far},
+	{"box bilinear", box_bilinear},
+	{"box repeat", box_repeat},
+	{"box region", box_region},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -537,6 +541,100 @@ mask_ct32 :: proc() {
 mask_fbmsk :: proc() {
 	mask_fbmsk_setup()
 	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
+}
+
+// The box cases: the frame (TBW 4) as a 256 x 256 texture, sprites that
+// sample a small window of it, untextured sprites writing its pages
+// between. The GPU GS copies only the pages a primitive's UV box reaches,
+// one texel wider each way, under the texture's wrap: each case fails when
+// one of those is left out.
+
+// An untextured sprite over frame rows y..y + h - 1, the full width.
+@(private = "file")
+fill_rows :: proc(y, h, rgba, z: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, rgba)
+	gs.gs_write(0x05, (y << 4) << 16 | z << 32)
+	gs.gs_write(0x05, W << 4 | ((y + h) << 4) << 16 | z << 32)
+}
+
+// A textured sprite over frame rows y..y + h - 1, the full width, UV
+// (u0, v0) to (u1, v1) in 1/16 texels.
+@(private = "file")
+tex_rows :: proc(y, h, u0, v0, u1, v1, z: u64) {
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, u0 | v0 << 16)
+	gs.gs_write(0x05, (y << 4) << 16 | z << 32)
+	gs.gs_write(0x03, u1 | v1 << 16)
+	gs.gs_write(0x05, W << 4 | ((y + h) << 4) << 16 | z << 32)
+}
+
+// A colour of pass p, salt s.
+@(private = "file")
+box_rgba :: proc(p, s: u64) -> u64 {return 0x80000000 | (p * 0x050709 + s * 0x302010) & 0xffffff}
+
+// Clamp. Texture rows 0..31 to frame rows 64..95, then rows 128..159 to
+// rows 192..223, both written just before: the first copy leaves rows
+// 128..159 stale, and the second must copy them.
+@(private = "file")
+box_far :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
+}
+
+@(private = "file")
+box_far_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 1 << 2, tex0(0, 4, 8, 8))
+}
+
+@(private = "file")
+box_far_pass :: proc(p: u64) {
+	fill_rows(0, 32, box_rgba(p, 1), p)
+	fill_rows(128, 32, box_rgba(p, 2), p)
+	tex_rows(64, 32, 8, 8, W << 4 + 8, 32 << 4 + 8, p)
+	tex_rows(192, 32, 8, 128 << 4 + 8, W << 4 + 8, 160 << 4 + 8, p)
+}
+
+// Clamp, bilinear. Texture rows 0..63 filled with one colour, then texel
+// rows 16 to 31.94 stretched over 64 frame rows: at scale 1 the last row
+// samples v 31.69, whose second tap reads row 32, the next page, past the
+// vertices' box. Every tap is the fill's colour, so any filter weights give
+// it exactly.
+@(private = "file")
+box_bilinear :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 1 << 2, tex0(0, 4, 8, 8))
+	gs.gs_write(0x14, 1 << 5 | 1 << 6) // TEX1_1: MMAG and MMIN linear
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 64, box_rgba(p, 3), p)
+		tex_rows(128, 64, 0, 16 << 4, W << 4, 32 << 4 - 1, p)
+	}
+}
+
+// Repeat. Texture rows 240.5..272.5, wrapping to rows 0..16, which the
+// fill writes just before.
+@(private = "file")
+box_repeat :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8))
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 32, box_rgba(p, 4), p)
+		tex_rows(64, 32, 8, 240 << 4 + 8, W << 4 + 8, 272 << 4 + 8, p)
+	}
+}
+
+// Region clamp to rows 0..31. Texture rows 100.5..132.5, all clamped to row
+// 31, which the fill writes just before: no texel of the vertices' box.
+@(private = "file")
+box_region :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 31 << 34, tex0(0, 4, 8, 8))
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 32, box_rgba(p, 5), p)
+		tex_rows(128, 32, 8, 100 << 4 + 8, W << 4 + 8, 132 << 4 + 8, p)
+	}
 }
 
 @(private = "file")
@@ -1546,7 +1644,10 @@ dec_fresh :: proc(scale: u32) {
 // no others. A sprite writing rows 0..32 (a pixel either side) marks pages
 // 0..7, and the copy writing rows 63..96 pages 4..15: 8 to 16 a pass. Pages
 // no primitive writes are copied in the first pass only. Mip level 1 on the
-// frame is copied each pass; levels apart from the frame not at all.
+// frame is copied each pass; levels apart from the frame not at all. Box
+// far copies only the pages of each sprite's UV box, a texel wider: rows
+// 0..33 (pages 0..7) and 127..161 (pages 12..23), 20 a pass; copying every
+// written page took 36.
 @(private = "file")
 snap_pages :: proc(scale: u32) {
 	Snap :: struct {
@@ -1566,6 +1667,7 @@ snap_pages :: proc(scale: u32) {
 		{"mask z24", mask_z24_setup, alpha_rows, true, 0, 0},
 		{"mask ct32", mask_ct32_setup, alpha_rows, true, 4 * N, 8 * N},
 		{"mask fbmsk", mask_fbmsk_setup, alpha_rows, true, 0, 0},
+		{"box far", box_far_setup, box_far_pass, true, 20 * N, 20 * N},
 	}
 	for c in cases {
 		c.setup()
