@@ -146,10 +146,15 @@ wide_vertex :: #force_inline proc(v: Vertex, dx: i32) -> Vertex {
 }
 
 // Whether a draw of mode m under st may be stretched over the margins when it
-// covers the console's width: flat 2D drawing across the whole buffer.
+// covers the console's width: flat 2D drawing across the whole buffer. A
+// polygon of the scene has every corner projected (m.persp); a 2D shape can
+// still take a depth from one corner that falls on a projected vertex by
+// chance. BOF4's moon scene cancels an additive full-screen quad with a
+// subtractive one, and when only the subtractive one took a depth, the
+// margins kept the additive one's colour.
 @(private = "file")
 wide_stretches :: #force_inline proc(m: ^Prim_Mode, st: ^Draw_State) -> bool {
-	return !m.textured && !m.depth && st.x1 == 0 && st.x2 == WIDE_COLS - 1
+	return !m.textured && !m.persp && st.x1 == 0 && st.x2 == WIDE_COLS - 1
 }
 
 // A polygon's wide copy: its corners vs, or for a world polygon its fan. With
