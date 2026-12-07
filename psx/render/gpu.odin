@@ -1691,18 +1691,24 @@ tri_span_plain :: proc($PERSP: bool, $F: Plot_Flags, ra: ^Raster, m: ^Prim_Mode,
 	GOURAUD :: .Gouraud in F
 	LINEAR :: TEXTURED && !PERSP
 	sp := span
-	v0, area := tri.v0, tri.area
+	v0 := tri.v0
+	// Only what the flags use: `when` blocks share the procedure's scope.
+	when GOURAUD || LINEAR {
+		area := tri.area
+	}
 	when PERSP {
 		v1, v2 := tri.v1, tri.v2
 		d0, d1, d2 := tri.d0, tri.d1, tri.d2
 		pw := tri.pw
+		u_lo, u_hi, v_lo, v_hi := tri.u_lo, tri.u_hi, tri.v_lo, tri.v_hi
 	}
-	u_lo, u_hi, v_lo, v_hi := tri.u_lo, tri.u_hi, tri.v_lo, tri.v_hi
+	when TEXTURED {
+		tm := ra.tm
+	}
 	read := tri.read
 	t := ra.t
 	pix := raw_data(t.pix)
 	row, wrap := (sp.y & (t.h - 1)) * t.w, t.w - 1
-	tm := ra.tm
 	abr := ra.e.st.abr
 	dither := m.dither
 	ds := DITHER[sp.y & 3]
