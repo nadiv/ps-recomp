@@ -606,6 +606,7 @@ frame_rgb :: proc(px: []u32) -> []u8 {
 // VRAM as RGB888 read as 15-bit color, in temp memory.
 @(private)
 vram_rgb :: proc() -> []u8 {
+	render.raster_sync()
 	out := make([]u8, render.VRAM_W * render.VRAM_H * 3, context.temp_allocator)
 	for c, i in render.vram {
 		out[i * 3] = u8(c & 0x1f) << 3
@@ -626,10 +627,16 @@ convert_area :: proc(x, y, w, h: i32, depth24: bool, dst: []u32, extra_step := -
 	k := render.shown_target().shift
 	if wider {
 		// The wide target's draws may still be queued, at any resolution.
-		render.raster_sync()
+		render.raster_sync_wide_rows(y, h)
 	}
 	assert(len(dst) >= int((w << k) * (h << k)), "conversion target too small")
 	if k == 0 {
+		if !wider {
+			// A walk's batch may still be drawn (raster_fly), into the
+			// buffer the game draws next, as a rule: not the one shown. A
+			// 24-bit pixel is a VRAM pixel and a half.
+			render.raster_fly_read(x, y, depth24 ? (w * 3 + 1) / 2 : w, h)
+		}
 		convert_rows(&c, 0, h)
 		return
 	}
@@ -1112,7 +1119,7 @@ frame_black :: proc() -> bool {
 	}
 	fw, fh := frame_size()
 	s := Frame_Scan{bytes = slice.to_bytes(frame_pixels()[:fw * fh])}
-	render.raster_parallel(proc(band, bands: i32, data: rawptr) {
+	render.raster_spare(proc(band, bands: i32, data: rawptr) {
 			s := (^Frame_Scan)(data)
 			lo, hi := render.band_run(0, i32(len(s.bytes)), band, bands)
 			for b in s.bytes[lo:hi] {
@@ -1144,7 +1151,7 @@ Frame_Scan :: struct {
 picture_still :: proc() {
 	fw, fh := frame_size()
 	s := Frame_Scan{bytes = slice.to_bytes(frame_pixels()[:max(fw * fh, 0)])}
-	render.raster_parallel(proc(band, bands: i32, data: rawptr) {
+	render.raster_spare(proc(band, bands: i32, data: rawptr) {
 			s := (^Frame_Scan)(data)
 			lo, hi := render.band_run(0, i32(len(s.bytes)), band, bands)
 			s.hash[band] = xxhash.XXH3_64(s.bytes[lo:hi])
