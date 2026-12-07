@@ -57,7 +57,17 @@ Draw :: struct {
 	},
 }
 
-MAX_BANDS :: 8
+// Raster threads at most (the pool's workers; the caller makes one more).
+MAX_THREADS :: 8
+
+// Bands per raster thread. The jobs, a band each, are taken in turn as
+// threads come free, so one on a slower core (a phone's little cores, a
+// Mac's efficiency ones) takes fewer of them. With a band per thread, every
+// drawing of the queues waited for the slowest core's band: in Fou-Lu's
+// temple, seen whole, 8% of the frame on a Mac.
+BANDS_PER_THREAD :: 4
+
+MAX_BANDS :: MAX_THREADS * BANDS_PER_THREAD
 
 // Draws the stream holds at once.
 @(private)
@@ -128,8 +138,9 @@ raster: struct {
 	// The hi-res target's passes and VRAM's, one of each per band.
 	passes:        [MAX_BANDS]Raster,
 	native_passes: [MAX_BANDS]Raster,
-	// The thread pool: `bands` workers and the caller, who take the jobs
-	// 0 ..< jobs in turn (raster_take).
+	// The thread pool: `threads` workers and the caller, who take the jobs
+	// 0 ..< jobs in turn (raster_take); a job is one of `bands`.
+	threads: i32,
 	bands:   i32,
 	started: bool,
 	go:      sync.Sema,
@@ -243,8 +254,9 @@ raster_pool :: proc() -> i32 {
 		// core count is 1: more would only run one after another.
 		raster.bands = 1
 		if core.THREADS {
-			raster.bands = i32(clamp(os.get_processor_core_count() / 2, 1, MAX_BANDS))
-			for _ in 0 ..< raster.bands {
+			raster.threads = i32(clamp(os.get_processor_core_count() / 2, 1, MAX_THREADS))
+			raster.bands = raster.threads * BANDS_PER_THREAD
+			for _ in 0 ..< raster.threads {
 				thread.start(thread.create(raster_worker))
 			}
 		}
@@ -265,7 +277,7 @@ raster_launch :: proc(job: proc(band, bands: i32, data: rawptr), data: rawptr, n
 	}
 	raster.job, raster.data = job, data
 	raster.next, raster.jobs = 0, n
-	helpers := int(min(n - 1, raster.bands))
+	helpers := int(min(n - 1, raster.threads))
 	sync.wait_group_add(&raster.done, helpers)
 	sync.sema_post(&raster.go, helpers)
 	raster_take()

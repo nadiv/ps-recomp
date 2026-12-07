@@ -1474,6 +1474,8 @@ tri_rows :: proc($P: typeid, ra: ^Raster, m: ^Prim_Mode, tri: ^Tri) #no_bounds_c
 	step := i32(gte.SUB_PIXEL) >> ra.t.shift
 	for y := tri.min_y; y <= tri.max_y; y += 1 {
 		if !raster_mine(ra, y) {
+			// The rest of the band's rows are another pass's too.
+			y |= 1 << BAND_SHIFT - 1
 			continue
 		}
 		w0 := edge(v1, v2, min_x * step, y * step)
