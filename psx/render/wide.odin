@@ -591,12 +591,13 @@ wide_ghost_flush :: proc() {
 	if wide.margin == 0 {
 		return
 	}
-	raster_sync()
+	raster_sync_ghosts()
 	g := &wide.t.ghost
 	if g.lo.x >= g.hi.x || g.lo.y >= g.hi.y {
 		return
 	}
 	if wide.t.shift == 0 {
+		raster_wait()
 		ghost_rows(u16, &wide.t, g.lo.y, g.hi.y, g.lo.x, g.hi.x)
 	} else {
 		raster_parallel(proc(band, bands: i32, data: rawptr) {

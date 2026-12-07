@@ -544,6 +544,15 @@ Prim_Mode :: struct {
 }
 
 vram_at :: #force_inline proc(x, y: i32) -> ^u16 #no_bounds_check {
+	// The CPU's way in (the game's tools, the port's): read or written, it
+	// waits for a batch in flight that meets the pixel (raster_fly).
+	raster_fly_write(x, y, 1, 1)
+	return vram_pixel(x, y)
+}
+
+// VRAM pixel x, y (wrapping), for the drawing itself.
+@(private)
+vram_pixel :: #force_inline proc(x, y: i32) -> ^u16 #no_bounds_check {
 	return &vram[(y & (VRAM_H - 1)) * VRAM_W + (x & (VRAM_W - 1))]
 }
 
@@ -603,11 +612,11 @@ tp_texel :: #force_inline proc(tm: ^Texel_Map, $TP: u32, row: i32, u: u32) -> u1
 	when TP == 0 {
 		w := vram[row + ((tm.tex_x + i32(u >> 2)) & (VRAM_W - 1))]
 		idx := i32((w >> ((u & 3) * 4)) & 0xf)
-		return vram_at(tm.clut_x + idx, tm.clut_y)^
+		return vram_pixel(tm.clut_x + idx, tm.clut_y)^
 	} else when TP == 1 {
 		w := vram[row + ((tm.tex_x + i32(u >> 1)) & (VRAM_W - 1))]
 		idx := i32((w >> ((u & 1) * 8)) & 0xff)
-		return vram_at(tm.clut_x + idx, tm.clut_y)^
+		return vram_pixel(tm.clut_x + idx, tm.clut_y)^
 	} else {
 		return tm.src[row + ((tm.tex_x + i32(u)) & (VRAM_W - 1))]
 	}
@@ -868,7 +877,7 @@ gpu_ghost_flush :: proc() {
 		if gpu_vk.on {
 			raster_native_run()
 		} else {
-			raster_sync()
+			raster_sync_ghosts()
 		}
 		sync_cause = .Other
 	}
@@ -880,6 +889,8 @@ gpu_ghost_flush :: proc() {
 		} else if streamed && t.shift == 0 {
 			stream_ghost_flush(&t)
 			continue
+		} else if g.lo.x >= g.hi.x || g.lo.y >= g.hi.y {
+			// None to lay: the pool may draw on (raster_fly).
 		} else if t.shift > 0 {
 			k := t.shift
 			hi_touch(g.lo.x >> k, g.lo.y >> k, ((g.hi.x - 1) >> k) - (g.lo.x >> k) + 1, ((g.hi.y - 1) >> k) - (g.lo.y >> k) + 1)
@@ -889,6 +900,7 @@ gpu_ghost_flush :: proc() {
 					ghost_rows(u32, t, y0, y1, t.ghost.lo.x, t.ghost.hi.x)
 				}, &t)
 		} else {
+			raster_wait()
 			ghost_rows(u16, &t, g.lo.y, g.hi.y, g.lo.x, g.hi.x)
 		}
 		g.lo, g.hi = {t.w, t.h}, {0, 0}
@@ -2684,9 +2696,9 @@ vram_replace :: proc(src: ^[VRAM_W * VRAM_H]u16, keep := [4]i32{}) #no_bounds_ch
 // Write VRAM pixel x, y as the CPU does (uploads, game code poking
 // textures): the hi-res target takes it as a block.
 vram_put :: proc(x, y: i32, c: u16) #no_bounds_check {
-	raster_sync()
+	raster_sync_write(x, y, 1, 1)
 	hi_touch(x, y, 1, 1)
-	vram_at(x, y)^ = c
+	vram_pixel(x, y)^ = c
 	wide_mirror(x & (VRAM_W - 1), y & (VRAM_H - 1), 1, 1)
 	if target_count == 2 {
 		t := &targets[1]
@@ -2707,7 +2719,7 @@ vram_put_run :: proc(x0, y: i32, px: []u16) #no_bounds_check {
 	n := i32(len(px))
 	x := x0 & (VRAM_W - 1)
 	assert(x + n <= VRAM_W, "a VRAM run leaves its row")
-	raster_sync()
+	raster_sync_write(x, y, n, 1)
 	hi_touch(x, y, n, 1)
 	row := vram[(y & (VRAM_H - 1)) * VRAM_W + x:][:n]
 	set: u16 = gpu.set_mask ? 0x8000 : 0
