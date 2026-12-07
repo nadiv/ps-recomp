@@ -952,7 +952,11 @@ present :: proc() {
 			host.shown_w, host.shown_h = fw, fh
 			host.shown_wide = widescreen_on()
 			if touch_ui && !host.shown_wide {
-				host.shown_edges = side_edges(frame_pixels(), fw, fh, host.shown_edges)
+				// A movie's sides are mirrored throughout: judged for each
+				// picture, they changed with its content (the opening
+				// movie's 57 times in 3600 presents, a side every few
+				// presents, one carried while the other was mirrored).
+				host.shown_edges = mdec.movie_playing() ? {} : side_edges(frame_pixels(), fw, fh, host.shown_edges)
 			}
 		}
 	}
