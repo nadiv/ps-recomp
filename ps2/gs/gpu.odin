@@ -1208,12 +1208,21 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 // PSMT8H, PSMT4HL or PSMT4HH (an index in the alpha bits of the pixel,
 // looked up in the CLUT as it stands), point sampled at level 0, and at
 // each vertex the texel less than half a texel off the pixel's centre
-// (|u - x - 0.5| < 0.5) and inside the texture, so no wrap moves it; in
-// region clamp also inside the region (minu <= u < maxu + 1), so the clamp
-// cannot move it either (region repeat is refused). With Q the same at
-// each vertex the texel is affine in the pixel, so the pixels between the
-// vertices, and every sample point of a pixel at scale > 1, sample their
-// own positions and stay inside the region too: floor(u) is x. prim.frag
+// (|u - x - 0.5| < 0.5). With Q the same at each vertex the texel is affine
+// in the pixel, so every pixel the primitive covers samples its own
+// position: floor(u) is x. The vertices themselves may lie outside the
+// texture (Jak's intro draws fans reaching 90 texels past it, cut by the
+// scissor) or on the right or bottom edge one past the region: what must
+// lie inside the texture, so no wrap moves a sample, and in region clamp
+// inside the region (minu <= x <= maxu), so the clamp cannot move one
+// either, is the rect of pixels the primitive can cover, floor(lo) to
+// ceil(hi) - 1 of its vertices' box each way, cut to the scissor: the
+// software GS covers from ceil(lo) (draw.odin's sprite and triangle spans),
+// but at scale > 1 the GPU also samples between those whole-pixel points,
+// and one past lo lies in pixel floor(lo) (Ratchet & Clank 2 draws slivers
+// under a pixel wide, which cover no whole-pixel point at all). A primitive
+// whose rect is empty draws nothing at any scale. Region repeat
+// is refused. prim.frag
 // reads such a texel in place inside the interlock, where it
 // reads the pixel to blend, which in primitive order is the value hw_snap's
 // copy before the primitive holds.
@@ -1239,6 +1248,7 @@ own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 		return false
 	}
 	q := queue[0].q
+	lo, hi := [2]f32{queue[0].x, queue[0].y}, [2]f32{queue[0].x, queue[0].y}
 	for &v in queue[:n] {
 		u, w := v.u, v.v
 		if !c.fst {
@@ -1247,10 +1257,14 @@ own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 		}
 		du, dv := u - v.x - 0.5, w - v.y - 0.5
 		// Negated, so a NaN fails.
-		if !(abs(du) < 0.5 && abs(dv) < 0.5 && u >= 0 && w >= 0 && u < f32(t.w) && w < f32(t.h)) {return false}
-		if t.wms == 2 && !(u >= f32(t.minu) && u < f32(t.maxu + 1)) {return false}
-		if t.wmt == 2 && !(w >= f32(t.minv) && w < f32(t.maxv + 1)) {return false}
+		if !(abs(du) < 0.5 && abs(dv) < 0.5) {return false}
+		lo, hi = linalg.min(lo, [2]f32{v.x, v.y}), linalg.max(hi, [2]f32{v.x, v.y})
 	}
+	x0, y0 := max(i32(math.floor(lo.x)), c.sx0), max(i32(math.floor(lo.y)), c.sy0)
+	x1, y1 := min(i32(math.ceil(hi.x)) - 1, c.sx1), min(i32(math.ceil(hi.y)) - 1, c.sy1)
+	if x0 < 0 || y0 < 0 || x1 >= i32(t.w) || y1 >= i32(t.h) {return false}
+	if t.wms == 2 && !(x0 >= i32(t.minu) && x1 <= i32(t.maxu)) {return false}
+	if t.wmt == 2 && !(y0 >= i32(t.minv) && y1 <= i32(t.maxv)) {return false}
 	return true
 }
 

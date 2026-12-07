@@ -49,6 +49,13 @@
 // Four more draw that frame in region clamp or repeat: read in place when
 // the clamp region holds every vertex's texel, from the copies when the
 // clamp moves one, Q differs between vertices or the region repeats.
+// Six more bound own_pixel by the pixels a primitive covers, not its
+// vertices: sprites whose last corner lies past the region but whose last
+// pixel does not (in place) or does (copied), strips cut by a scissor to the
+// region (in place), strips reaching past the texture (copied), strips
+// the scissor leaves empty (in place: they draw nothing), and sprites
+// whose left and top edges lie half a pixel into the region's first pixel
+// (copied: at scale > 1 a sample point there lies in pixel 0).
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -120,6 +127,14 @@ CASES := [?]Case {
 	{"own pixel region", own_region},
 	{"own pixel region out", own_region_out},
 	{"own pixel region repeat", own_region_rep},
+	{"own pixel sprite edge", own_sprite_edge},
+	// not own_sprite_over: its pixel 199 reads texel 198, which the same
+	// sprite wrote first in the software GS's order but not in its copy
+	// (own_copied checks it)
+	{"own pixel scissor", own_scissor},
+	{"own pixel texture out", own_tex_out},
+	{"own pixel cut", own_cut},
+	{"own pixel sprite half", own_sprite_half},
 	// not own_region_q: drawn from copies it ends one word apart from the
 	// software GS, at a2d6aba too (perspective Q, own_copied checks it)
 	{"clut repeat", clut_repeat},
@@ -636,6 +651,8 @@ OWN_T :: 40
 // the pixel's interlock (gs/gpu.odin own_pixel), not from a copy.
 @(private = "file")
 OWN_PASSES :: 4
+// The square's primitives: OWN_PASSES passes of 2 triangles a tile.
+OWN_PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
 
 @(private = "file")
 own_pixel :: proc() {
@@ -710,22 +727,96 @@ own_region_q :: proc() {
 	own_square(1.25)
 }
 
+// own_pixel as sprites, one a tile, in region clamp to 0..199 each way: the
+// right and bottom tiles' second corner lies on pixel 200 (texel 200.5 or
+// 200.57, past maxu + 1), but a sprite covers its pixels up to the one
+// before that corner, 199 at most, all inside the region, so the GPU GS
+// reads in place.
 @(private = "file")
-own_square :: proc(q_odd: f32 = 1) {
+own_sprite_edge :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 199 << 14 | 199 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(sprite = true)
+}
+
+// own_sprite_edge in region 0..198: the right and bottom tiles cover pixel
+// 199, which the clamp moves to texel 198, so the GPU GS must read them
+// from a copy.
+@(private = "file")
+own_sprite_over :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 198 << 14 | 198 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(sprite = true)
+}
+
+// own_pixel in region clamp 0..179 under a scissor of 0..179 (as Jak's
+// intro draws fans reaching past the texture): the right and bottom tiles'
+// vertices lie past the region, but the scissor cuts every pixel they
+// cover to it, so the GPU GS reads in place.
+@(private = "file")
+own_scissor :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 179 << 14 | 179 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	gs.gs_write(0x40, 179 << 16 | 179 << 48) // SCISSOR_1
+	own_square()
+}
+
+// own_pixel on a texture of 128 x 128 (repeat): the tiles reaching pixel
+// 128 or past (16 of 25) sample texels the wrap moves, so the GPU GS must
+// read them from a copy.
+@(private = "file")
+own_tex_out :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 7, 7) &~ (1 << 35))
+	own_square(tdim = 128)
+}
+
+// own_sprite_edge in region 1..199 with the left and top edges at pixel 0.5:
+// the software GS covers from pixel 1, but at scale > 1 a sample point at
+// 0.5 lies in pixel 0, which the clamp moves to texel 1, so the GPU GS must
+// read the left column's and top row's tiles from a copy.
+@(private = "file")
+own_sprite_half :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 1 << 4 | 199 << 14 | 1 << 24 | 199 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(sprite = true, half0 = true)
+}
+
+// own_pixel under a scissor of 0..119: the tiles from pixel 120 (16 of 25)
+// cover no pixel, at any scale, so the GPU GS reads every tile in place.
+@(private = "file")
+own_cut :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35))
+	gs.gs_write(0x40, 119 << 16 | 119 << 48) // SCISSOR_1
+	own_square()
+}
+
+// The own_pixel square: OWN_PASSES passes of a triangle strip a tile (q_odd
+// the Q of every other vertex) or, with sprite, a sprite a tile, each vertex
+// at texel (pixel + 0.5 or 0.57) of a texture tdim texels a side; with
+// half0 the vertices at pixel 0 lie at 0.5 instead.
+@(private = "file")
+own_square :: proc(q_odd: f32 = 1, sprite := false, tdim: f32 = 256, half0 := false) {
 	for p in 1 ..= u32(OWN_PASSES) {
 		rgb := 0x40 + 0x18 * p
 		col := u64(0x80 << 24 | rgb << 16 | rgb << 8 | rgb)
 		for ty: u32 = 0; ty < OWN_N; ty += OWN_T {
 			for tx: u32 = 0; tx < OWN_N; tx += OWN_T {
-				gs.gs_write(0x00, 4 | 1 << 4) // PRIM: TRISTRIP, TME
+				gs.gs_write(0x00, sprite ? 6 | 1 << 4 : 4 | 1 << 4) // PRIM: SPRITE or TRISTRIP, TME
 				for k in u32(0) ..< 4 {
+					if sprite && (k == 1 || k == 2) {continue}
 					x, y := tx + OWN_T * (k & 1), ty + OWN_T * (k >> 1)
 					off: f32 = (x / OWN_T + y / OWN_T + p) % 2 == 0 ? 0.5 : 0.57
 					q: f32 = k & 1 == 0 ? 1 : q_odd
-					s, t := (f32(x) + off) / 256 * q, (f32(y) + off) / 256 * q
+					// In sixteenths of a pixel, half a pixel in from 0 with half0.
+					x16, y16 := x << 4, y << 4
+					if half0 && x == 0 {x16 = 8}
+					if half0 && y == 0 {y16 = 8}
+					s, t := (f32(x16) / 16 + off) / tdim * q, (f32(y16) / 16 + off) / tdim * q
 					gs.gs_write(0x02, u64(transmute(u32)s) | u64(transmute(u32)t) << 32) // ST
 					gs.gs_write(0x01, col | u64(transmute(u32)q) << 32) // RGBAQ
-					gs.gs_write(0x05, u64(x) << 4 | u64(y) << 20) // XYZ2
+					gs.gs_write(0x05, u64(x16) | u64(y16) << 16) // XYZ2
 				}
 			}
 		}
@@ -741,7 +832,7 @@ own_square :: proc(q_odd: f32 = 1) {
 // sample point right or below of a pixel's centre and an offset of 0.57
 // put in the next pixel: those layers differ, which is said, not failed.
 @(private = "file")
-own_vs_snap :: proc(scale: u32, name: string, draw: proc()) {
+own_vs_snap :: proc(scale: u32, name: string, draw: proc(), prims: u64 = OWN_PRIMS) {
 	layers :: proc(scale: u32, off: bool, draw: proc()) -> (out: [][]u32, own, snap: u64) {
 		gs.probe_hw_own_off(off)
 		o0, s0 := gs.probe_hw_own()
@@ -755,11 +846,10 @@ own_vs_snap :: proc(scale: u32, name: string, draw: proc()) {
 		}
 		return out, o1 - o0, s1 - s0
 	}
-	PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
 	own, own_n, own_snap_n := layers(scale, false, draw)
 	snap, snap_own_n, snap_n := layers(scale, true, draw)
-	if own_n != PRIMS || own_snap_n != 0 || snap_own_n != 0 || snap_n != PRIMS {
-		fail("FAIL gs_hw scale %d, %s: in place %d of %d primitives (%d copied), copies %d (%d in place)", scale, name, own_n, PRIMS, own_snap_n, snap_n, snap_own_n)
+	if own_n != prims || own_snap_n != 0 || snap_own_n != 0 || snap_n != prims {
+		fail("FAIL gs_hw scale %d, %s: in place %d of %d primitives (%d copied), copies %d (%d in place)", scale, name, own_n, prims, own_snap_n, snap_n, snap_own_n)
 	}
 	bad := 0
 	differ := make([]int, len(own), context.temp_allocator)
@@ -786,13 +876,12 @@ own_vs_snap :: proc(scale: u32, name: string, draw: proc()) {
 // A square own_pixel must refuse in part: the given count of its primitives
 // read from a copy, the rest in place.
 @(private = "file")
-own_copied :: proc(scale: u32, name: string, draw: proc(), copied: u64) {
-	PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
+own_copied :: proc(scale: u32, name: string, draw: proc(), copied: u64, prims: u64 = OWN_PRIMS) {
 	o0, s0 := gs.probe_hw_own()
 	draw()
 	o1, s1 := gs.probe_hw_own()
-	if o1 - o0 != PRIMS - copied || s1 - s0 != copied {
-		fail("FAIL gs_hw scale %d, %s: in place %d, copied %d of %d primitives, want %d copied", scale, name, o1 - o0, s1 - s0, PRIMS, copied)
+	if o1 - o0 != prims - copied || s1 - s0 != copied {
+		fail("FAIL gs_hw scale %d, %s: in place %d, copied %d of %d primitives, want %d copied", scale, name, o1 - o0, s1 - s0, prims, copied)
 	}
 }
 
@@ -869,6 +958,15 @@ child :: proc(scale: u32) -> ! {
 	own_copied(scale, "own pixel region out", own_region_out, OWN_PASSES * 9 * 2)
 	own_copied(scale, "own pixel region q", own_region_q, OWN_PASSES * 25 * 2)
 	own_copied(scale, "own pixel region repeat", own_region_rep, OWN_PASSES * 25 * 2)
+	own_vs_snap(scale, "own pixel sprite edge", own_sprite_edge, OWN_PRIMS / 2)
+	// Sprite over: the tiles on the right column or bottom row (9 of 25, one
+	// sprite each, every pass) cover pixel 199, past the region.
+	own_copied(scale, "own pixel sprite over", own_sprite_over, OWN_PASSES * 9, OWN_PRIMS / 2)
+	own_vs_snap(scale, "own pixel scissor", own_scissor)
+	own_copied(scale, "own pixel texture out", own_tex_out, OWN_PASSES * 16 * 2)
+	own_vs_snap(scale, "own pixel cut", own_cut)
+	// Sprite half: the tiles on the left column or top row (9 of 25).
+	own_copied(scale, "own pixel sprite half", own_sprite_half, OWN_PASSES * 9, OWN_PRIMS / 2)
 	os.exit(failed != 0 ? 1 : 0)
 }
 
