@@ -1,31 +1,30 @@
 #version 460
 // CLUT loads (../mem.odin `clut_load`), jobs first..first+count-1 of the
-// slot's job ring (gpu.odin `Clut_Job`), in order. Each job first sets the
-// entries of the loads skipped as hits before it (pend, gpu.odin `hw_clut`)
-// from their ring copies, in order; then entries base..base+n of the
-// persistent 512-entry CLUT come from native-resolution local memory, the
-// rest keep their value. The whole table is then copied to ring copy `out`
-// for the primitives after this load, unless out is ~0; n = 0 only copies it.
-// Invocation i reads and writes entry i only, of clut_cur and of every ring
+// slot's job ring (gpu.odin `Clut_Job`), in order: the serial walk, for a run
+// gpu.odin `hw_clut_run` does not resolve on the host (clut_list.comp). Each
+// job first sets the entries of the loads skipped as hits before it (pend,
+// gpu.odin `hw_clut`) from their ring copies, in order; then entries
+// base..base+n of the persistent 512-entry CLUT come from native-resolution
+// local memory, the rest keep their value. The whole table is then copied to
+// ring copy `out` for the primitives after this load, unless out is ~0;
+// n = 0 only copies it. The CLUT is read from cin and left in cout.
+// Invocation i reads and writes entry i only, of the CLUT and of every ring
 // copy, so the jobs need no barrier between them.
 #include "common.glsl"
+#include "clut.glsl"
 
 layout(local_size_x = 64) in;
 
 layout(push_constant) uniform PC {
-	Words vram, cur, ring, jobs;
+	Words vram, cin, cout, ring, jobs;
 	uint first, count;
 } pc;
-
-// Clut_Job: cpsm, cbp, cbw, cou, cov, csm2, n, base, out, then pend[16]
-// (ring index | base << 13 | n << 22; n = 0: none).
-const uint JOB = 25u;
 
 void main() {
 	uint i = gl_GlobalInvocationID.x;
 	VR = pc.vram;
 	LB = 0u;
-	uint v = pc.cur.w[i];
+	uint v = pc.cin.w[i];
 	for (uint q = 0u; q < pc.count; q++) {
 		uint o = (pc.first + q) * JOB;
 		for (uint j = 0u; j < 16u; j++) {
@@ -37,26 +36,12 @@ void main() {
 		uint n = pc.jobs.w[o + 6u], base = pc.jobs.w[o + 7u];
 		uint k = (i - base) & 511u;
 		if (k < n) {
-			uint cpsm = pc.jobs.w[o], cbp = pc.jobs.w[o + 1u];
-			uint x, y, bw = 1u;
-			if (pc.jobs.w[o + 5u] != 0u) {
-				x = pc.jobs.w[o + 3u] * 16u + k;
-				y = pc.jobs.w[o + 4u];
-				bw = pc.jobs.w[o + 2u];
-			} else if (n == 256u) {
-				uint p = (k & 0xe7u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
-				x = p & 15u;
-				y = p >> 4;
-			} else {
-				x = k & 7u;
-				y = k >> 3;
-			}
-			v = read_raw(cpsm, cbp, bw, x, y);
+			v = clut_read(pc.jobs, o, k);
 		}
 		uint out_ = pc.jobs.w[o + 8u];
 		if (out_ != 0xffffffffu) {
 			pc.ring.w[out_ * 512u + i] = v;
 		}
 	}
-	pc.cur.w[i] = v;
+	pc.cout.w[i] = v;
 }

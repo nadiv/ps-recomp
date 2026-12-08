@@ -1,0 +1,55 @@
+#version 460
+// A run of CLUT loads that gpu.odin `hw_clut_run` resolved on the host: each
+// table the run leaves, the ring copy of each of its loads and the CLUT
+// after its last, as intervals of entries, each entry from one source (see
+// gpu.odin `Clut_List`). Workgroup row d makes table d, invocation x entry x:
+// one read each, of the CLUT as the run found it (cin), a ring copy made
+// before the run, or a load's local memory. No table reads another made in
+// the same run (the host composed those), so the rows need no order.
+//
+// lists: descriptor d at word 3 d (out: ring copy, or ~0 for the CLUT,
+// left in cout; then the word offset of its intervals in lists and their
+// count), the intervals after.
+#include "common.glsl"
+#include "clut.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+	Words vram, cin, cout, ring, jobs, lists;
+} pc;
+
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	uint d = gl_WorkGroupID.y * 3u;
+	VR = pc.vram;
+	LB = 0u;
+	uint out_ = pc.lists.w[d], off = pc.lists.w[d + 1u], n = pc.lists.w[d + 2u];
+	// The last interval starting at or before entry i; the first starts at
+	// 0. n <= 32 (gpu.odin CLUT_IVS): 5 halvings.
+	uint lo = 0u, hi = n;
+	for (uint s = 0u; s < 6u && hi - lo > 1u; s++) {
+		uint m = (lo + hi) >> 1;
+		if ((pc.lists.w[off + m] & 1023u) <= i) {
+			lo = m;
+		} else {
+			hi = m;
+		}
+	}
+	uint src = pc.lists.w[off + lo] >> 10;
+	uint idx = src >> 2;
+	uint v;
+	if ((src & 3u) == 0u) {
+		v = pc.cin.w[i];
+	} else if ((src & 3u) == 1u) {
+		v = pc.ring.w[idx * 512u + i];
+	} else {
+		uint o = idx * JOB;
+		v = clut_read(pc.jobs, o, (i - pc.jobs.w[o + 7u]) & 511u);
+	}
+	if (out_ == 0xffffffffu) {
+		pc.cout.w[i] = v;
+	} else {
+		pc.ring.w[out_ * 512u + i] = v;
+	}
+}

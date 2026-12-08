@@ -27,7 +27,11 @@
 // each drawn, loads with no draw between that build on each other (CSM2,
 // PSMT4 at 16..31 and 32..47), a load whose source a draw of the pass wrote,
 // and loads queued and hits pending at a snapshot save, a state file save
-// and a frame's end. One case checks that a state's own frame and
+// and a frame's end. The clut run cases keep loads in one run, whose tables
+// the GPU GS resolves on the host: a hit on a copy made in the run, loads
+// over one another across entry 511, CSM2 loads among CSM1 ones, a hit on a
+// copy made before the run, and a run of more copies than it resolves (the
+// serial walk). One case checks that a state's own frame and
 // depth writes outdate its texture lookup only when they meet the
 // texture's pages. Five check which pages the GPU GS copies for a texture
 // sharing pages with the frame: one draws a sprite then samples what it
@@ -168,6 +172,11 @@ CASES := [?]Case {
 	{"clut pass snap", clut_pass_snap},
 	{"clut pass state", clut_pass_state},
 	{"clut pass frame", clut_pass_frame},
+	{"clut run pend", clut_run_pend},
+	{"clut run overlap", clut_run_overlap},
+	{"clut run csm2", clut_run_csm2},
+	{"clut run prior", clut_run_prior},
+	{"clut run cap", clut_run_cap},
 }
 
 // Local memory after each case of each software round.
@@ -1658,6 +1667,95 @@ clut_pass_frame :: proc() {
 	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending at the end
 	gs.scanout()
 	clut_band(3, no_load(clut_tex(HA)))
+}
+
+// The clut run cases keep loads in one run of the GPU GS (hw_clut_run), whose
+// tables it resolves on the host (hw_clut_list).
+
+// In one run: A, a PSMT4 load at 16..31, B, A again (a hit on a copy made in
+// the run), a PSMT4 load at 32..47 (the hit goes in before it), then draws
+// with no load of 16..31 (A's) and all 256.
+@(private = "file")
+clut_run_pend :: proc() {
+	hit_setup(110)
+	a := clut_tex(HA)
+	clut_band(0, a)
+	clut_band(1, clut_tex(H4, true, 1))
+	clut_band(2, clut_tex(HB))
+	clut_band(3, a)
+	clut_band(4, clut_tex(H4B, true, 2))
+	clut_band(5, no_load(clut_tex(H4, true, 1)))
+	clut_band(6, no_load(a))
+}
+
+// In one run, loads over one another (the later wins): A at 496..511 and
+// 0..239, B at 0..255, PSMT4 loads at 16..31 from two sources, A at
+// 256..511; draws between read the tables across 511.
+@(private = "file")
+clut_run_overlap :: proc() {
+	hit_setup(120)
+	gs.gs_write(0x06, clut_tex(HA, false, 31))
+	clut_band(0, clut_tex(HB))
+	gs.gs_write(0x06, clut_tex(H4, true, 1))
+	clut_band(1, clut_tex(H4B, true, 1))
+	clut_band(2, no_load(clut_tex(HA, false, 31)))
+	clut_band(3, clut_tex(HA, false, 16))
+	clut_band(4, no_load(clut_tex(HB, false, 31)))
+	clut_band(5, no_load(clut_tex(HB)))
+}
+
+// In one run, CT16 CSM2 loads (256 entries from COU 0; 16 at 48..63 from COU
+// 2) among CSM1 PSMT4 and PSMT8 loads, each drawn, then a draw of all 256.
+@(private = "file")
+clut_run_csm2 :: proc() {
+	CS :: 9728 // pages 304..307: a 256-wide CT16 buffer, two rows
+	hit_setup(130)
+	picture(CS, 4, 256, 2, PSMCT16, 134)
+	gs.gs_write(0x1c, 4 | 1 << 12) // TEXCLUT: CBW 4, COU 0, COV 1
+	clut_band(0, clut_tex(CS, csm2 = true))
+	clut_band(1, clut_tex(H4, true, 1))
+	gs.gs_write(0x1c, 4 | 2 << 6) // COU 2, COV 0
+	clut_band(2, clut_tex(CS, true, 3, csm2 = true))
+	clut_band(3, clut_tex(HA, false, 16))
+	clut_band(4, no_load(clut_tex(HB)))
+	clut_band(5, no_load(clut_tex(HB, false, 24)))
+	gs.gs_write(0x1c, 4)
+}
+
+// A and a PSMT4 load at 16..31 drawn, then the pass ended (a load whose
+// source the pass drew); in the next run A again (a hit on a copy made
+// before the run), a PSMT4 load at 32..47 (the hit goes in before it), then
+// draws with no load of 16..31 (A's) and all 256.
+@(private = "file")
+clut_run_prior :: proc() {
+	hit_setup(140)
+	a := clut_tex(HA)
+	clut_band(0, a)
+	clut_band(1, clut_tex(H4, true, 1))
+	gs.gs_write(0x4c, 301 | 1 << 16) // FRAME_1: page 301 (HB), 64 wide
+	gs.gs_write(0x00, 6) // PRIM: SPRITE, flat
+	gs.gs_write(0x01, 0x80402010)
+	gs.gs_write(0x05, 0) // XYZ2 (0, 0)
+	gs.gs_write(0x05, 8 << 4 | (16 << 4) << 16) // XYZ2 (8, 16)
+	gs.gs_write(0x4c, 4 << 16) // FRAME_1 back
+	clut_band(2, clut_tex(HB))
+	clut_band(3, a)
+	clut_band(4, clut_tex(H4B, true, 2))
+	clut_band(5, no_load(clut_tex(H4, true, 1)))
+	clut_band(6, no_load(a))
+}
+
+// 72 loads of new keys in one run, each drawn, PSMT4 and PSMT8 mixed: more
+// copies than the host resolves (CLUT_OUTS), so the run takes the serial walk.
+@(private = "file")
+clut_run_cap :: proc() {
+	hit_setup(150)
+	srcs := [3]u64{H4, H4B, HA}
+	for q in u64(0) ..< 72 {
+		src := srcs[q % 3]
+		clut_band(q % 8, clut_tex(src, src != HA, q / 3))
+	}
+	clut_band(0, no_load(clut_tex(HA)))
 }
 
 // After a state's first primitive writes its frame and depth pages, the
