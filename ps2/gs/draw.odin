@@ -9,6 +9,7 @@
 // itself because snapshots restore it.
 package ps2_gs
 
+import "base:intrinsics"
 import "core:math"
 import "core:simd"
 
@@ -100,12 +101,15 @@ Ctx :: struct {
 write :: proc(reg: u8, v: u64) #no_bounds_check {
 	switch reg {
 	case GS_PRIM: nq = 0
+	// cur's fields are stored at the widths vertex loads them: c as one 16
+	// byte vector, s and t as one 8 byte word, the rest 4 bytes each. A
+	// load spanning several narrower stores cannot take its data from the
+	// store queue and waits for them to retire.
 	case GS_RGBAQ:
-		cur.c = {f32(v & 0xff), f32((v >> 8) & 0xff), f32((v >> 16) & 0xff), f32((v >> 24) & 0xff)}
+		rgba := #simd[4]u32{u32(v), u32(v) >> 8, u32(v) >> 16, u32(v) >> 24} & 0xff
+		intrinsics.unaligned_store((^#simd[4]f32)(&cur.c), cast(#simd[4]f32)rgba)
 		cur.q = transmute(f32)u32(v >> 32)
-	case GS_ST:
-		cur.s = transmute(f32)u32(v)
-		cur.t = transmute(f32)u32(v >> 32)
+	case GS_ST: (^u64)(&cur.s)^ = v
 	case GS_UV:
 		cur.u = f32(v & 0x3fff) / 16
 		cur.v = f32((v >> 16) & 0x3fff) / 16
@@ -137,12 +141,23 @@ vertex :: proc(xyz: u64, z: f64, kick: bool) #no_bounds_check {
 	prim := prim_attrs()
 	ctx := u32(prim >> 9) & 1
 	off := state.regs[0x18 + ctx]
-	v := cur
-	v.x = (f32(xyz & 0xffff) - f32(off & 0xffff)) / 16
-	v.y = (f32((xyz >> 16) & 0xffff) - f32((off >> 32) & 0xffff)) / 16
-	v.z = z
+	x := (f32(xyz & 0xffff) - f32(off & 0xffff)) / 16
+	y := (f32((xyz >> 16) & 0xffff) - f32((off >> 32) & 0xffff)) / 16
+	// cur is read field by field at the widths write stored it (volatile, so
+	// the loads are not merged into wider ones): a whole-struct copy loads
+	// 16 bytes over its narrow stores and stalls. The queue entry is stored
+	// as the 16, 16, 16 and 8 byte pieces the queue's shifts copy it in.
+	c := intrinsics.unaligned_load((^#simd[4]f32)(&cur.c))
+	st := intrinsics.volatile_load((^u64)(&cur.s))
+	q := transmute(u32)intrinsics.volatile_load(&cur.q)
+	u := transmute(u32)intrinsics.volatile_load(&cur.u)
+	vf := u64(transmute(u32)intrinsics.volatile_load(&cur.v)) | u64(transmute(u32)intrinsics.volatile_load(&cur.fog)) << 32
 	if nq >= len(queue) {panic("gs: vertex queue overrun")}
-	queue[nq] = v
+	e := &queue[nq]
+	intrinsics.unaligned_store((^#simd[2]u64)(e), #simd[2]u64{transmute(u64)[2]f32{x, y}, transmute(u64)z})
+	intrinsics.unaligned_store((^#simd[4]f32)(&e.c), c)
+	intrinsics.unaligned_store((^#simd[4]u32)(&e.s), #simd[4]u32{u32(st), u32(st >> 32), q, u})
+	(^u64)(&e.v)^ = vf
 	nq += 1
 	kind := prim & 7
 	@(static, rodata) need := [8]int{1, 2, 2, 3, 3, 3, 2, 1}

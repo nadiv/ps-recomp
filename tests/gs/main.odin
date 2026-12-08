@@ -10,8 +10,10 @@
 // write that unmasks a CSR event still set interrupts then, once.
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "ps:core"
 import "ps:ps2"
 import "ps:ps2/gs"
@@ -134,9 +136,55 @@ main :: proc() {
 	if px(A) != 0xbb {fail("draw skipped with replays set: %x", px(A))}
 
 	signal_test()
+	snap_cur_test()
 
 	if failed > 0 {os.exit(1)}
 	fmt.println("ok gs")
+}
+
+// The GS's snapshot regions, as a save state takes them.
+@(private = "file")
+snap_parts: [dynamic][]u8
+
+@(private = "file")
+snap_saved: [dynamic][]u8
+
+// RGBAQ and ST written, a snapshot saved, both written again, the snapshot
+// loaded, then the vertex kicks: the sprite carries the saved RGBAQ and ST.
+// Page T has texels 16..31 of rows 16..31 set; the saved ST and Q sample
+// there at pixel (4, 4), the overwritten ones outside, and a saved RGBA of
+// 0x80 per channel leaves the texel as it is (MODULATE).
+@(private = "file")
+snap_cur_test :: proc() {
+	T, D :: 0x80, 0xa0
+	TEXEL :: 0x80402010
+	f :: proc(x: f32) -> u64 {return u64(transmute(u32)x)}
+	gs.gs_write(0x4c, T | 1 << 16) // FRAME_1: page T
+	gs.gs_write(0x4e, Z | 1 << 32) // ZBUF_1: ZMSK
+	gs.gs_write(0x40, 63 << 16 | 63 << 48) // SCISSOR_1: 0..63
+	gs.gs_write(0x18, 0) // XYZOFFSET_1
+	gs.gs_write(0x1a, 1) // PRMODECONT
+	gs.gs_write(0x00, 6) // SPRITE
+	gs.gs_write(0x01, TEXEL)
+	gs.gs_write(0x05, 16 << 4 | (16 << 4) << 16)
+	gs.gs_write(0x05, 32 << 4 | (32 << 4) << 16)
+
+	gs.gs_write(0x4c, D | 1 << 16) // FRAME_1: page D
+	gs.gs_write(0x06, T * 32 | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34) // TEX0_1: 64x64, TCC, MODULATE
+	gs.gs_write(0x00, 6 | 1 << 4) // SPRITE, TME, STQ
+	gs.gs_write(0x01, 0x80808080 | f(1) << 32) // RGBAQ, Q 1
+	gs.gs_write(0x02, f(0.3) | f(0.3) << 32) // ST: texel 19.2
+	clear(&snap_parts)
+	clear(&snap_saved)
+	gs.snap_regions(proc(b: []u8, _: string, _: ^runtime.Type_Info) {append(&snap_parts, b)})
+	for b in snap_parts {append(&snap_saved, slice.clone(b, context.temp_allocator))}
+	gs.gs_write(0x01, 0x40404040 | f(0.5) << 32)
+	gs.gs_write(0x02, f(0.75) | f(0.75) << 32)
+	for b, i in snap_parts {copy(b, snap_saved[i])}
+	gs.gs_write(0x05, 0)
+	gs.gs_write(0x02, f(0.4) | f(0.4) << 32)
+	gs.gs_write(0x05, 16 << 4 | (16 << 4) << 16)
+	if got := px(D); got != TEXEL {fail("vertex after a snapshot load lost the saved RGBAQ or ST: %x, want %x", got, u32(TEXEL))}
 }
 
 @(private = "file")
