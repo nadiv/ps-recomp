@@ -70,6 +70,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "ps:ps2/gs"
+import "ps:tests/capture"
 import mem "ps:ps2/mem"
 
 @(private = "file")
@@ -1059,8 +1060,28 @@ main :: proc() {
 		fmt.eprintfln("FAIL gs_hw: cannot find the test: %v", err)
 		os.exit(1)
 	}
-	for scale in 1 ..= 3 {
-		state, out, errs, perr := os.process_exec({command = {self, fmt.tprint(scale)}}, context.temp_allocator)
+	// The three scales run at once; each one's output is printed in scale
+	// order once all have ended.
+	Child :: struct {
+		state:     os.Process_State,
+		out, errs: []byte,
+		perr:      os.Error,
+	}
+	runs: [3]capture.Run
+	started: [3]os.Error
+	for &r, i in runs {
+		r, started[i] = capture.start({command = {self, fmt.tprint(i + 1)}})
+	}
+	children: [3]Child
+	for &c, i in children {
+		c.perr = started[i]
+		if c.perr == nil {
+			c.state, c.out, c.errs, c.perr = capture.finish(&runs[i], context.temp_allocator)
+		}
+	}
+	for c, i in children {
+		scale := i + 1
+		state, out, errs, perr := c.state, c.out, c.errs, c.perr
 		os.write(os.stdout, out)
 		os.write(os.stderr, errs)
 		switch {
