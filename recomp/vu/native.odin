@@ -785,6 +785,8 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 		native.vec_op(a, .Xor, x, t2)
 		native.vec_op(a, .Or, x, t1)
 	}
+	// The rare path of a round_zero sum: clamp V0.
+	clamp_sum :: proc(a: ^native.Asm) {clamp(a, .V0, .V1, .V2, .V3)}
 	// Whether lanes l of vf[r] are known clamped.
 	sure :: proc(known: ^[32]u8, r, l: u32) -> bool {return known != nil && u32(known[r]) & l == l}
 	// vf[r]'s dest lanes now hold a clamped value, or unknown with clamped
@@ -957,7 +959,20 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 		native.vec_load(a, .V1, VU_ACC, vf)
 		ps2_add(a)
 	}
-	clamp(a, .V0, .V1, .V2, .V3)
+	// In a round_zero function outside a near region, addps and mulps of
+	// clamped operands give the clamped value: round toward zero saturates
+	// at FMAX, and FTZ flushes every result below 2^-126 to a zero of its
+	// sign, exact or not (tests/vu_rz, measured on Zen 4). ACC is clamped
+	// too. What is left is the sum of a product from product's rare path,
+	// which can be infinite; C says whether it ran (ps2_add and the ACC load
+	// keep C).
+	if !round_zero(a) {
+		clamp(a, .V0, .V1, .V2, .V3)
+	} else if kind == .Madd || kind == .Msub || kind == .Opmsub {
+		far, done := native.out_of_line(a, clamp_sum)
+		native.br_zero(a, .C, far, nonzero = true)
+		native.bind(a, done)
+	}
 	if flags != .None {
 		// MAC: zero lanes in bits 0-3, signs in 4-7, of the dest lanes
 		native.vec_load(a, .V1, VU_ABS, K)
@@ -1052,7 +1067,9 @@ ps2_mul :: proc(a: ^native.Asm) {
 // from past the largest finite value and one from [FMAX, 2^128) both to
 // FMAX, where ps2_mul gives infinity and FMAX: a vector with a dest lane
 // of magnitude FMAX takes ps2_mul's product, rounded to nearest, instead.
-// Uses C and V0-V4.
+// Uses C and V0-V4. In a round_zero function C is left nonzero where that
+// vector took ps2_mul's product, which can be infinite: op clamps the sum
+// there, and only there.
 @(private = "file")
 product :: proc(a: ^native.Asm, dest: u32) {
 	if !round_zero(a) {

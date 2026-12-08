@@ -35,6 +35,7 @@ import "core:os"
 import "core:slice"
 import "ps:core"
 import "ps:ps2"
+import "ps:ps2/cpu"
 import "ps:ps2/vu"
 import "ps:recomp/native"
 import "ps:recomp/r5900"
@@ -64,7 +65,10 @@ rnd :: proc() -> u32 {
 random_state :: proc(init: ^vu.Vu, mem: []u32) {
 	init.vf[0].f = {0, 0, 0, 1}
 	for r in 1 ..< 32 {for l in 0 ..< 4 {init.vf[r].u[l] = rnd()}}
-	for l in 0 ..< 4 {init.acc.u[l] = rnd()}
+	// ACC is always clamped: the interpreter writes it through vclamp, and
+	// native code puts it from a clamped result. A round_zero span counts on
+	// that, so no infinite or NaN ACC starts a trial.
+	for l in 0 ..< 4 {init.acc.f[l] = cpu.fclamp(transmute(f32)rnd())}
 	init.vi[0] = 0
 	for r in 1 ..< 16 {init.vi[r] = u16(rand.uint32())}
 	init.vi[2] = 0xffff

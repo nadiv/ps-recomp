@@ -11,12 +11,15 @@
 // float math across the mode change.
 //
 // Each case counts the lanes whose bits differ before the result clamp,
-// after it, and in the MAC Z and S flags of the clamped value. The case
+// after it, and in the MAC Z and S flags of the clamped value; and, as a
+// round_zero span emits them, with no result clamp but in the vectors the
+// guard sent to ps2_mul ("bare"): RZ saturates at FMAX, and FTZ flushes
+// every result below 2^-126 to a zero of its sign, exact or not (Zen 4). The case
 // classes: random pairs; exponent differences 0..30 with all-ones and
 // all-zero mantissa bits below the cut; x + -x; results near the largest
 // and smallest normal; denormal operands; results below 2^-126; MADD and
 // MSUB with products past the range. A case of the add and multiply family
-// that differs after the clamp fails the test.
+// that differs after the clamp, or bare, fails the test.
 //
 // The ops a span also runs on the host's float unit (DIV, SQRT, RSQRT and
 // the EFU through divss and sqrtss, the EFU's f32 adds and products, ITOF
@@ -25,8 +28,9 @@
 // run them in round to nearest.
 //
 // PS_RZ_MUTANT=1 runs the add and multiply family with MXCSR left round to
-// nearest, and PS_RZ_MUTANT=guard runs MADD and MSUB without the guard;
-// the test must then fail.
+// nearest, PS_RZ_MUTANT=guard runs MADD and MSUB without the guard, and
+// PS_RZ_MUTANT=ftz runs them round toward zero without FTZ; the test must
+// then fail.
 //
 // x64 only.
 package test_vu_rz
@@ -79,6 +83,7 @@ build :: proc(op: u8) -> Run {
 N :: 4096
 A, B, C: [N]u32 // the case's raw operands (C: ACC)
 X, Y, H, R: [N]u32 // the SSE operands, its result, the reference
+G: [N]bool // the lane's vector took the guard (MADD and MSUB)
 
 seed: u64 = 0x5eed_0b17_20
 
@@ -113,6 +118,7 @@ Stat :: struct {
 	name:                  string,
 	kind:                  Kind,
 	n, raw, clamped, flag: int,
+	bare:                  int, // differ with no result clamp, as a round_zero span
 	pos0, neg0:            int, // reference results +0 and -0
 	finite:                int, // clamped mismatches whose reference is not infinite
 	guarded:               int, // MADD and MSUB vectors the guard sent to ps2_mul
@@ -120,11 +126,12 @@ Stat :: struct {
 }
 
 stats: [dynamic]Stat
-mutant, no_guard: bool
+mutant, no_guard, no_ftz: bool
 
 // Run the batch in A, B, C as kind and tally it into s.
 batch :: proc(s: ^Stat) {
-	csr := mutant ? RN_CSR : RZ_CSR
+	csr := mutant ? RN_CSR : no_ftz ? RZ_CSR &~ 0x8000 : RZ_CSR
+	G = {}
 	switch s.kind {
 	case .Add, .Sub:
 		for i in 0 ..< N {
@@ -156,7 +163,7 @@ batch :: proc(s: ^Stat) {
 			for i in g ..< g + 4 {hit ||= H[i] & 0x7fffffff == 0x7f7fffff}
 			if !hit {continue}
 			s.guarded += 1
-			for i in g ..< g + 4 {H[i] = u(vu.ps2_mul(f(X[i]), f(Y[i])))}
+			for i in g ..< g + 4 {H[i], G[i] = u(vu.ps2_mul(f(X[i]), f(Y[i]))), true}
 		}
 		for i in 0 ..< N {X[i], Y[i] = cut(H[i] ~ neg, C[i])}
 		runs[.Add](&X[0], &Y[0], &H[0], N, csr)
@@ -201,6 +208,15 @@ batch :: proc(s: ^Stat) {
 			if rc >> 31 == 0 {s.pos0 += 1} else {s.neg0 += 1}
 		}
 		if r != h {s.raw += 1}
+		// ACC is always clamped (vu_put_flags; the span puts the result,
+		// finite), so its exponent-255 cases are left out of bare.
+		if (G[i] ? hc : h) != rc && (s.kind != .Madd && s.kind != .Msub || C[i] >> 23 & 0xff != 255) {
+			s.bare += 1
+			if s.shown < 6 {
+				s.shown += 1
+				fmt.printfln("  %s bare: a %08x b %08x acc %08x ref %08x sse %08x", s.name, A[i], B[i], C[i], r, h)
+			}
+		}
 		if rc != hc {
 			s.clamped += 1
 			if r & 0x7fffffff != 0x7f800000 {s.finite += 1}
@@ -241,6 +257,7 @@ main :: proc() {
 	for op in Op {runs[op] = build(OPCODE[op])}
 	mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "1"
 	no_guard = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "guard"
+	no_ftz = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "ftz"
 
 	// The code built here, in round to nearest, is the host's f32 add.
 	cases("sanity", 16, proc(i: int) {A[i], B[i], C[i] = r32(), r32(), 0}, .Rn_Add)
@@ -305,6 +322,22 @@ main :: proc() {
 		A[i], B[i], C[i] = mk(r32(), ea, r32()), mk(r32(), u32(eb), r32()), 0
 	}, .Mul)
 
+	// Results below 2^-126, most of them exact, which FTZ must flush too:
+	// products of mantissas with three bits (so the product has seven) whose
+	// biased exponents sum to 105..127, a product of 2^-149 to 2^-125; and
+	// sums of opposite signs, of exponent 1 or 2 and exponent 1, exact where
+	// the two are within a factor of 2 (Sterbenz). The
+	// operands come from r32 at run time, so no compiler folds a result.
+	cases("tiny_exact", 256, proc(i: int) {
+		ea := rexp(1, 126)
+		eb := clamp(i64(rexp(105, 127)) - i64(ea), 1, 254)
+		A[i], B[i], C[i] = mk(r32(), ea, r32() & 0x700000), mk(r32(), u32(eb), r32() & 0x700000), 0
+	}, .Mul)
+	cases("tiny_sterbenz", 256, proc(i: int) {
+		x := mk(r32(), rexp(1, 2), r32())
+		A[i], B[i], C[i] = x, mk(~x >> 31, 1, r32()), 0
+	}, .Add)
+
 	// Denormal (exponent 0) operands, which the operand clamp makes a zero
 	// of their sign; and exponent 255.
 	cases("den", 64, proc(i: int) {
@@ -344,12 +377,14 @@ main :: proc() {
 	// nearest.
 	cases("rn_ops", 256, proc(i: int) {A[i], B[i], C[i] = r32(), r32(), 0}, .Div, .Sqrt, .Itof, .Efu_Add, .Efu_Mul)
 
-	fmt.printfln("%-22s %10s %9s %9s %9s %9s %9s %9s %9s", "case", "lanes", "raw", "clamped", "flags", "ref+0", "ref-0", "finite", "guarded")
+	fmt.printfln("%-22s %10s %9s %9s %9s %9s %9s %9s %9s %9s", "case", "lanes", "raw", "clamped", "bare", "flags", "ref+0", "ref-0", "finite", "guarded")
 	fail := false
 	for s in stats {
-		fmt.printfln("%-22s %10v %9v %9v %9v %9v %9v %9v %9v", s.name, s.n, s.raw, s.clamped, s.flag, s.pos0, s.neg0, s.finite, s.guarded)
+		fmt.printfln("%-22s %10v %9v %9v %9v %9v %9v %9v %9v %9v", s.name, s.n, s.raw, s.clamped, s.bare, s.flag, s.pos0, s.neg0, s.finite, s.guarded)
 		switch s.kind {
-		case .Add, .Sub, .Mul, .Madd, .Msub, .Rn_Add:
+		case .Add, .Sub, .Mul, .Madd, .Msub:
+			if s.clamped != 0 || s.flag != 0 || s.bare != 0 {fail = true}
+		case .Rn_Add:
 			if s.clamped != 0 || s.flag != 0 {fail = true}
 		case .Div, .Sqrt, .Itof, .Efu_Add, .Efu_Mul:
 		}
