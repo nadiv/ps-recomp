@@ -246,9 +246,11 @@ Asm :: struct {
 // MXCSR as the host runs: round to nearest, every exception masked.
 MXCSR_RN :: 0x1f80
 // MXCSR in a round_zero function: round toward zero, with denormal results
-// flushed to zero (FTZ). Not DAZ: recomp/vu's MADD adds an ACC that may be
-// denormal as it is, as ps2/vu does (tests/vu_rz macc_acc).
-MXCSR_RZ :: MXCSR_RN | 0x6000 | 0x8000
+// flushed to zero (FTZ) and denormal sources read as a zero of their sign
+// (DAZ, bit 6): recomp/vu's clamp leaves its denormal lanes to minps, which
+// then gives them as that zero. ACC, which MADD adds as it is, is never
+// denormal: every writer of it clamps (ps2/vu put_acc, recomp/vu's results).
+MXCSR_RZ :: MXCSR_RN | 0x6000 | 0x8000 | 0x40
 
 // A runtime procedure's signature: n 32-bit arguments then the context, and
 // a 32-bit result or none.

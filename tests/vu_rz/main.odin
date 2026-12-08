@@ -1,12 +1,15 @@
 // The VU add and multiply (ps2/vu ps2_add, ps2_mul) against the x64 SSE
-// addps and mulps under MXCSR round toward zero and flush to zero (no DAZ:
-// ACC reaches MADD and MSUB unclamped, and may be denormal), on the same
-// operands in the same order as recomp/vu's round_zero spans: the add's
+// addps and mulps under MXCSR round toward zero, flush to zero and
+// denormals are zero, on the same operands in the same order as recomp/vu's
+// round_zero spans: each operand clamped as op's clamp does there, but with
+// its denormal lanes left as they are (there minps, under DAZ, makes them
+// the zero fclamp would; addps and mulps read them so either way); the add's
 // smaller operand cut first (as the emitter cuts it), the product added to
 // ACC for MADD and MSUB, the product of a vector with a lane of magnitude
 // FMAX taken from ps2_mul instead (the emitter's guard: there mulps cannot
 // tell a product in [FMAX, 2^128) from one past it, which ps2_mul makes
-// infinite and the add keeps so). The SSE ops run in code built here, which
+// infinite and the add keeps so; its operands clamped whole, as op's
+// minps under DAZ gives them). The SSE ops run in code built here, which
 // sets MXCSR itself and puts it back, so the compiler cannot move host
 // float math across the mode change.
 //
@@ -17,8 +20,10 @@
 // every result below 2^-126 to a zero of its sign, exact or not (Zen 4). The case
 // classes: random pairs; exponent differences 0..30 with all-ones and
 // all-zero mantissa bits below the cut; x + -x; results near the largest
-// and smallest normal; denormal operands; results below 2^-126; MADD and
-// MSUB with products past the range. A case of the add and multiply family
+// and smallest normal; denormal operands, each paired with zeros, normals
+// and FMAX in either order; results below 2^-126; MADD and MSUB with
+// products past the range, and with denormal lanes beside a guarded one.
+// ACC is clamped, as every writer of it clamps. A case of the add and multiply family
 // that differs after the clamp, or bare, fails the test.
 //
 // The ops a span also runs on the host's float unit (DIV, SQRT, RSQRT and
@@ -28,9 +33,11 @@
 // run them in round to nearest.
 //
 // PS_RZ_MUTANT=1 runs the add and multiply family with MXCSR left round to
-// nearest, PS_RZ_MUTANT=guard runs MADD and MSUB without the guard, and
-// PS_RZ_MUTANT=ftz runs them round toward zero without FTZ; the test must
-// then fail.
+// nearest, PS_RZ_MUTANT=guard runs MADD and MSUB without the guard,
+// PS_RZ_MUTANT=ftz runs them round toward zero without FTZ, =daz without
+// DAZ, =sign with an operand clamp that drops the sign, =step with one
+// that leaves infinities, and =near with the guard's product of the
+// operands as they are; the test must then fail.
 //
 // x64 only.
 package test_vu_rz
@@ -44,10 +51,10 @@ import "ps:ps2/vu"
 
 #assert(ODIN_ARCH == .amd64)
 
-// MXCSR: exceptions masked; RC = 11 (toward zero), FTZ (bit 15). These are
-// recomp/native's MXCSR_RN and MXCSR_RZ.
+// MXCSR: exceptions masked; RC = 11 (toward zero), FTZ (bit 15), DAZ (bit
+// 6). These are recomp/native's MXCSR_RN and MXCSR_RZ.
 RN_CSR :: u32(0x1f80)
-RZ_CSR :: RN_CSR | 0x6000 | 0x8000
+RZ_CSR :: RN_CSR | 0x6000 | 0x8000 | 0x40
 
 Op :: enum {Add, Mul, Div, Sqrt, Itof}
 OPCODE := [Op]u8{.Add = 0x58, .Mul = 0x59, .Div = 0x5e, .Sqrt = 0x51, .Itof = 0x5b}
@@ -101,6 +108,14 @@ rexp :: proc(lo, hi: u32) -> u32 {return lo + r32() % (hi - lo + 1)}
 f :: #force_inline proc(u: u32) -> f32 {return transmute(f32)u}
 u :: #force_inline proc(x: f32) -> u32 {return transmute(u32)x}
 fc :: #force_inline proc(x: u32) -> u32 {return u(cpu.fclamp(f(x)))}
+// recomp/vu op's clamp in a round_zero span (and, xor, Min32p, or), as fc
+// but a denormal lane stays: the case minps did not zero it under DAZ.
+fo :: proc(x: u32) -> u32 {
+	sign := x & 0x80000000
+	m := min(x ~ sign, 0x7f7fffff)
+	if step_mutant {m = x ~ sign}
+	return sign_mutant ? m : m | sign
+}
 
 // The emitter's cut: big holds the larger magnitude (b only where strictly
 // larger), small loses the bits below big's last mantissa bit.
@@ -126,46 +141,52 @@ Stat :: struct {
 }
 
 stats: [dynamic]Stat
-mutant, no_guard, no_ftz: bool
+mutant, no_guard, no_ftz, no_daz, sign_mutant, step_mutant, no_near: bool
 
 // Run the batch in A, B, C as kind and tally it into s.
 batch :: proc(s: ^Stat) {
-	csr := mutant ? RN_CSR : no_ftz ? RZ_CSR &~ 0x8000 : RZ_CSR
+	csr := mutant ? RN_CSR : no_ftz ? RZ_CSR &~ 0x8000 : no_daz ? RZ_CSR &~ 0x40 : RZ_CSR
 	G = {}
 	switch s.kind {
 	case .Add, .Sub:
 		for i in 0 ..< N {
 			ca, cb := fc(A[i]), fc(B[i])
-			if s.kind == .Sub {cb ~= 0x80000000}
-			X[i], Y[i] = cut(ca, cb)
+			oa, ob := fo(A[i]), fo(B[i])
+			if s.kind == .Sub {cb, ob = cb ~ 0x80000000, ob ~ 0x80000000}
+			X[i], Y[i] = cut(oa, ob)
 			R[i] = u(vu.ps2_add(f(ca), f(cb)))
 		}
 		runs[.Add](&X[0], &Y[0], &H[0], N, csr)
 	case .Mul:
 		for i in 0 ..< N {
-			X[i], Y[i] = fc(A[i]), fc(B[i])
-			R[i] = u(vu.ps2_mul(f(X[i]), f(Y[i])))
+			X[i], Y[i] = fo(A[i]), fo(B[i])
+			R[i] = u(vu.ps2_mul(f(fc(A[i])), f(fc(B[i]))))
 		}
 		runs[.Mul](&X[0], &Y[0], &H[0], N, csr)
 	case .Madd, .Msub:
-		// vu_op: vadd(acc, +-vmul(fs, ft)), ACC as it is; the emitter: the
-		// product in V0, its sign flipped for MSUB, ACC in V1.
+		// vu_op: vadd(acc, +-vmul(fs, ft)), ACC clamped (every writer of it
+		// clamps); the emitter: the product in V0, its sign flipped for
+		// MSUB, ACC in V1.
 		neg := s.kind == .Msub ? u32(0x80000000) : 0
 		for i in 0 ..< N {
-			X[i], Y[i] = fc(A[i]), fc(B[i])
-			p := u(vu.ps2_mul(f(X[i]), f(Y[i]))) ~ neg
-			R[i] = u(vu.ps2_add(f(C[i]), f(p)))
+			X[i], Y[i] = fo(A[i]), fo(B[i])
+			p := u(vu.ps2_mul(f(fc(A[i])), f(fc(B[i])))) ~ neg
+			R[i] = u(vu.ps2_add(f(fc(C[i])), f(p)))
 		}
 		runs[.Mul](&X[0], &Y[0], &H[0], N, csr)
-		// the guard: a vector with a lane of magnitude FMAX takes ps2_mul's
+		// the guard: a vector with a lane of magnitude FMAX takes ps2_mul's,
+		// of the operands clamped whole (product_near)
 		for g := 0; g < N && !no_guard; g += 4 {
 			hit := false
 			for i in g ..< g + 4 {hit ||= H[i] & 0x7fffffff == 0x7f7fffff}
 			if !hit {continue}
 			s.guarded += 1
-			for i in g ..< g + 4 {H[i], G[i] = u(vu.ps2_mul(f(X[i]), f(Y[i]))), true}
+			for i in g ..< g + 4 {
+				x, y := no_near ? X[i] : fc(X[i]), no_near ? Y[i] : fc(Y[i])
+				H[i], G[i] = u(vu.ps2_mul(f(x), f(y))), true
+			}
 		}
-		for i in 0 ..< N {X[i], Y[i] = cut(H[i] ~ neg, C[i])}
+		for i in 0 ..< N {X[i], Y[i] = cut(H[i] ~ neg, fc(C[i]))}
 		runs[.Add](&X[0], &Y[0], &H[0], N, csr)
 	case .Div:
 		// cpu.fdiv past its exponent-0 divisor case: fclamp(x / y)
@@ -258,6 +279,10 @@ main :: proc() {
 	mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "1"
 	no_guard = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "guard"
 	no_ftz = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "ftz"
+	no_daz = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "daz"
+	sign_mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "sign"
+	step_mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "step"
+	no_near = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "near"
 
 	// The code built here, in round to nearest, is the host's f32 add.
 	cases("sanity", 16, proc(i: int) {A[i], B[i], C[i] = r32(), r32(), 0}, .Rn_Add)
@@ -343,6 +368,35 @@ main :: proc() {
 	cases("den", 64, proc(i: int) {
 		A[i], B[i], C[i] = mk(r32(), 0, r32()), mk(r32(), rexp(0, 255), r32()), 0
 	}, .Add, .Sub, .Mul)
+	// A denormal of either sign in either position against a denormal, a
+	// zero of either sign, a normal (small or any) or FMAX; ACC any.
+	cases("den_pair", 256, proc(i: int) {
+		pick :: proc() -> u32 {
+			switch r32() % 6 {
+			case 0: return mk(r32(), 0, r32() | 1)
+			case 1: return mk(r32(), 0, 0)
+			case 2: return mk(r32(), rexp(1, 3), r32())
+			case 3: return mk(r32(), rexp(1, 254), r32())
+			case 4: return mk(r32(), 254, 0x7fffff)
+			}
+			return mk(r32(), 255, r32())
+		}
+		d, o := mk(r32(), 0, r32() | 1), pick()
+		if r32() & 1 != 0 {d, o = o, d}
+		A[i], B[i], C[i] = d, o, r32() % 4 == 0 ? mk(r32(), 0, 0) : r32()
+	}, .Add, .Sub, .Mul, .Madd, .Msub)
+	// A vector the guard takes (lane 0: FMAX times 1) whose other lanes
+	// multiply a denormal by a normal of 2^1..2^127, a product of 1 or
+	// more but for the operand clamp; ACC small or zero.
+	cases("den_guard", 64, proc(i: int) {
+		if i % 4 == 0 {
+			A[i], B[i] = mk(r32(), 254, 0x7fffff), mk(r32(), 127, 0)
+		} else {
+			A[i], B[i] = mk(r32(), 0, r32() | 0x400000), mk(r32(), rexp(128, 254), r32())
+			if r32() & 1 != 0 {A[i], B[i] = B[i], A[i]}
+		}
+		C[i] = r32() % 2 == 0 ? mk(r32(), 0, 0) : mk(r32(), rexp(1, 140), r32())
+	}, .Madd, .Msub)
 	cases("e255", 64, proc(i: int) {
 		A[i], B[i], C[i] = mk(r32(), 255, r32()), mk(r32(), rexp(0, 255), r32()), 0
 	}, .Add, .Sub, .Mul)
@@ -366,8 +420,8 @@ main :: proc() {
 		}
 		C[i] = mk(r32(), rexp(250, 255), r32())
 	}, .Madd, .Msub)
-	// ACC as it is: denormal, zero or exponent 255 against small products
-	// and products that are zero.
+	// ACC of exponent 0 (clamped to a zero), 1, 2 or 255 against small
+	// products and products that are zero.
 	cases("macc_acc", 256, proc(i: int) {
 		A[i], B[i] = mk(r32(), rexp(0, 70), r32()), mk(r32(), rexp(0, 70), r32())
 		C[i] = mk(r32(), acc_e(), r32() % 4 == 0 ? 0 : r32())

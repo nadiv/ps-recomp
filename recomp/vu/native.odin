@@ -772,11 +772,21 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	// vclamp of x: an infinite or NaN lane to the largest finite value of
 	// its sign, a denormal one to zero of its sign. Works on the magnitude:
 	// exponent 0 is a magnitude below the smallest normal, and Min32p takes
-	// exponent 255 to the largest finite value. Loses t1, t2 and t3.
+	// exponent 255 to the largest finite value. In a round_zero function
+	// outside a near region Min32p (minps) reads x with DAZ (MXCSR_RZ) and
+	// so gives a denormal lane as zero, and the exponent-zero mask is left
+	// out: 4 ALU ops in place of 7, the same bits (tests/vu_native
+	// MACC_GUARD, tests/vu_rz den_pair). Loses t1, t2 and t3.
 	clamp :: proc(a: ^native.Asm, x, t1, t2, t3: native.Vreg) {
 		native.vec_load(a, t1, VU_SIGN, K)
 		native.vec_op(a, .And, t1, x)
 		native.vec_op(a, .Xor, x, t1) // the magnitude
+		if round_zero(a) {
+			native.vec_load(a, t3, VU_MAX, K)
+			native.vec_op(a, .Min32p, x, t3)
+			native.vec_op(a, .Or, x, t1)
+			return
+		}
 		native.vec_load(a, t2, VU_NORM, K)
 		native.vec_op(a, .Gt32, t2, x) // exponent zero
 		native.vec_load(a, t3, VU_MAX, K)

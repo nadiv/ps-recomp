@@ -234,6 +234,7 @@ main :: proc() {
 	}
 
 	rz_fails += test_div_rn(arch)
+	rz_fails += test_macc_guard(arch)
 
 	// A VU1 program with no status read, registered alone, so compiled VU1
 	// code does not compute status: its outside readers are compat rows.
@@ -877,6 +878,99 @@ test_xtop :: proc(arch: native.Arch) -> (fails: int) {
 	return
 }
 
+// MADD and MSUB in a round_zero function whose product guard
+// (recomp/vu product_near) takes the vector: one lane FMAX times 1, a
+// product of FMAX, the others a denormal times a normal of 2^1 to 2^127.
+// product_near recomputes every lane at round to nearest, with no DAZ, so
+// a denormal operand there would give a product of 2^-126 or more: the
+// operand clamp must have made it zero (op's clamp: minps under DAZ).
+// ACC zero or small. Each op alone in a VU1 program; it must leave
+// the interpreter's registers. The failures.
+MACC_GUARD_CASES :: 20_000
+@(private = "file")
+test_macc_guard :: proc(arch: native.Arch) -> (fails: int) {
+	P :: vu_programs
+	ops := [2]u32{P.MADD, P.MSUB}
+	progs: [2][]u32
+	a := r5900.native_asm(arch)
+	spans: [2]native.Blob_Span
+	status := [2]u32{}
+	for op, k in ops {
+		progs[k] = make([]u32, 6)
+		copy(progs[k], []u32{P.NOP_L, P.upper(op, 4, 1, 2), P.NOP_L, P.NOP_U | P.E_BIT, P.NOP_L, P.NOP_U})
+		status[k] = P.status_kept(progs[k], .VU1)
+		slow: map[string]int
+		ranges := make([]native.Blob_Range, 1)
+		ranges[0] = {0, progs[k]}
+		spans[k] = {.Vu1, 0, u32(rvu.native_program(&a, progs[k], nil, nil, .VU1, status[k], &slow)), ranges}
+		if len(slow) != 0 {
+			fmt.eprintfln("FAIL vu_native MACC_GUARD: op %x calls the interpreter for %v", op, slow)
+			fails += 1
+		}
+	}
+	code, err := core.native_load(native.make_blob(&a, nil, {}, spans[:]), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("FAIL vu_native MACC_GUARD: native_load:", err)
+		return fails + 1
+	}
+
+	v := &vu.vu1
+	saved := v^
+	saved_micro := slice.clone(v.micro[:])
+	defer {
+		copy(v.micro[:], saved_micro)
+		delete(saved_micro)
+		v^ = saved
+		vu.vu1_micro_touch()
+	}
+	mem := ([^]u32)(raw_data(v.mem))[:len(v.mem) / 4]
+	mem_init := make([]u32, len(mem))
+	defer delete(mem_init)
+	init: vu.Vu = v^
+	random_state(&init, mem_init)
+	copy(mem, mem_init)
+	nr := &vu.native_run[1]
+	op_fails := [2]int{}
+	sign :: proc() -> u32 {return rand.uint32() & 0x80000000}
+	for k in 0 ..< 2 {
+		for &b in v.micro {b = 0}
+		copy(([^]u32)(&v.micro[0])[:len(progs[k])], progs[k])
+		vu.vu1_micro_touch()
+		for _ in 0 ..< MACC_GUARD_CASES {
+			start := init
+			g := rand.uint32() % 4
+			for l in 0 ..< u32(4) {
+				x, y: u32
+				if l == g {
+					x, y = sign() | 0x7f7fffff, sign() | 0x3f800000
+				} else {
+					x = sign() | (rand.uint32() & 0x7fffff | 1)
+					y = sign() | (128 + rand.uint32() % 127) << 23 | rand.uint32() & 0x7fffff
+				}
+				if rand.uint32() & 1 != 0 {x, y = y, x}
+				start.vf[1].u[l], start.vf[2].u[l] = x, y
+				start.acc.u[l] = rand.uint32() & 1 != 0 ? sign() : sign() | (1 + rand.uint32() % 140) << 23 | rand.uint32() & 0x7fffff
+			}
+			v^ = start
+			vu.vu1_start(0)
+			want := v^
+			v^ = start
+			nr.pc, nr.budget = 0, BUDGET
+			run := cast(proc())rawptr(code.base + uintptr(code.spans[k].off))
+			run()
+			drain(v, u32(nr.pc))
+			if u32(nr.pc) == want.tpc | END_BIT && same_regs(v, &want, status[k]) && v.cycle == want.cycle {continue}
+			op_fails[k] += 1
+			if op_fails[k] <= 5 {
+				fmt.eprintfln("FAIL vu_native MACC_GUARD %s, a %08x b %08x acc %08x: vf4 %08x, want %08x",
+					k == 0 ? "MADD" : "MSUB", start.vf[1].u, start.vf[2].u, start.acc.u, v.vf[4].u, want.vf[4].u)
+			}
+		}
+	}
+	fmt.printfln("vu_native MACC_GUARD: %d cases, failing MADD %d, MSUB %d", 2 * MACC_GUARD_CASES, op_fails[0], op_fails[1])
+	return fails + op_fails[0] + op_fails[1]
+}
+
 // DIV, SQRT and RSQRT in a round_zero function (recomp/native
 // float_div_rn, float_sqrt_rn) leave the interpreter's Q bit for bit: each
 // op beside an ADD, alone in a VU1 program, from DIV_RN_PAIRS random normal
@@ -1036,8 +1130,8 @@ test_div_rn :: proc(arch: native.Arch) -> (fails: int) {
 }
 
 // ldmxcsr of round toward zero (recomp/native x64_mxcsr MXCSR_RZ): push
-// 0xff80, ldmxcsr [rsp].
-RZ_SET :: [?]u8{0x68, 0x80, 0xff, 0x00, 0x00, 0x0f, 0xae, 0x14, 0x24}
+// 0xffc0 (DAZ on), ldmxcsr [rsp].
+RZ_SET :: [?]u8{0x68, 0xc0, 0xff, 0x00, 0x00, 0x0f, 0xae, 0x14, 0x24}
 
 // On x64 the RZ_MIX program's function on each unit must set round toward
 // zero (recomp/vu round_zero_span); says how many functions do. Returns
