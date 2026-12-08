@@ -1468,7 +1468,9 @@ micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool) 
 	if delayed && op >= 0x28 {
 		native.mov_imm(a, .A, lw)
 		native.mov_imm(a, .B, pc)
-		native.call(a, IMPORTS[u][.Branch_Vi], .A, .B)
+		// vu.vi_branch does integer work only (no rounding float op), so
+		// MXCSR stays as the span sets it.
+		native.call_no_float(a, IMPORTS[u][.Branch_Vi], .A, .B)
 	}
 	switch op {
 	case 0x28, 0x29: // IBEQ, IBNE
