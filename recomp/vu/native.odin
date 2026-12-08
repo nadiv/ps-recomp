@@ -559,11 +559,10 @@ window_call :: proc(a: ^native.Asm, lw, pc: u32) {
 
 // A = cpu.fdiv(A, B) for key 0x38, math.sqrt(abs(B)) unclamped for 0x39
 // (vu_op's VSQRT), cpu.frsqrt(A, B) for 0x3a, from the operands clamped as
-// those take them. Uses C and LD.
+// those take them, rounded to nearest as the host's (float_div_rn,
+// float_sqrt_rn). Uses C, LD and V0-V3.
 @(private = "file")
 quotient :: proc(a: ^native.Asm, key: u32) {
-	native.near_begin(a) // rounded to nearest, as the host's
-	defer native.near_end(a)
 	if key != 0x39 {fclamp_gpr(a, .A, .C)}
 	fclamp_gpr(a, .B, .C)
 	store, fmax := native.new_label(a), native.new_label(a)
@@ -576,23 +575,26 @@ quotient :: proc(a: ^native.Asm, key: u32) {
 		native.mov(a, .LD, .A)
 		native.alu(a, .Xor, .LD, .B)
 		native.br_zero(a, .C, fmax)
-		native.float_op(a, .Fdiv, .A, .B)
+		native.float_div_rn(a)
 	case 0x39:
 		// math.sqrt(abs(ct[ftf])), the root not clamped
 		native.mov(a, .A, .B)
 		native.alu_imm(a, .And, .A, 0x7fffffff)
-		native.float_sqrt(a, .A)
+		native.float_sqrt_rn(a)
 		native.jmp(a, store)
 	case 0x3a:
 		// cpu.frsqrt: s = sqrt(|b|); s of exponent 0 gives +-FMAX with
-		// the sign of a, else fclamp(a / s).
-		native.alu_imm(a, .And, .B, 0x7fffffff)
-		native.float_sqrt(a, .B)
+		// the sign of a, else fclamp(a / s). a waits in LD.
+		native.mov(a, .LD, .A)
+		native.mov(a, .A, .B)
+		native.alu_imm(a, .And, .A, 0x7fffffff)
+		native.float_sqrt_rn(a)
+		native.mov(a, .B, .A)
 		native.mov(a, .C, .B)
 		native.alu_imm(a, .And, .C, 0x7f800000)
-		native.mov(a, .LD, .A)
+		native.mov(a, .A, .LD)
 		native.br_zero(a, .C, fmax)
-		native.float_op(a, .Fdiv, .A, .B)
+		native.float_div_rn(a)
 	}
 	fclamp_gpr(a, .A, .C)
 	native.jmp(a, store)
@@ -1596,8 +1598,9 @@ micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool, 
 // (native.func_begin's round_zero): on x86-64 only, where its adds and
 // multiplies are then addps and mulps of the cut operands (ps2_add,
 // ps2_mul), when they outnumber the ops that need the host's rounding
-// back, each an MXCSR load either side (near_begin: DIV, SQRT, RSQRT, the
-// EFU, ITOF; XGKICK's call), 8 to 1.
+// back, each an MXCSR load either side (near_begin: the EFU, ITOF;
+// XGKICK's call), 8 to 1. DIV, SQRT and RSQRT round by integer ops there
+// (float_div_rn), with no MXCSR load.
 @(private = "file")
 round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 	if arch != .X64_SysV && arch != .X64_Win {return false}
@@ -1614,7 +1617,7 @@ round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 		}
 		if p.ibit || p.lw >> 25 != 0x40 || p.lw & 63 < 0x3c {continue}
 		switch ((p.lw >> 4) & 0x7c) | (p.lw & 3) {
-		case 0x38 ..= 0x3a, 0x6c, 0x70 ..= 0x7a, 0x7c ..= 0x7e: near += 1
+		case 0x6c, 0x70 ..= 0x7a, 0x7c ..= 0x7e: near += 1
 		}
 	}
 	return add_mul > 0 && add_mul >= 8 * near

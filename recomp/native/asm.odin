@@ -841,6 +841,46 @@ float_sqrt :: proc(a: ^Asm, r: Reg) {
 	}
 }
 
+// Whether float_div_rn and float_sqrt_rn round by integer ops here: on
+// x86-64 in a round_zero function outside every near region, where MXCSR
+// rounds toward zero.
+@(private = "file")
+rn_by_bits :: proc(a: ^Asm) -> bool {
+	return (a.arch == .X64_SysV || a.arch == .X64_Win) && a.round_zero && a.near == 0
+}
+
+// A = A / B on f32 bits, rounded to nearest as float_op's Fdiv, in any
+// rounding state: where MXCSR rounds toward zero (rn_by_bits), as the
+// divide in f64 rounded to f32 by integer ops, with no MXCSR load. The f64
+// quotient of two f32 values is never an f32 midpoint, and truncated to 53
+// bits stays on the side of each midpoint the exact one is on, so the
+// result is the correctly rounded one. A result with exponent 0 or 255 is
+// redone out of line as float_op in a near region: f32 denormals round
+// at a coarser step, and NaN, infinity and zero need no rounding.
+// Uses B, C and V0-V3.
+float_div_rn :: proc(a: ^Asm) {
+	if !rn_by_bits(a) {
+		float_op(a, .Fdiv, .A, .B)
+		return
+	}
+	far, done := out_of_line(a, x64_div_near)
+	x64_float_rn(a, far, div = true)
+	bind(a, done)
+}
+
+// A = the square root of the f32 bits in A, rounded to nearest as
+// float_sqrt, as float_div_rn rounds: sqrtsd's root of an f32 value is
+// never an f32 midpoint either. Uses C, V0 and V2.
+float_sqrt_rn :: proc(a: ^Asm) {
+	if !rn_by_bits(a) {
+		float_sqrt(a, .A)
+		return
+	}
+	far, done := out_of_line(a, x64_sqrt_near)
+	x64_float_rn(a, far, div = false)
+	bind(a, done)
+}
+
 // r = the f32 bits of the i32 in r, rounded to nearest; uses V0.
 int_to_float :: proc(a: ^Asm, r: Reg) {
 	switch a.arch {

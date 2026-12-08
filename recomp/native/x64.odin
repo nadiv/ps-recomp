@@ -571,6 +571,83 @@ x64_float_sqrt :: proc(a: ^Asm, r: Reg) {
 	op_rr(a, false, 0x0f7e, u8(Vreg.V0), X64_REG[r]) // movd back
 }
 
+// float_div_rn's and float_sqrt_rn's hot path, with MXCSR rounding toward
+// zero: the f32 bits in A (and B for div) to V0 (V1), widened to V2 (V3),
+// divided or square-rooted in f64, and the f64 bits rounded to f32 nearest
+// in rax: plus half an f32 ulp (bit 28), then the low 29 bits dropped, and
+// the exponent rebiased by 1023 - 127. No tie arises (float_div_rn), so
+// none is broken to even.
+// A result whose f32 exponent is not 1..254, or a negative root, goes to
+// far, with V0 and V1 still the operands.
+@(private)
+x64_float_rn :: proc(a: ^Asm, far: Label, div: bool) {
+	A, B, C := X64_REG[.A], X64_REG[.B], X64_REG[.C]
+	V0, V1, V2, V3 := u8(Vreg.V0), u8(Vreg.V1), u8(Vreg.V2), u8(Vreg.V3)
+	emit8(a, 0x66)
+	op_rr(a, false, 0x0f6e, V0, A) // movd
+	emit8(a, 0xf3)
+	op_rr(a, false, 0x0f5a, V2, V0) // cvtss2sd
+	if div {
+		emit8(a, 0x66)
+		op_rr(a, false, 0x0f6e, V1, B)
+		emit8(a, 0xf3)
+		op_rr(a, false, 0x0f5a, V3, V1)
+		emit8(a, 0xf2)
+		op_rr(a, false, 0x0f5e, V2, V3) // divsd
+	} else {
+		emit8(a, 0xf2)
+		op_rr(a, false, 0x0f51, V2, V2) // sqrtsd
+	}
+	emit8(a, 0x66)
+	op_rr(a, true, 0x0f7e, V2, A) // movq rax, xmm2
+	if div { 	// the sign to B, and off rax
+		op_rr(a, true, 0x89, A, B)
+		op_rr(a, true, 0xc1, 5, B) // shr 32
+		emit8(a, 32)
+		op_imm(a, 4, B, 0x80000000) // and
+		op_rr(a, true, 0x0fba, 6, A) // btr 63
+		emit8(a, 63)
+	}
+	op_rr(a, true, 0x81, 0, A) // add half an f32 ulp: no tie to break
+	emit32(a, 0x1000_0000)
+	op_rr(a, true, 0xc1, 5, A) // shr 29
+	emit8(a, 29)
+	// In range when the f64 exponent, now bits 23-33, is 897..1150 (f32
+	// 1..254); a root's sign bit, now bit 34, puts rcx past it too.
+	op_rr(a, true, 0x89, A, C)
+	op_rr(a, true, 0xc1, 5, C) // shr 23
+	emit8(a, 23)
+	op_rr(a, true, 0x81, 5, C) // sub
+	emit32(a, 897)
+	op_rr(a, true, 0x81, 7, C) // cmp
+	emit32(a, 254)
+	jump(a, int(CC[.Geu]), far)
+	op_imm(a, 5, A, 0xc000_0000) // sub (1023 - 127) << 23 in 32 bits: the result is under 2^31
+	if div {op_rr(a, false, 0x09, B, A)} // or the sign in
+}
+
+// float_div_rn's rare path: A = V0 / V1 as divss rounds to nearest.
+@(private)
+x64_div_near :: proc(a: ^Asm) {
+	near_begin(a)
+	emit8(a, 0xf3)
+	op_rr(a, false, 0x0f5e, u8(Vreg.V0), u8(Vreg.V1)) // divss
+	emit8(a, 0x66)
+	op_rr(a, false, 0x0f7e, u8(Vreg.V0), X64_REG[.A]) // movd
+	near_end(a)
+}
+
+// float_sqrt_rn's rare path: A = the root of V0 as sqrtss rounds to nearest.
+@(private)
+x64_sqrt_near :: proc(a: ^Asm) {
+	near_begin(a)
+	emit8(a, 0xf3)
+	op_rr(a, false, 0x0f51, u8(Vreg.V0), u8(Vreg.V0)) // sqrtss
+	emit8(a, 0x66)
+	op_rr(a, false, 0x0f7e, u8(Vreg.V0), X64_REG[.A]) // movd
+	near_end(a)
+}
+
 x64_int_to_float :: proc(a: ^Asm, r: Reg) {
 	emit8(a, 0xf3)
 	op_rr(a, false, 0x0f2a, u8(Vreg.V0), X64_REG[r]) // cvtsi2ss

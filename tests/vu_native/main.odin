@@ -19,7 +19,9 @@
 // compat row (vu_programs.stale_status). A VU0 program that waits for the
 // EE parks in native code where the interpreter parks it (test_park).
 // On x86-64 the host rounds to nearest after each run, and in each call
-// the RZ_MIX program makes out to vu.wait or vu1.wait (wait_check).
+// the RZ_MIX program makes out to vu.wait or vu1.wait (wait_check). DIV,
+// SQRT and RSQRT round in a round_zero function as the interpreter does
+// (test_div_rn).
 // The seed is fixed, so a run is reproducible.
 //
 //   odin run tests/vu_native -collection:ps=.
@@ -223,6 +225,8 @@ main :: proc() {
 			}
 		}
 	}
+
+	rz_fails += test_div_rn(arch)
 
 	// A VU1 program with no status read, registered alone, so compiled VU1
 	// code does not compute status: its outside readers are compat rows.
@@ -845,6 +849,164 @@ test_xtop :: proc(arch: native.Arch) -> (fails: int) {
 	}
 	feed(0x03000000, 0x02000000)
 	return
+}
+
+// DIV, SQRT and RSQRT in a round_zero function (recomp/native
+// float_div_rn, float_sqrt_rn) leave the interpreter's Q bit for bit: each
+// op beside an ADD, alone in a VU1 program, from DIV_RN_PAIRS random normal
+// a and b (half of them with near exponents, so the quotient lands in
+// range); quotients 1/(b * 2^24) of an ulp from an f32 midpoint, the
+// closest an f32 quotient comes; the one tie, 2^-126 - 2^-150, and 2^-126
+// itself; overflow to FMAX; b of exponent 0 and signed zeros; roots of b
+// beside a binade edge, where s may round up a step; and the SPECIAL
+// values, exponent 255 among them. On x86-64 each program must set round
+// toward zero. The failures.
+DIV_RN_PAIRS :: 1_000_000
+@(private = "file")
+test_div_rn :: proc(arch: native.Arch) -> (fails: int) {
+	P :: vu_programs
+	ops := [3]u32{P.DIV, P.SQRT, P.RSQRT}
+	progs: [3][]u32
+	a := r5900.native_asm(arch)
+	spans: [3]native.Blob_Span
+	status := [3]u32{}
+	for op, k in ops {
+		progs[k] = make([]u32, 6)
+		copy(progs[k], []u32{P.lower_sp(op, 0, 2, 1), P.upper(P.ADD, 4, 1, 2), P.NOP_L, P.NOP_U | P.E_BIT, P.NOP_L, P.NOP_U})
+		status[k] = P.status_kept(progs[k], .VU1)
+		slow: map[string]int
+		ranges := make([]native.Blob_Range, 1)
+		ranges[0] = {0, progs[k]}
+		spans[k] = {.Vu1, 0, u32(rvu.native_program(&a, progs[k], nil, nil, .VU1, status[k], &slow)), ranges}
+		if len(slow) != 0 {
+			fmt.eprintfln("FAIL vu_native DIV_RN: op %x calls the interpreter for %v", op, slow)
+			fails += 1
+		}
+	}
+	code, err := core.native_load(native.make_blob(&a, nil, {}, spans[:]), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("FAIL vu_native DIV_RN: native_load:", err)
+		return fails + 1
+	}
+	when ODIN_ARCH == .amd64 {
+		bytes := ([^]u8)(rawptr(code.base))[:code.size]
+		set := RZ_SET
+		for s, k in code.spans {
+			end := k + 1 < len(code.spans) ? int(code.spans[k + 1].off) : code.size
+			has := false
+			for i in int(s.off) ..= end - len(set) {
+				if slice.equal(bytes[i:][:len(set)], set[:]) {has = true; break}
+			}
+			if !has {
+				fmt.eprintfln("FAIL vu_native DIV_RN: op %x's program does not set round toward zero", ops[k])
+				fails += 1
+			}
+		}
+	}
+
+	v := &vu.vu1
+	saved := v^
+	saved_micro := slice.clone(v.micro[:])
+	defer {
+		copy(v.micro[:], saved_micro)
+		delete(saved_micro)
+		v^ = saved
+		vu.vu1_micro_touch()
+	}
+	mem := ([^]u32)(raw_data(v.mem))[:len(v.mem) / 4]
+	mem_init := make([]u32, len(mem))
+	defer delete(mem_init)
+	init: vu.Vu = v^
+	random_state(&init, mem_init)
+	copy(mem, mem_init)
+	nr := &vu.native_run[1]
+	runs, midpoints, op_fails := 0, 0, [3]int{}
+	// One case: a and b in every lane of vf1 and vf2.
+	check :: proc(k: int, ab: [2]u32, code: core.Native_Code, init: ^vu.Vu, progs: ^[3][]u32, status: [3]u32, op_fails: ^[3]int, runs: ^int) {
+		v := &vu.vu1
+		nr := &vu.native_run[1]
+		start := init^
+		start.vf[1].u = ab[0]
+		start.vf[2].u = ab[1]
+		v^ = start
+		vu.vu1_start(0)
+		want := v^
+		v^ = start
+		nr.pc, nr.budget = 0, BUDGET
+		run := cast(proc())rawptr(code.base + uintptr(code.spans[k].off))
+		run()
+		drain(v, u32(nr.pc))
+		runs^ += 1
+		if u32(nr.pc) == want.tpc | END_BIT && same_regs(v, &want, status[k]) && v.cycle == want.cycle {return}
+		op_fails[k] += 1
+		if op_fails[k] <= 5 {
+			names := [3]string{"DIV", "SQRT", "RSQRT"}
+			fmt.eprintfln("FAIL vu_native DIV_RN %s, a %08x b %08x: Q %08x flags %x status %04x, want Q %08x flags %x status %04x",
+				names[k], ab[0], ab[1],
+				transmute(u32)v.q, v.q_flags, v.status, transmute(u32)want.q, want.q_flags, want.status)
+		}
+	}
+	// Each op's program in micro memory in turn, interpreted from pc 0.
+	for k in 0 ..< 3 {
+		for &b in v.micro {b = 0}
+		copy(([^]u32)(&v.micro[0])[:len(progs[k])], progs[k])
+		vu.vu1_micro_touch()
+		normal :: proc(e: u32) -> u32 {return rand.uint32() & 0x807fffff | e << 23}
+		for n in 0 ..< DIV_RN_PAIRS {
+			eb := 1 + rand.uint32() % 254
+			ea := 1 + rand.uint32() % 254
+			if n & 1 == 0 {ea = u32(clamp(i32(eb) + i32(rand.uint32() % 241) - 120, 1, 254))}
+			check(k, {normal(ea), normal(eb)}, code, &init, &progs, status, &op_fails, &runs)
+		}
+		// Quotients next to a midpoint: B odd, M = -e B^-1 mod 2^24 + 2^24
+		// (odd, so M / 2^24 is an f32 midpoint), A = (M B + e) / 2^24
+		// exactly; A / B lies e / (B 2^24) from it.
+		for n in 0 ..< 60_000 {
+			B := u64(rand.uint32() & 0x7fffff | 0x800001)
+			inv := B // B^-1 mod 2^24 by Newton: each step doubles the good bits
+			for _ in 0 ..< 5 {inv = inv * (2 - B * inv) & 0xffffff}
+			M, A: u64
+			if n & 1 == 0 { // e = +1, above the midpoint
+				M = (0x1000000 - inv) & 0xffffff + 0x1000000
+				A = (M * B + 1) >> 24
+				if A << 24 != M * B + 1 {continue}
+			} else { // e = -1, below it
+				M = inv + 0x1000000
+				A = (M * B - 1) >> 24
+				if A << 24 != M * B - 1 {continue}
+			}
+			if A >= 0x1000000 || A < 0x800000 {continue}
+			midpoints += 1
+			eb := 1 + rand.uint32() % 254
+			ea := u32(clamp(i32(eb) + i32(rand.uint32() % 201) - 100, 1, 254))
+			sa, sb := rand.uint32() & 0x80000000, rand.uint32() & 0x80000000
+			check(k, {sa | ea << 23 | u32(A) & 0x7fffff, sb | eb << 23 | u32(B) & 0x7fffff}, code, &init, &progs, status, &op_fails, &runs)
+		}
+		fixed := [?][2]u32{
+			{0x3f7fffff, 0x7e800000}, {0xbf7fffff, 0x7e800000}, {0x3f7fffff, 0xfe800000}, // 2^-126 - 2^-150: the tie
+			{0x3f800000, 0x7e800000}, {0x3f800000, 0x7f000000}, {0x3f800001, 0x7e800000}, {0x3f7ffffe, 0x7e800000}, // 2^-126, 2^-127, by it
+			{0x7f7fffff, 0x3f000000}, {0xff7fffff, 0x3f000000}, {0x7f7fffff, 0x3f7fffff}, {0x7f000000, 0x3f800001}, // overflow, edge
+			{0x3f800000, 0}, {0x3f800000, 0x80000000}, {0, 0}, {0x80000000, 0x80000000}, {0, 0x3f800000}, {0x80000000, 0x3f800000},
+			{0x3f800000, 1}, {0xbf800000, 0x007fffff}, {0x3f800000, 0x80400000}, // b of exponent 0
+			{0x3f800000, 0x7f800000}, {0x3f800000, 0x7fffffff}, {0x3f800000, 0xff800000}, {0x7f800000, 0x3f800000}, // exponent 255
+		}
+		for ab in fixed {check(k, ab, code, &init, &progs, status, &op_fails, &runs)}
+		for x in SPECIAL {for y in SPECIAL {check(k, {x, y}, code, &init, &progs, status, &op_fails, &runs)}}
+		// Roots beside a binade edge, b in steps of an ulp about 2^n.
+		for edge in ([?]u32{0x00800000, 0x3f000000, 0x3f800000, 0x40000000, 0x40800000, 0x7f000000, 0x7f7fff00}) {
+			for d in 0 ..< 64 {
+				b := edge - 32 + u32(d)
+				check(k, {0x3f800000, b}, code, &init, &progs, status, &op_fails, &runs)
+				check(k, {rand.uint32() & 0x807fffff | (1 + rand.uint32() % 254) << 23, b}, code, &init, &progs, status, &op_fails, &runs)
+			}
+		}
+	}
+	fmt.printfln("vu_native DIV_RN: %d runs (%d by a midpoint), failing DIV %d, SQRT %d, RSQRT %d", runs, midpoints, op_fails[0], op_fails[1], op_fails[2])
+	if midpoints < 3 * 5_000 {
+		fmt.eprintfln("FAIL vu_native DIV_RN: only %d quotients by a midpoint", midpoints)
+		fails += 1
+	}
+	return fails + op_fails[0] + op_fails[1] + op_fails[2]
 }
 
 // ldmxcsr of round toward zero (recomp/native x64_mxcsr MXCSR_RZ): push
