@@ -22,6 +22,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "ps:core"
 import "ps:ps2/gs"
 
@@ -48,6 +49,21 @@ rnd :: proc() -> u64 {
 
 @(private = "file")
 rndn :: proc(n: u64) -> u64 {return rnd() % n}
+
+// The words of a that differ from b. A trial changes few blocks of local
+// memory: a block of 1024 words equal in both is skipped whole, which an
+// unoptimised build's per-word loop over all of it would not (most of the
+// test's time).
+@(private = "file")
+changed_words :: proc(a, b: ^[1 << 20]u32) -> int {
+	BLOCK :: 1024
+	n := 0
+	for c := 0; c < len(a); c += BLOCK {
+		if slice.equal(a[c:][:BLOCK], b[c:][:BLOCK]) {continue}
+		#no_bounds_check for k in c ..< c + BLOCK {n += int(a[k] != b[k])}
+	}
+	return n
+}
 
 @(private = "file")
 PSMCT32, PSMCT24, PSMCT16, PSMCT16S :: 0x00, 0x01, 0x02, 0x0a
@@ -452,8 +468,7 @@ main :: proc() {
 		after_fast = gs.vram
 		if fi >= 0 && got != fi {fail("trial %d: context of PX_FAST[%d] took proc %d", i, fi, got)}
 		if fi < 0 && got >= 0 {random_fast += 1}
-		changed := 0
-		for v, j in after_fast {changed += int(v != before[j])}
+		changed := changed_words(&after_fast, &before)
 		slot := fi >= 0 ? fi : FAST
 		trials[slot] += 1
 		pixels[slot] += changed
