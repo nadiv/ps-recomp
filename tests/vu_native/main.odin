@@ -42,6 +42,7 @@ import "ps:ps2/vu"
 import "ps:recomp/native"
 import "ps:recomp/r5900"
 import rvu "ps:recomp/vu"
+import "ps:tests/rng"
 import "ps:tests/vu_programs"
 
 SEED :: 0x5eed_0b17
@@ -110,6 +111,7 @@ same_regs :: proc(got, want: ^vu.Vu, status: u32) -> bool {
 }
 
 main :: proc() {
+	context.random_generator = rng.generator() // the default's stream, faster
 	progs := vu_programs.programs()
 	arch := native.Arch(core.NATIVE_ARCH)
 	a := r5900.native_asm(arch)
@@ -1040,7 +1042,6 @@ test_div_rn :: proc(arch: native.Arch) -> (fails: int) {
 	init: vu.Vu = v^
 	random_state(&init, mem_init)
 	copy(mem, mem_init)
-	nr := &vu.native_run[1]
 	runs, midpoints, op_fails := 0, 0, [3]int{}
 	// One case: a and b in every lane of vf1 and vf2.
 	check :: proc(k: int, ab: [2]u32, code: core.Native_Code, init: ^vu.Vu, progs: ^[3][]u32, status: [3]u32, op_fails: ^[3]int, runs: ^int) {

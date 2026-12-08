@@ -171,6 +171,7 @@ into the tree.
 | `vu_micro` | Whole VU microprograms through the VU recompiler against the interpreter |
 | `vu_native` | VU microprograms through the native backend against the interpreter |
 | `vu_programs` | Not a test: the VU microprograms `vu`, `vu_macro`, `vu_micro` and `vu_native` share |
+| `rng` | Not a test: the default random stream, buffered, for `ee_emit`, `vu_macro` and `vu_native` |
 | `vu_rz` | x86-64 only: SSE addps, mulps and the MADD/MSUB guard under MXCSR round toward zero, as recomp/vu's round_zero spans emit them, against ps2_add and ps2_mul |
 | `vu_text` | `.vutext`'s programs as the conversion finds them: a bundle of MPGs that cannot be placed from micro address 0 is left out and the scan goes on; a conversion whose VU half fails (a bad capture, a bad `.vutext`) still writes the EE blob, and the VU programs alone fail |
 | `spu` | SPU2 voices through the port API, sound RAM in snapshots |
