@@ -88,6 +88,7 @@ build :: proc(op: u8) -> Run {
 }
 
 N :: 4096
+#assert(N % 4 == 0)
 A, B, C: [N]u32 // the case's raw operands (C: ACC)
 X, Y, H, R: [N]u32 // the SSE operands, its result, the reference
 G: [N]bool // the lane's vector took the guard (MADD and MSUB)
@@ -143,8 +144,10 @@ Stat :: struct {
 stats: [dynamic]Stat
 mutant, no_guard, no_ftz, no_daz, sign_mutant, step_mutant, no_near: bool
 
-// Run the batch in A, B, C as kind and tally it into s.
-batch :: proc(s: ^Stat) {
+// Run the batch in A, B, C as kind and tally it into s. Every index is
+// below N (vectors of 4 from g < N, N a multiple of 4): no bounds checks,
+// 14% of the test's time unoptimised.
+batch :: proc(s: ^Stat) #no_bounds_check {
 	csr := mutant ? RN_CSR : no_ftz ? RZ_CSR &~ 0x8000 : no_daz ? RZ_CSR &~ 0x40 : RZ_CSR
 	G = {}
 	switch s.kind {
