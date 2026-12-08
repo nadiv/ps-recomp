@@ -7,7 +7,8 @@
 // among them), then runs it with
 // `odin run`. Each case runs from random VU0 state (special floats, preset
 // sticky status bits, random MAC, clip and vi) and random VU0 data memory,
-// and must leave the whole VU0 state and data memory as vu_op leaves them.
+// and must leave the whole VU0 state and data memory as vu_op leaves them,
+// and the status bits left stale (vu0_status_stale) from random ones.
 // The seed is fixed, so a run is reproducible. Words emit_macro leaves to
 // the interpreter are counted and skipped. cases/ is generated, not checked
 // in.
@@ -139,18 +140,29 @@ main :: proc() {
 			// VLQI to VSQD and VILWR, VISWR reach VU1's registers through
 			// VU0's window.
 			vu1_init := vu_programs.vu1_random(rnd)
+			// Status bits compiled VU0 code left stale: an op that writes
+			// MAC ends bits 0-3.
+			stale := rand.uint32() & 0xfff
 			vu.vu1 = vu1_init
 			vu.vu0 = init
+			vu.vu0_status_stale = stale
 			copy(vu.vu0.mem, mem)
 			c.f()
 			got := vu.vu0
 			got_vu1 := vu.vu1
+			got_stale := vu.vu0_status_stale
 			copy(got_mem, vu.vu0.mem)
 			vu.vu1 = vu1_init
 			vu.vu0 = init
+			vu.vu0_status_stale = stale
 			copy(vu.vu0.mem, mem)
 			vu.vu0_macro(c.w)
 			mem_ok := slice.equal(got_mem, vu.vu0.mem) && vu_programs.vu1_same(&got_vu1, &vu.vu1)
+			if got_stale != vu.vu0_status_stale {
+				fails += 1
+				if fails < 10 {fmt.eprintfln("FAIL vu_macro %08x: stale status %03x, want %03x, from %03x", c.w, got_stale, vu.vu0_status_stale, stale)}
+				break
+			}
 			if !same(&got, &vu.vu0) || !mem_ok {
 				fails += 1
 				if fails < 10 {

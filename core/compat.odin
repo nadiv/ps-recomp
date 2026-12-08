@@ -193,7 +193,10 @@ Stretch_Run :: struct {
 // VU1 status that compiled VU1 code had left stale; Gif_Stat_Busy the
 // return address of a GIF_STAT read that showed a path or a queue busy,
 // read again with nothing moved since: a wait the synchronous GIF never
-// ends, as hardware would by streaming the rest of a transfer.
+// ends, as hardware would by streaming the rest of a transfer; Vu0_Status
+// the reader (3 an EE CFC2 of vi16, at pc 0, or 2 FSEQ, FSAND or FSOR at
+// its micro pc) of a read of VU0 status that compiled VU0 code had left
+// stale.
 Compat_Call :: enum u8 {
 	Bios_A,
 	Bios_B,
@@ -226,6 +229,7 @@ Compat_Call :: enum u8 {
 	Irx_Reloc,
 	Vu1_Status,
 	Gif_Stat_Busy,
+	Vu0_Status,
 }
 
 // The names the IOP's rows carry, by the id compat_name gives them, so a key
@@ -758,9 +762,12 @@ compat_call_name :: proc(k: Compat_Key) -> string {
 	case .Iop_Adx: return fmt.tprintf("IOP ADX RNA command %d", k.id)
 	case .Irx_Reloc: return fmt.tprintf("IRX relocation %d", k.id)
 	case .Vu1_Status:
-		READER := [3]string{"VU0 window", "EE macro", "FS"}
-		return fmt.tprintf("VU1 status stale, read by %s at %04x", READER[min(k.id, 2)], k.sub)
+		READER := [4]string{"VU0 window", "EE macro", "FS", "EE CFC2"}
+		return fmt.tprintf("VU1 status stale, read by %s at %04x", READER[min(k.id, 3)], k.sub)
 	case .Gif_Stat_Busy: return fmt.tprintf("GIF_STAT busy with no progress, read from %08x", k.id)
+	case .Vu0_Status:
+		READER := [4]string{"VU0 window", "EE macro", "FS", "EE CFC2"}
+		return fmt.tprintf("VU0 status stale, read by %s at %04x", READER[min(k.id, 3)], k.sub)
 	}
 	return ""
 }

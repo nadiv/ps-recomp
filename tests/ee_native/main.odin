@@ -1134,13 +1134,17 @@ main :: proc() {
 				// A pattern of the row too, so a store of what is there
 				// already cannot pass.
 				for &b, i in vu_mem {b = u8(u32(i) * 0x9d ~ u32(k) * 0x3b ~ u32(x) ~ u32(i >> 8))}
+				// VU0 status bits compiled VU0 code left stale: a macro op
+				// that writes MAC ends bits 0-3, a CTC2 of status all.
+				stale := u32(x >> 20) & 0xfff
 				cpu.state, vu.vu0 = start, vu_start
+				vu.vu0_status_stale = stale
 				copy(vu.vu0.mem, vu_mem[:])
 				trapped = false
 				if count {cpu.spin_dirty = 0}
 				run()
 				native_trapped, native_pc := trapped, trapped_pc
-				native_got, native_vu := cpu.state, vu.vu0
+				native_got, native_vu, native_stale := cpu.state, vu.vu0, vu.vu0_status_stale
 				copy(native_mem[:], vu.vu0.mem)
 				if count {
 					checks += 1
@@ -1149,6 +1153,7 @@ main :: proc() {
 					failed += count_spin_check(c, "native")
 				}
 				cpu.state, vu.vu0 = start, vu_start
+				vu.vu0_status_stale = stale
 				// As its loop does, charge the instruction before it runs.
 				if count {cpu.state.cycles, cpu.spin_dirty = start.cycles + cpu.CYCLES_PER_INSN, 0}
 				copy(vu.vu0.mem, vu_mem[:])
@@ -1180,7 +1185,7 @@ main :: proc() {
 					fmt.eprintfln("FAIL %v rd high %016x, want %016x", c.op, cpu.state.r[3].d[1], start.r[3].d[1])
 				}
 				interp_vu := vu.vu0
-				vu_same := runtime.memory_equal(&native_vu, &interp_vu, size_of(vu.Vu))
+				vu_same := runtime.memory_equal(&native_vu, &interp_vu, size_of(vu.Vu)) && native_stale == vu.vu0_status_stale
 				mem_same := slice.equal(native_mem[:], vu.vu0.mem)
 				if !same(native_got, cpu.state) || !vu_same || !mem_same {
 					failed += 1
@@ -1188,6 +1193,7 @@ main :: proc() {
 					fmt.eprintfln("FAIL %v %08x rs %016x rt %016x", c.op, c.w, x, y)
 					diff(native_got, cpu.state)
 					if !vu_same {vu_diff(native_vu, interp_vu)}
+					if native_stale != vu.vu0_status_stale {fmt.eprintfln("  VU0 stale status native %03x interp %03x, from %03x", native_stale, vu.vu0_status_stale, stale)}
 					for o := 0; o < len(native_mem); o += 16 {
 						if !slice.equal(native_mem[o:][:16], vu.vu0.mem[o:][:16]) {
 							fmt.eprintfln("  VU0 memory %03x native %02x interp %02x", o, native_mem[o:][:16], vu.vu0.mem[o:][:16])

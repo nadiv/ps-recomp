@@ -16,7 +16,9 @@
 // direct call leaves; after a write into a program's micro memory, they
 // must interpret it instead. Before that, one VU1 program with no status
 // read, registered alone, must make each outside read of VU1 status a
-// compat row (vu_programs.stale_status). A VU0 program that waits for the
+// compat row (vu_programs.stale_status); after a VU0 program with none, an
+// EE CFC2 of status must be one, and after one that reads the sticky bits
+// not (vu_programs.stale_status_vu0). A VU0 program that waits for the
 // EE parks in native code where the interpreter parks it (test_park).
 // On x86-64 the host rounds to nearest after each run, and in each call
 // the RZ_MIX program makes out to vu.wait or vu1.wait (wait_check). DIV,
@@ -272,11 +274,29 @@ main :: proc() {
 		vu.vu_register_native(1, {{0, progs[all].words}}, cast(vu.Vu_Native)rawptr(code.base + uintptr(code.spans[all].off)), vu.VU_STATUS_ALL)
 		if stale >= 0 && !vu_programs.stale_status(progs[stale].words, progs[stale].pcs[0]) {fails += 1}
 	}
+	// The same for VU0: a program with no status read leaves every bit
+	// stale for an EE CFC2 of status, one that reads the sticky bits none.
+	stale0, all0 := -1, -1
+	for p, k in progs {
+		if p.unit != .VU0 || p.entries != nil {continue}
+		kept := vu_programs.status_kept(p.words, p.unit)
+		if stale0 < 0 && vu_programs.status_reads(p.words) == 0 {stale0 = k}
+		if all0 < 0 && kept == vu.VU_STATUS_ALL {all0 = k}
+	}
+	if stale0 < 0 || all0 < 0 {
+		fmt.eprintln("FAIL vu_native: no VU0 program without a status read, or none that reads the sticky bits")
+		fails += 1
+	} else {
+		vu.vu_register_native(0, {{0, progs[stale0].words}}, cast(vu.Vu_Native)rawptr(code.base + uintptr(code.spans[stale0].off)), 0)
+		if !vu_programs.stale_status_vu0(progs[stale0].words, progs[stale0].pcs[0], 0) {fails += 1}
+		vu.vu_register_native(0, {{0, progs[all0].words}}, cast(vu.Vu_Native)rawptr(code.base + uintptr(code.spans[all0].off)), vu.VU_STATUS_ALL)
+		if !vu_programs.stale_status_vu0(progs[all0].words, progs[all0].pcs[0], vu.VU_STATUS_ALL) {fails += 1}
+	}
 
 	// The runtime's dispatch: the same trials, the micro generation moved
 	// for each program's micro memory.
 	for p, k in progs {
-		if k == stale || k == low || k == all {continue} // registered above
+		if k == stale || k == low || k == all || k == stale0 || k == all0 {continue} // registered above
 		vu.vu_register_native(p.unit == .VU0 ? 0 : 1, {{0, p.words}}, cast(vu.Vu_Native)rawptr(code.base + uintptr(code.spans[k].off)), vu_programs.status_kept(p.words, p.unit))
 	}
 	rand.reset(SEED)
@@ -657,7 +677,8 @@ test_park :: proc(arch: native.Arch) -> (fails: int) {
 	a := r5900.native_asm(arch)
 	ranges := []native.Blob_Range{{0, words}}
 	slow: map[string]int
-	off0 := u32(rvu.native_program(&a, words, nil, nil, .VU0, 0, &slow))
+	// VU0 keeps every status bit, so its registers compare whole.
+	off0 := u32(rvu.native_program(&a, words, nil, nil, .VU0, vu.VU_STATUS_ALL, &slow))
 	off1 := u32(rvu.native_program(&a, words, nil, nil, .VU1, 0, &slow))
 	if len(slow) != 0 {fail(&fails, fmt.tprintf("the programs call the interpreter: %v", slow))}
 	code, err := core.native_load(native.make_blob(&a, nil, {}, []native.Blob_Span{{.Vu0, 0, off0, ranges}, {.Vu1, 0, off1, ranges}}), ps2.native_imports())
@@ -796,7 +817,7 @@ test_park :: proc(arch: native.Arch) -> (fails: int) {
 	if want[4].v.vi[4] != 9 || want[4].v.vi[5] != 9 {fail(&fails, fmt.tprintf("the script's end, interpreted: vi4 %d vi5 %d, want 9 9", want[4].v.vi[4], want[4].v.vi[5]))}
 	if want[0].v.old_mac == 0xffff {fail(&fails, "the first loop, interpreted: the ADD before it left the older MAC flags alone")}
 
-	vu.vu_register_native(0, {{0, words}}, cast(vu.Vu_Native)rawptr(code.base + uintptr(code.spans[0].off)), 0)
+	vu.vu_register_native(0, {{0, words}}, cast(vu.Vu_Native)rawptr(code.base + uintptr(code.spans[0].off)), vu.VU_STATUS_ALL)
 	vu.vu0_micro_touch()
 	script(&got)
 	for &g, k in got {

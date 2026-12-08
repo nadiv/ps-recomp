@@ -65,7 +65,7 @@ vu0_ctrl :: proc(n: u8, read: bool) -> string {
 	case 1 ..< 16:
 		// a write lets a parked VU0 go on
 		return read ? fmt.tprintf("u32(vu.vu0.vi[%d])", n) : fmt.tprintf("vu.vu0_ctrl_write(%d, %%s)", n)
-	case 16:     return read ? "vu.vu0.status" : "vu.vu0.status = %s"
+	case 16:     return read ? "vu.vu0_ctrl_read(16)" : "vu.vu0_ctrl_write(16, %s)" // stale bits (vu0_status_stale)
 	case 17:     return read ? "vu.vu0.mac" : ""
 	case 18:     return read ? "vu.vu0.clip" : "vu.vu0.clip = %s"
 	case 20:     return read ? "vu.vu0.r" : "vu.vu0.r = %s & 0x7fffff"

@@ -69,9 +69,8 @@ status_reads :: proc(words: []u32) -> (n: int) {
 }
 
 // The status bits compiled code of unit for words keeps (recomp/vu
-// status_kept): every bit on VU0; on VU1 those for its reads.
+// status_kept): those for its reads.
 status_kept :: proc(words: []u32, unit: vu.Unit) -> u32 {
-	if unit == .VU0 {return vu.STATUS_ALL}
 	return vu.status_kept(vu.words_reads_status(words))
 }
 
@@ -833,6 +832,61 @@ stale_status_low :: proc(words: []u32, pc: u32) -> (ok: bool) {
 	ps2_vu.vu1_lower(fs_op(FSAND, 3, 0x0c0), STICKY_PC)
 	check(&ok, row(.Fs, STICKY_PC) == 1, "an interpreted FSAND of the sticky bits is no row")
 	ps2_vu.vu1_status_stale = 0
+	return ok
+}
+
+// The readers of VU0 status after compiled VU0 code (ps2/vu
+// vu0_status_stale): words, a VU0 program registered compiled with the
+// status bits kept, runs from pc through vu0_call_micro. With kept 0, an
+// EE CFC2 of status (vu0_ctrl_read 16) after it must be a Vu0_Status
+// compat row, which it is not before the run; a macro op that writes MAC
+// then ends bits 0-3 alone, so an interpreted FSAND of S is no row and one
+// of the sticky bits is; a CTC2 of status ends them all. With kept
+// VU_STATUS_ALL (a program that reads every bit), no bit is stale and the
+// CFC2 is no row. Rows counted before the call do not count. Says what
+// fails on stderr; false then. Leaves VU0 status no longer stale.
+stale_status_vu0 :: proc(words: []u32, pc: u32, kept: u32) -> (ok: bool) {
+	ok = true
+	check :: proc(ok: ^bool, cond: bool, what: string) {
+		if !cond {
+			fmt.eprintfln("FAIL stale_status_vu0: %s", what)
+			ok^ = false
+		}
+	}
+	row :: proc(reader: ps2_vu.Vu_Status_Reader, pc: u32) -> u64 {return core.compat.calls[{.Vu0_Status, u32(reader), pc}].n}
+	S_PC, STICKY_PC :: 0x48, 0x50
+	vadd := u32(0x4a000000) | 15 << 21 | 2 << 16 | 1 << 11 | 3 << 6 | 0x28 // VADD.xyzw vf3, vf1, vf2
+
+	c0, s0, t0 := row(.Cfc2, 0), row(.Fs, S_PC), row(.Fs, STICKY_PC)
+	ps2_vu.vu0_status_stale = 0
+	_ = ps2_vu.vu0_ctrl_read(16)
+	check(&ok, row(.Cfc2, 0) == c0, "a CFC2 of status before any compiled VU0 code is a row")
+
+	micro := ([^]u32)(&ps2_vu.vu0.micro[0])[:len(ps2_vu.vu0.micro) / 4]
+	for &m in micro {m = 0}
+	copy(micro, words)
+	ps2_vu.vu0_micro_touch()
+	ps2_vu.vu0.q_wait, ps2_vu.vu0.p_wait = 0, 0 // compiled code starts with none pending
+	ps2_vu.vu0.vih = {}
+	ps2_vu.vu0_call_micro(pc)
+	want := ps2_vu.VU_STATUS_ALL &~ kept
+	check(&ok, ps2_vu.vu0_status_stale == want, fmt.tprintf("compiled VU0 code that keeps status bits %03x leaves %03x stale, want %03x", kept, ps2_vu.vu0_status_stale, want))
+	_ = ps2_vu.vu0_ctrl_read(16)
+	if kept == ps2_vu.VU_STATUS_ALL {
+		check(&ok, row(.Cfc2, 0) == c0, "a CFC2 of status after code that keeps it is a row")
+		return ok
+	}
+	check(&ok, row(.Cfc2, 0) == c0 + 1, "a CFC2 of status after code that does not keep it is no row")
+	ps2_vu.vu0_macro(vadd)
+	check(&ok, ps2_vu.vu0_status_stale == want &~ ps2_vu.VU_STATUS_LOW, "a macro VADD leaves other than the bits past 0-3 stale")
+	ps2_vu.vu0_lower(fs_op(FSAND, 3, 0x002), S_PC)
+	check(&ok, row(.Fs, S_PC) == s0, "an interpreted FSAND of S after a macro VADD is a row")
+	ps2_vu.vu0_lower(fs_op(FSAND, 3, 0x0c0), STICKY_PC)
+	check(&ok, row(.Fs, STICKY_PC) == t0 + 1, "an interpreted FSAND of the sticky bits is no row")
+	ps2_vu.vu0_ctrl_write(16, 0)
+	check(&ok, ps2_vu.vu0_status_stale == 0, "a CTC2 of status leaves a bit stale")
+	_ = ps2_vu.vu0_ctrl_read(16)
+	check(&ok, row(.Cfc2, 0) == c0 + 1, "a CFC2 of status after a CTC2 of it is a row")
 	return ok
 }
 

@@ -146,7 +146,9 @@ vu0_ctrl_read :: proc(n: u8) -> u32 {
 	cpu.spin_dirty |= cpu.SPIN_SIDE // the spin skip's probe (ps2/spin.odin)
 	switch n {
 	case 0 ..< 16: return u32(vu0.vi[n])
-	case 16: return vu0.status
+	case 16:
+		vu0_status_read(.Cfc2, 0, VU_STATUS_ALL)
+		return vu0.status
 	case 17: return vu0.mac
 	case 18: return vu0.clip
 	case 20: return vu0.r
@@ -168,7 +170,9 @@ vu0_ctrl_write :: proc(n: u8, v: u32) {
 		vu0.vi[n] = u16(v)
 		// What a parked microprogram waits for: it goes on from its loop.
 		if vu0_parked {vu0_exec(vu0.tpc, true)}
-	case 16: vu0.status = v
+	case 16:
+		vu0.status = v
+		vu0_status_stale = 0 // every bit written whole
 	case 18: vu0.clip = v
 	case 20: vu0.r = v & 0x7fffff
 	case 21: vu0.i = transmute(f32)v
@@ -485,6 +489,8 @@ vu_put_flags :: proc(v: ^Vu, dst: ^Vf, dest: u32, r: [4]f32) #no_bounds_check {
 	if mac & 0x0f != 0 {st |= 1}
 	if mac & 0xf0 != 0 {st |= 2}
 	v.status = (v.status &~ 0xf) | st | st << 6
+	// Z, S, U and O written whole; the sticky copies are OR'd and stay stale.
+	if v == &vu0 {vu0_status_stale &= ~u32(VU_STATUS_LOW)}
 }
 
 // Status I/D bits for DIV-family ops of a / b: 0/0 is invalid (0x10), x/0
@@ -692,11 +698,11 @@ vu1_status_stale: u32
 @(private)
 vu1_status_warned: bool
 
-// Who read VU1's status after compiled code left it stale: a VU0 micro
+// Who read a VU's status after compiled code left it stale: a VU0 micro
 // load through its window onto VU1's registers (VU0_WINDOW), an EE macro
-// load the same way, or FSEQ, FSAND or FSOR in VU1 code the interpreter
-// runs.
-Vu_Status_Reader :: enum u32 {Window, Macro, Fs}
+// load the same way, FSEQ, FSAND or FSOR in code the interpreter runs, or
+// an EE CFC2 of VU0's vi16.
+Vu_Status_Reader :: enum u32 {Window, Macro, Fs, Cfc2}
 
 // Note a read of the status bits bits of VU1 by reader at pc (0 for Macro,
 // which has no micro address) when one is stale.
@@ -706,6 +712,28 @@ vu1_status_read :: proc(reader: Vu_Status_Reader, pc: u32, bits: u32) {
 	if !vu1_status_warned {
 		vu1_status_warned = true
 		fmt.eprintfln("vu1: status read (%v, pc %04x) after compiled code that does not compute it", reader, pc)
+	}
+}
+
+// VU0's twin of vu1_status_stale: compiled VU0 code keeps only the status
+// bits of its program's kept, and the others are stale once it has run,
+// until a write sets them whole: CTC2 of vi16 (vu0_ctrl_write) every bit,
+// FSSET the sticky bits 6-11, and an upper op that writes MAC, in the
+// interpreter (vu_put_flags) or EE macro code, Z, S, U and O (bits 0-3; it
+// ORs the sticky copies, which stay stale). A read of a stale bit is a
+// compat row (Vu0_Status) on every run, and said once on stderr.
+vu0_status_stale: u32
+@(private)
+vu0_status_warned: bool
+
+// Note a read of the status bits bits of VU0 by reader (Cfc2 or Fs) at pc
+// (0 for Cfc2: the EE pc is not kept in native code) when one is stale.
+vu0_status_read :: proc(reader: Vu_Status_Reader, pc: u32, bits: u32) {
+	if vu0_status_stale & bits == 0 {return}
+	core.compat_unknown(.Vu0_Status, u32(reader), pc, pc = pc)
+	if !vu0_status_warned {
+		vu0_status_warned = true
+		fmt.eprintfln("vu0: status read (%v, pc %04x) after compiled code that does not compute it", reader, pc)
 	}
 }
 
@@ -738,21 +766,20 @@ vu1_register :: proc(code: []u32, run: Vu_Run, kept: u32 = VU_STATUS_ALL) {
 	vu1_register_ranges({{0, code}}, run, kept)
 }
 
-// A program compiled from the given runs of micro memory. VU0 code keeps
-// every status bit; VU1 code those of kept (Vu_Program.kept).
-vu0_register_ranges :: proc(ranges: []Vu_Range, run: Vu_Run) {
-	micro_register(&vu0_table, ranges, run, kept = VU_STATUS_ALL)
+// A program compiled from the given runs of micro memory, whose code keeps
+// the status bits of kept (Vu_Program.kept).
+vu0_register_ranges :: proc(ranges: []Vu_Range, run: Vu_Run, kept: u32 = VU_STATUS_ALL) {
+	micro_register(&vu0_table, ranges, run, kept = kept)
 }
 vu1_register_ranges :: proc(ranges: []Vu_Range, run: Vu_Run, kept: u32 = VU_STATUS_ALL) {
 	micro_register(&vu1_table, ranges, run, kept = kept)
 }
 
 // A program in native code (ps2/native.odin load_native, unless VUNATIVE=0),
-// from the given runs of unit's micro memory. kept as vu1_register_ranges;
-// VU0's is every bit.
+// from the given runs of unit's micro memory. kept as vu1_register_ranges.
 vu_register_native :: proc(unit: int, ranges: []Vu_Range, native: Vu_Native, kept: u32 = VU_STATUS_ALL) {
 	if unit == 0 {
-		micro_register(&vu0_table, ranges, nil, native, VU_STATUS_ALL)
+		micro_register(&vu0_table, ranges, nil, native, kept)
 	} else {
 		micro_register(&vu1_table, ranges, nil, native, kept)
 	}
@@ -1034,7 +1061,7 @@ micro_exec :: #force_inline proc(v: ^Vu, t: ^Micro_Table($N), gen: ^u32, pairs: 
 					cpu.fallback_vu_unlabelled[{v == &vu0 ? 0 : 1, u32(index), pc}] += 1
 				}
 			}
-			if v == &vu1 {vu1_status_stale |= ~prog.kept & VU_STATUS_ALL}
+			if v == &vu1 {vu1_status_stale |= ~prog.kept & VU_STATUS_ALL} else {vu0_status_stale |= ~prog.kept & VU_STATUS_ALL}
 			if exit == .End {return pc, true, false}
 			// Parked as the interpreter parks: the pipeline drained.
 			if park && exit == .Park {
@@ -1323,9 +1350,9 @@ vu1_compare :: proc(addr: u32) {
 // Run v's program at addr with exec in the interpreter, then compiled from
 // the same state with XGKICK muted, and report differences; mem is v's data
 // memory, mem0 and mem1 scratch of its size, entry the program compiled at
-// addr. Status is compared in the bits the compiled run kept: all on VU0,
-// and on VU1 those every program it ran keeps (Vu_Program.kept, as the
-// stale bits it left); compiled VU1 code leaves the rest alone. q_flags, which hold I and D, is
+// addr. Status is compared in the bits the compiled run kept: those every
+// program it ran keeps (Vu_Program.kept, as the stale bits it left);
+// compiled code leaves the rest alone. q_flags, which hold I and D, is
 // compared when status keeps those. Where the run stopped is compared too: tpc,
 // and whether VU0 parked. The interpreter's results are kept.
 @(private)
@@ -1342,11 +1369,12 @@ vu_compare :: proc(v: ^Vu, mem, mem0, mem1: []u8, programs: []^Vu_Program, entry
 	vu1_kick_hash, vu1_kick_mute = 0, true
 	// The interpreter's status is kept, so the compiled run's stale bits
 	// only say what to compare.
-	stale := vu1_status_stale
-	vu1_status_stale = 0
+	stale_of := v == &vu1 ? &vu1_status_stale : &vu0_status_stale
+	stale := stale_of^
+	stale_of^ = 0
 	exec(addr, true)
-	status := v == &vu1 ? VU_STATUS_ALL &~ vu1_status_stale : VU_STATUS_ALL
-	vu1_status_stale = stale
+	status := VU_STATUS_ALL &~ stale_of^
+	stale_of^ = stale
 	vu1_kick_mute = false
 	v2, kick2 := v^, vu1_kick_hash
 	unit := v == &vu1 ? 1 : 0
@@ -1656,14 +1684,16 @@ vu_lower :: proc(v: ^Vu, w, pc: u32) -> (taken: bool, target: u32) #no_bounds_ch
 	case 0x12: vi[1] = u16(clip & imm24 != 0) // FCAND
 	case 0x13: vi[1] = u16((clip | imm24) & 0xffffff == 0xffffff) // FCOR
 	case 0x14: // FSEQ
-		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)}
+		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)} else {vu0_status_read(.Fs, pc, VU_STATUS_ALL)}
 		set_vi(vi, it, u16(status & 0xfff == imm12))
-	case 0x15: v.status = (v.status & 0x3f) | (imm12 & 0xfc0) // FSSET
+	case 0x15: // FSSET
+		v.status = (v.status & 0x3f) | (imm12 & 0xfc0)
+		if v == &vu0 {vu0_status_stale &= 0x3f}
 	case 0x16: // FSAND
-		if v == &vu1 {vu1_status_read(.Fs, pc, imm12)}
+		if v == &vu1 {vu1_status_read(.Fs, pc, imm12)} else {vu0_status_read(.Fs, pc, imm12)}
 		set_vi(vi, it, u16(status & imm12))
 	case 0x17: // FSOR
-		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)}
+		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)} else {vu0_status_read(.Fs, pc, VU_STATUS_ALL)}
 		set_vi(vi, it, u16((status | imm12) & 0xfff == 0xfff))
 	case 0x18: set_vi(vi, it, u16(mac & 0xffff == u32(vi[is]))) // FMEQ
 	case 0x1a: set_vi(vi, it, u16(mac) & vi[is]) // FMAND
@@ -1925,6 +1955,7 @@ vu_snap :: proc() {
 	core.snap_add(&vu0_parked)
 	core.snap_add(&vu1_overrun)
 	core.snap_add(&vu1_status_stale)
+	core.snap_add(&vu0_status_stale)
 	core.snap_add(&vu0_micro_gen)
 	core.snap_add(&vu1_micro_gen)
 	core.snap_add(&vu0_pairs)

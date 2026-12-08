@@ -29,8 +29,9 @@
 // gate discs reads it, and the runtime makes a compat row of any read that
 // comes after such code (vu1_status_read). Its sticky bits keep every
 // write, so then every upper op before a
-// read or an exit computes it. On VU0 the EE reads MAC and status with CFC2
-// after a program, so both are always computed, as for macro instructions.
+// read or an exit computes it. VU0 status is the same, with VU0's
+// programs' reads: an EE CFC2 of it after code that dropped it is a compat
+// row too (vu0_status_read).
 //
 // The same upper ops, and the register-only lower ops, also serve the EE
 // recompiler as VU0 macro instructions (emit_macro), where CFC2 can read MAC
@@ -299,6 +300,9 @@ emit_macro :: proc(w: u32) -> (code: string, ok: bool) {
 	switch {
 	case fn < 0x30 || (fn >= 0x3c && sp < 0x30):
 		if emit_upper(&sb, w, .Mac_Status, nil) {return}
+		// Z, S, U and O written whole: no longer stale after a VU0 program
+		// whose code did not keep them (vu.vu0_status_stale).
+		if strings.contains(strings.to_string(sb), "put_status(v)") {flags = "vu.vu0_status_stale &~= 0xf; "}
 	case fn == 0x38: return fmt.tprintf("vu.vu0_call_micro(0x%x)", ((w >> 6) & 0x7fff) * 8), true // VCALLMS
 	case fn == 0x39: return "vu.vu0_call_micro(vu.vu0.cmsar * 8)", true // VCALLMSR
 	case fn < 0x3c:
@@ -891,13 +895,13 @@ emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, en
 // the package header and helpers, as emit_head. Counts the
 // pair halves that call the interpreter in slow, by opcode. With entries, it
 // is compiled as a captured image entered only there, eliding clamps as
-// VU_CLAMP_ELIDE says. status: the status bits VU1 keeps (status_kept);
-// VU0 keeps them all. VU1 counts its pairs and tests a pending kick
+// VU_CLAMP_ELIDE says. status: the status bits the unit keeps
+// (status_kept). VU1 counts its pairs and tests a pending kick
 // before its stores whether or not the program kicks, so tests/vu_micro
 // compares the count.
 emit_micro :: proc(n: int, words: []u32, unit: Unit, status: u32, slow: ^map[string]int, entries: []u32 = nil) -> string {
 	sb := strings.builder_make()
-	emit_program(&sb, n, words, nil, entries, unit, unit == .VU0 ? STATUS_ALL : status, slow, timed = true)
+	emit_program(&sb, n, words, nil, entries, unit, status, slow, timed = true)
 	return strings.to_string(sb)
 }
 
@@ -935,7 +939,7 @@ generate :: proc(img: mips.Image, out_dir, runtime, capture: string, unit: Unit,
 		for r, k in ranges(p.ext) {
 			fmt.sbprintf(&sb, "%s{{0x%04x, code_%d_%d[:]}}", k == 0 ? "" : ", ", r[0] * 8, n, k)
 		}
-		if unit == .VU1 {fmt.sbprintfln(&sb, "}, run_%d, 0x%03x)", n, status)} else {fmt.sbprintfln(&sb, "}, run_%d)", n)}
+		fmt.sbprintfln(&sb, "}, run_%d, 0x%03x)", n, status)
 	}
 	fmt.sbprintln(&sb, "}\n")
 	pairs := 0

@@ -333,6 +333,7 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 	m["vu.i"] = p(&vu.vu0.i)
 	m["vu.mac"] = p(&vu.vu0.mac)
 	m["vu.status"] = p(&vu.vu0.status)
+	m["vu.status_stale"] = p(&vu.vu0_status_stale) // macro ops clear bits 0-3
 	m["vu.clip"] = p(&vu.vu0.clip)
 	m["vu.r"] = p(&vu.vu0.r)
 	m["vu.tpc"] = p(&vu.vu0.tpc)
@@ -496,39 +497,47 @@ load_native :: proc(path: string, hooked: u64 = 0) -> bool {
 @(private = "file")
 register_vus :: proc(code: ^core.Native_Code) {
 	if len(code.spans) == 0 || core.env("VUNATIVE") == "0" {return}
-	vu1, kept := blob_vu1_kept(code)
-	vu1_kept = vu1 ? kept : vu.VU_STATUS_ALL
+	kept := blob_kept(code)
+	for k in 0 ..< 2 {
+		if kept[k].has {vus_kept[k] = kept[k].kept} else {vus_kept[k] = vu.VU_STATUS_ALL}
+	}
 	n := 0
 	for s in code.spans {
 		if s.kind != .Vu0 && s.kind != .Vu1 {continue} // not this runtime's
-		vu.vu_register_native(s.kind == .Vu0 ? 0 : 1, span_ranges(code, s), span_native(code, s), kept)
+		u := s.kind == .Vu0 ? 0 : 1
+		vu.vu_register_native(u, span_ranges(code, s), span_native(code, s), kept[u].kept)
 		n += 1
 	}
 	fmt.eprintfln("native: %d VU microprograms", n)
 }
 
-// Whether code has VU1 programs, and the status bits its VU1 code surely
-// keeps: recomp keeps, for every VU1 program of a blob, the bits
-// status_kept gives for what the programs it read read; those of the
-// blob's programs give a floor (a program read but not compiled, or
-// status_all, can have made it keep more). A floor leaves more bits stale
-// and compares fewer, never the reverse. The blob does not record the
-// bits itself.
+// Whether code has programs of each VU (VU0, VU1), and the status bits
+// each unit's code surely keeps: recomp keeps, for every program of a
+// unit in a blob, the bits status_kept gives for what the unit's programs
+// it read read; those of the blob's programs give a floor (a program read
+// but not compiled, or status_all, can have made it keep more). A floor
+// leaves more bits stale and compares fewer, never the reverse. The blob
+// does not record the bits itself.
 @(private = "file")
-blob_vu1_kept :: proc(code: ^core.Native_Code) -> (vu1: bool, kept: u32) {
-	reads: u32
+blob_kept :: proc(code: ^core.Native_Code) -> (units: [2]struct {
+		has:  bool,
+		kept: u32,
+	}) {
+	reads: [2]u32
 	for s in code.spans {
-		if s.kind != .Vu1 {continue}
-		vu1 = true
-		reads |= vu.vu_status_reads(span_ranges(code, s))
+		if s.kind != .Vu0 && s.kind != .Vu1 {continue}
+		u := s.kind == .Vu0 ? 0 : 1
+		units[u].has = true
+		reads[u] |= vu.vu_status_reads(span_ranges(code, s))
 	}
-	return vu1, vu.vu_status_kept(reads)
+	for k in 0 ..< 2 {units[k].kept = vu.vu_status_kept(reads[k])}
+	return
 }
 
-// The status bits the startup blob's VU1 code surely keeps
-// (blob_vu1_kept).
+// The status bits the startup blob's VU0 and VU1 code surely keeps
+// (blob_kept).
 @(private = "file")
-vu1_kept: u32 = vu.VU_STATUS_ALL
+vus_kept := [2]u32{vu.VU_STATUS_ALL, vu.VU_STATUS_ALL}
 
 // The VU ranges of span s, its words in code's pool (which they keep).
 @(private = "file")
@@ -552,8 +561,8 @@ span_native :: proc(code: ^core.Native_Code, s: core.Native_Span) -> vu.Vu_Nativ
 // vblank (kernel.run_events), since a VU runs each microprogram to its end
 // within the EE instruction that starts it. Programs already registered
 // (the same addresses and words) are left, and counted in known; added
-// counts the rest. When those VU1 programs read status bits the startup
-// blob's VU1 code may not keep (vu1_kept), none is registered (skipped):
+// counts the rest. When those programs read status bits the startup
+// blob's code for their unit may not keep (vus_kept), none is registered (skipped):
 // code that does not keep them would then run beside code that reads them. The blob's code stays mapped while a program
 // of it is registered; blob itself may be freed after. False, with the
 // reason printed, when the blob cannot be loaded.
@@ -565,25 +574,27 @@ load_native_vus :: proc(blob: []u8, name: string) -> (added, known: int, skipped
 	}
 	ok = true
 	news := make([dynamic]core.Native_Span, 0, len(code.spans), context.temp_allocator)
-	reads: u32
+	reads: [2]u32
 	for s in code.spans {
 		if s.kind != .Vu0 && s.kind != .Vu1 {continue} // not this runtime's
+		u := s.kind == .Vu0 ? 0 : 1
 		ranges := span_ranges(&code, s)
-		if vu.vu_registered(s.kind == .Vu0 ? 0 : 1, ranges) {
+		if vu.vu_registered(u, ranges) {
 			known += 1
 			continue
 		}
 		append(&news, s)
-		if s.kind == .Vu1 {reads |= vu.vu_status_reads(ranges)}
+		reads[u] |= vu.vu_status_reads(ranges)
 	}
-	skipped = vu.vu_status_kept(reads) & ~vu1_kept != 0
+	for k in 0 ..< 2 {skipped ||= vu.vu_status_kept(reads[k]) & ~vus_kept[k] != 0}
 	if skipped || len(news) == 0 {
 		core.native_free(&code)
 		return
 	}
-	_, kept := blob_vu1_kept(&code)
+	kept := blob_kept(&code)
 	for s in news {
-		vu.vu_register_native(s.kind == .Vu0 ? 0 : 1, span_ranges(&code, s), span_native(&code, s), kept)
+		u := s.kind == .Vu0 ? 0 : 1
+		vu.vu_register_native(u, span_ranges(&code, s), span_native(&code, s), kept[u].kept)
 	}
 	added = len(news)
 	// The ranges keep the pool and the mapping; the rest goes.

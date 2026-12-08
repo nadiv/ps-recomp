@@ -685,7 +685,7 @@ fclamp_gpr :: proc(a: ^native.Asm, r, t: native.Reg) {
 // Code for VU0 macro op w as vu.vu_op runs it, or false to leave it there.
 // MAC and status are always computed: CFC2 can read them at any time.
 native_macro :: proc(a: ^native.Asm, w: u32) -> bool {
-	return op(a, .VU0, w, .Mac_Status, pc = PC_MACRO)
+	return op(a, .VU0, w, .Mac_Status, pc = PC_MACRO, macro = true)
 }
 
 // Code for op w of unit u as vu.vu_op runs it, or false to leave it there:
@@ -703,7 +703,7 @@ native_macro :: proc(a: ^native.Asm, w: u32) -> bool {
 // vu.odin's Known.lanes: an operand read only from those lanes skips its
 // clamp, and the lanes op writes are updated.
 @(private = "file")
-op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, pc: u32 = PC_MACRO) -> bool {
+op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, pc: u32 = PC_MACRO, macro := false) -> bool {
 	Kind :: enum u8 {Add, Sub, Mul, Madd, Msub, Max, Mini, Opmul, Opmsub, Move, Mr32, Nop, Itof, Ftoi, Abs}
 	Src :: enum u8 {Vec, Bc, Q, I}
 	dest, ft, fs, fd, bc := (w >> 21) & 15, (w >> 16) & 31, (w >> 11) & 31, (w >> 6) & 31, w & 3
@@ -1018,6 +1018,13 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	native.alu_imm(a, .And, .A, ~u32(0xf))
 	native.alu(a, .Or, .A, .B)
 	native.imp_store(a, IMPORTS[u][.Vf], .A, VU_STATUS)
+	if macro {
+		// A macro op writes Z, S, U and O whole: no longer stale after a
+		// VU0 program whose code did not keep them (vu.vu0_status_stale).
+		native.imp_load(a, .A, "vu.status_stale")
+		native.alu_imm(a, .And, .A, ~u32(STATUS_LOW))
+		native.imp_store(a, "vu.status_stale", .A)
+	}
 	return true
 }
 
@@ -1668,7 +1675,7 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	kick_timed = timed
 	defer kick_timed = saved
 	cycle_pend = 0
-	pairs, target := analyze(words, ext, entries, u, u == .VU0 ? STATUS_ALL : status)
+	pairs, target := analyze(words, ext, entries, u, status)
 	delayed, _ := delay_pairs(pairs, ext)
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
 	run_pc := IMPORTS[u][.Run_Pc]

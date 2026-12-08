@@ -889,18 +889,18 @@ STATUS_ALL :: 0xfff
 STATUS_LOW :: 0x00f
 
 // The status bits a unit's programs read, in any pair, compiled or not:
-// every bit on VU0, where the EE reads status with CFC2 and macro ops set
-// it; on VU1 those of FSAND's immediate, and every bit for FSEQ and FSOR,
-// which compare the whole status. VU1 status is otherwise never read: the
-// EE has no path to it, and VU0 reaches it only through its window onto
-// VU1's registers (the runtime's vu0_window_load), at an address with bit
-// 0x400 set that no captured VU0 program uses; such a read sees the status
-// VU1 last stored. Code no program covers runs in the interpreter, which
-// computes status itself. Either read of a bit compiled VU1 code did not
-// keep (status_kept) is a compat row (the runtime's vu1_status_read).
+// those of FSAND's immediate, and every bit for FSEQ and FSOR, which
+// compare the whole status. VU1 status is otherwise never read: the EE has
+// no path to it, and VU0 reaches it only through its window onto VU1's
+// registers (the runtime's vu0_window_load), at an address with bit 0x400
+// set that no captured VU0 program uses; such a read sees the status VU1
+// last stored. The EE reads VU0 status with CFC2, but on the gate discs
+// not after a program whose code drops it, and macro ops write bits 0-3
+// whole. Code no program covers runs in the interpreter, which computes
+// status itself. A read of a bit compiled code did not keep (status_kept)
+// is a compat row (the runtime's vu1_status_read and vu0_status_read).
 @(private)
 reads_status :: proc(progs: []Prog, unit: Unit) -> (bits: u32) {
-	if unit == .VU0 {return STATUS_ALL}
 	for p in progs {bits |= words_reads_status(p.words[:])}
 	return bits
 }
@@ -968,11 +968,11 @@ analyze :: proc(words: []u32, ext: []bool, entries: []u32, unit: Unit, status: u
 	if unit == .VU0 {wait_loops(pairs, ext, mask)} // only VU0 parks
 	demand_waits(pairs, ext, mask)
 	demand_flags(pairs, ext, mask, status != 0)
-	// VU0 computes status, VU1 where it is demanded, without the sticky
-	// bits when only STATUS_LOW is kept.
+	// Status where it is demanded, without the sticky bits when only
+	// STATUS_LOW is kept.
 	for &p in pairs {
 		p.flags = status == STATUS_LOW ? .Mac_Status_Low : .Mac_Status
-		if unit == .VU1 && p.out[.Status] & DEPTH_NOW == 0 {p.flags = p.out[.Mac] & DEPTH_NOW != 0 ? .Mac : .None}
+		if p.out[.Status] & DEPTH_NOW == 0 {p.flags = p.out[.Mac] & DEPTH_NOW != 0 ? .Mac : .None}
 	}
 	return pairs, dispatch_targets(pairs, mask, entries)
 }
