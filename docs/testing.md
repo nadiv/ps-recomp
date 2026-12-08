@@ -142,7 +142,8 @@ as it ends, then names each failing one, and exits 1 if any failed.
 a package changed since `REF`; `--only TEXT` keeps only the lines holding
 `TEXT`; `--list` prints the lines chosen. One runner per worktree at a
 time: `vu_macro`, `vu_micro` and `ee_emit` write their generated cases
-into the tree. A line carries `-o:speed` where the optimised build saves
+into the tree, and keep the cases' build there for the next run (see
+`gencases` below). A line carries `-o:speed` where the optimised build saves
 more run time than it costs (`vu_native`, `vu_rz`); the rest keep Odin's
 `-o:minimal`, whose build is seconds shorter.
 
@@ -174,6 +175,8 @@ more run time than it costs (`vu_native`, `vu_rz`); the rest keep Odin's
 | `vu_native` | VU microprograms through the native backend against the interpreter |
 | `vu_programs` | Not a test: the VU microprograms `vu`, `vu_macro`, `vu_micro` and `vu_native` share |
 | `rng` | Not a test: the default random stream, buffered, for `ee_emit`, `vu_macro` and `vu_native` |
+| `gencases` | Not a test: builds and runs the cases `vu_macro`, `vu_micro` and `ee_emit` generate, reusing the last build while nothing it is built from changed |
+| `capture` | Not a test: a child process's output through temp files, for the tests that run themselves or a tool; `os.process_exec` can drop a child's last output under load |
 | `vu_rz` | x86-64 only: SSE addps, mulps and the MADD/MSUB guard under MXCSR round toward zero, as recomp/vu's round_zero spans emit them, against ps2_add and ps2_mul |
 | `vu_text` | `.vutext`'s programs as the conversion finds them: a bundle of MPGs that cannot be placed from micro address 0 is left out and the scan goes on; a conversion whose VU half fails (a bad capture, a bad `.vutext`) still writes the EE blob, and the VU programs alone fail |
 | `spu` | SPU2 voices through the port API, sound RAM in snapshots |
