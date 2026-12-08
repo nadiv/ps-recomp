@@ -1057,6 +1057,34 @@ test_midlearn :: proc() {
 		check(c.name, strings.contains(errs, c.quit), fmt.tprintf("quit line:\n%s", errs))
 		check(c.name, clean, "a temporary file is left")
 	}
+	test_midlearn_age()
+}
+
+// With records that grow every vblank (MIDLOAD_GROW=1), never quiet for
+// MIDLOAD_FRAMES: the EE's job starts at MIDLOAD_AGE vblanks after the
+// first growth (vblank 1) and loads; the PS1's, quiet only, never starts.
+@(private = "file")
+test_midlearn_age :: proc() {
+	Case :: struct {
+		name:  string,
+		label: string,
+		disc:  proc() -> []u8,
+		line:  string,
+		quit:  string,
+	}
+	cases := [?]Case {
+		{"midlearn_age_ee", "MIDLEARN AGE EE", ps2_execps2_disc, fmt.tprintf("play: mid-run learned EE compile done at vblank %d", 1 + play.MIDLOAD_AGE), "play: mid-run learned EE loads: 1 (1 records), 0 stale, 0 failed"},
+		{"midlearn_age", "MIDLEARN AGE", load_exec_disc, "", "play: mid-run learned loads: 0 (0 records), 0 stale, 0 failed"},
+	}
+	for c in cases {
+		path := write(c.name, labeled(c.disc(), c.label))
+		os.set_env(core.env_name("MIDLOAD_GROW"), "1")
+		errs, clean := run_midload(c.name, path, frames = play.MIDLOAD_AGE + 20)
+		os.unset_env(core.env_name("MIDLOAD_GROW"))
+		check(c.name, strings.contains(errs, c.line), fmt.tprintf("no %q:\n%s", c.line, errs))
+		check(c.name, strings.contains(errs, c.quit), fmt.tprintf("quit line:\n%s", errs))
+		check(c.name, clean, "a temporary file is left")
+	}
 }
 
 // Beside a startup blob holding vu1_capture's program, which reads no
