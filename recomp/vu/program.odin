@@ -363,6 +363,9 @@ classify :: proc(lw, uw: u32) -> Pair {
 	case 0x18, 0x1a, 0x1b: // FMEQ/FMAND/FMOR
 		p.mode = .Lower_First
 		p.reads[.Mac] |= DEPTH_READ
+	case 0x14, 0x16, 0x17: // FSEQ/FSAND/FSOR, sticky bits from the same old value
+		p.mode = .Lower_First
+		p.reads[.Status] |= DEPTH_READ
 	case 0x40:
 		if lw & 63 < 0x3c {
 			p.mode = .Serial

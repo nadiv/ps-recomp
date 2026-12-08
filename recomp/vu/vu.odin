@@ -25,7 +25,8 @@
 // exit can see them, and on either unit each pair shifts only the older
 // flag values that a later read or an exit can see (program.odin). VU1
 // status is computed the same way, but only when some VU1 program reads it
-// (FSEQ, FSAND or FSOR; program.odin reads_status): nothing else on the
+// (FSEQ, FSAND or FSOR, which compiled code reads in old_status[2] as the
+// interpreter does; program.odin reads_status): nothing else on the
 // gate discs reads it, and the runtime makes a compat row of any read that
 // comes after such code (vu1_status_read). Its sticky bits keep every
 // write, so then every upper op before a
@@ -400,6 +401,7 @@ emit_lower :: proc(sb: ^strings.Builder, lw, pc: u32, mem: string, q := "v.q_nex
 	fsf := (lw >> 21) & 3
 	imm11 := u16(i16(u16(lw & 0x7ff) << 5) >> 5)
 	imm15 := u16(((lw >> 10) & 0x7800) | (lw & 0x7ff))
+	imm12 := ((lw >> 10) & 0x800) | (lw & 0x7ff)
 	imm24 := lw & 0xffffff
 	L := lanes(dest)
 	// Lane k of src to lane k of dst for the dest lanes; all four as one
@@ -477,6 +479,10 @@ emit_lower :: proc(sb: ^strings.Builder, lw, pc: u32, mem: string, q := "v.q_nex
 	case 0x11: fmt.sbprintfln(sb, "\t\t\tv.clip = 0x%x", imm24) // FCSET
 	case 0x12: fmt.sbprintfln(sb, "\t\t\tvi[1] = u16(v.old_clip[2] & 0x%x != 0)", imm24) // FCAND
 	case 0x13: fmt.sbprintfln(sb, "\t\t\tvi[1] = u16((v.old_clip[2] | 0x%x) & 0xffffff == 0xffffff)", imm24) // FCOR
+	// Status the same, in old_status[2], sticky bits included.
+	case 0x14: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_status[2] & 0xfff == 0x%x)", it, imm12)} // FSEQ
+	case 0x16: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_status[2] & 0x%x)", it, imm12)} // FSAND
+	case 0x17: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16((v.old_status[2] | 0x%x) & 0xfff == 0xfff)", it, imm12)} // FSOR
 	case 0x18: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_mac[2] & 0xffff == u32(vi[%d]))", it, is)} // FMEQ
 	case 0x1a: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_mac[2]) & vi[%d]", it, is)} // FMAND
 	case 0x1b: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16((v.old_mac[2] | u32(vi[%d])) & 0xffff == 0xffff)", it, is)} // FMOR

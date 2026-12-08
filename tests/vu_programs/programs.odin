@@ -57,9 +57,8 @@ FSAND :: 0x16
 FSOR :: 0x17
 fs_op :: proc "contextless" (op, t, imm12: u32) -> u32 {return op << 25 | (imm12 >> 11) << 21 | t << 16 | imm12 & 0x7ff}
 
-// The status reads (FSEQ, FSAND, FSOR) in words, outside I-bit pairs. Each
-// is a pair the compiled code leaves to the interpreter, and on VU1 a
-// program with one computes status (recomp/vu reads_status).
+// The status reads (FSEQ, FSAND, FSOR) in words, outside I-bit pairs. On
+// VU1 a program with one computes status (recomp/vu reads_status).
 status_reads :: proc(words: []u32) -> (n: int) {
 	for k := 0; k + 1 < len(words); k += 2 {
 		op := words[k] >> 25
@@ -75,12 +74,12 @@ status_kept :: proc(words: []u32, unit: vu.Unit) -> u32 {
 }
 
 // The pairs in words the compiled code leaves to the interpreter (vu_pair),
-// outside I-bit pairs: the status reads, FSSET, and FCSET beside a CLIP.
+// outside I-bit pairs: FSSET, and FCSET beside a CLIP.
 slow_pairs :: proc(words: []u32) -> (n: int) {
 	for k := 0; k + 1 < len(words); k += 2 {
 		op := words[k] >> 25
 		if words[k + 1] & (1 << 31) != 0 {continue}
-		if op == FSEQ || op == FSSET || op == FSAND || op == FSOR || op == FCSET && words[k + 1] & 0x7ff == 0x1ff {n += 1}
+		if op == FSSET || op == FCSET && words[k + 1] & 0x7ff == 0x1ff {n += 1}
 	}
 	return
 }
@@ -523,6 +522,28 @@ FSSET_PAIR := []u32 {
 }
 FSSET_PAIR_PCS := []u32{0, 0x20}
 
+// Status reads of each kind (all bits, sticky bits, Z and S alone, FSEQ
+// and FSOR over all) at 0-4 pairs after the upper ops that set status,
+// and an FSSET of sticky bits with FSANDs at 1-4 pairs after (STEP 48:
+// 0xc78, 0xc48): compiled code reads old_status[2] as the interpreter
+// does, sticky bits included.
+FS_DEPTH := []u32 {
+	NOP_L, upper(SUB, 3, 1, 1),
+	fs_op(FSAND, 1, 0xfff), upper(ADD, 4, 1, 2),
+	fs_op(FSEQ, 2, 0x041), NOP_U,
+	fs_op(FSOR, 3, 0x0f0), upper(SUB, 5, 2, 2), // 0x18
+	fs_op(FSAND, 4, 0x002), NOP_U,
+	fs_op(FSSET, 0, 0x400), upper(MUL, 6, 1, 2), // 0x28
+	fs_op(FSAND, 5, 0xc78), NOP_U,
+	fs_op(FSAND, 6, 0xc48), NOP_U,
+	fs_op(FSOR, 7, 0x03f), NOP_U, // 0x40
+	fs_op(FSAND, 8, 0xc78), NOP_U,
+	fs_op(FSEQ, 9, 0x041), NOP_U,
+	fs_op(FSAND, 10, 0xfff), NOP_U | E_BIT,
+	NOP_L, NOP_U,
+}
+FS_DEPTH_PCS := []u32{0, 0x18, 0x28, 0x40}
+
 // FCSET twice with the same value, the second beside a CLIP: FCSET wins, so
 // the FCGET four pairs after the CLIP sees 0x15 (vu_pair).
 FCSET :: 0x11
@@ -766,7 +787,7 @@ programs :: proc() -> (progs: [dynamic]Prog) {
 	// entered at each pc.
 	late := [?]struct {
 		words, pcs: []u32,
-	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}}
+	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FS_DEPTH, FS_DEPTH_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}}
 	for l in late {
 		for u in vu.Unit {append(&progs, Prog{l.words, u, nil, l.pcs, nil}, Prog{l.words, u, l.pcs, l.pcs, nil})}
 	}

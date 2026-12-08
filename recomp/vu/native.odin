@@ -1278,6 +1278,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 	imm11 := u32(i32(lw << 21) >> 21)
 	imm15 := ((lw >> 10) & 0x7800) | (lw & 0x7ff)
 	imm24 := lw & 0xffffff
+	imm12 := ((lw >> 10) & 0x800) | (lw & 0x7ff)
 	key := ((lw >> 4) & 0x7c) | (lw & 3)
 	interp :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int, known: ^[32]u8) {
 		if known != nil {known^ = KNOWN_NONE}
@@ -1319,7 +1320,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 		native.alu_imm(a, native.Alu.Add if lw >> 25 == 0x08 else native.Alu.Sub, .A, imm15)
 		vi_put(a, u, it)
 	// The flag reads see the flags four pairs late (program.odin), in
-	// old_clip[2] and old_mac[2].
+	// old_clip[2], old_status[2] and old_mac[2].
 	case 0x10: // FCEQ
 		native.imp_load(a, .A, vf, VU_OLD[.Clip] + 8)
 		native.alu_imm(a, .And, .A, 0xffffff)
@@ -1336,6 +1337,25 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 		native.alu_imm(a, .Or, .A, imm24)
 		native.alu_imm(a, .And, .A, 0xffffff)
 		vi_test(a, u, 1, .Eq, 0xffffff)
+	// Status the same, in old_status[2], sticky bits included: compiled code
+	// keeps it exact there for every bit its unit's programs read
+	// (reads_status), as FSEQ and FSOR read them all.
+	case 0x14: // FSEQ
+		if it == 0 {return}
+		native.imp_load(a, .A, vf, VU_OLD[.Status] + 8)
+		native.alu_imm(a, .And, .A, 0xfff)
+		vi_test(a, u, it, .Eq, imm12)
+	case 0x16: // FSAND
+		if it == 0 {return}
+		native.imp_load(a, .A, vf, VU_OLD[.Status] + 8)
+		native.alu_imm(a, .And, .A, imm12)
+		vi_put(a, u, it)
+	case 0x17: // FSOR
+		if it == 0 {return}
+		native.imp_load(a, .A, vf, VU_OLD[.Status] + 8)
+		native.alu_imm(a, .Or, .A, imm12)
+		native.alu_imm(a, .And, .A, 0xfff)
+		vi_test(a, u, it, .Eq, 0xfff)
 	case 0x18: // FMEQ
 		if it == 0 {return}
 		native.imp_load(a, .A, vf, VU_OLD[.Mac] + 8)
