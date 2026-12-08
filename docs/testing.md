@@ -133,6 +133,16 @@ odin run tests/play -collection:ps=. -define:COMMIT=test
 `.github/workflows/ci.yml` holds the list CI would run (it is switched
 off, see [CI](#ci)); a new test goes there and here.
 
+`python3 tests/run.py` runs the block above in parallel: half the CPUs'
+worth of lines at once (`-j N`), the longest first by the last run's
+times, each with its own binary and `TMPDIR`. It prints a line per test
+as it ends, then names each failing one, and exits 1 if any failed.
+`--since REF` runs only the tests whose packages import, at any depth,
+a package changed since `REF`; `--only TEXT` keeps only the lines holding
+`TEXT`; `--list` prints the lines chosen. One runner per worktree at a
+time: `vu_macro`, `vu_micro` and `ee_emit` write their generated cases
+into the tree.
+
 ## What each test covers
 
 | Test | What |
