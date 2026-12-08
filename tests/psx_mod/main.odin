@@ -88,6 +88,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "ps:core"
+import "ps:tests/capture"
 import bios "ps:psx/bios"
 import cpu "ps:psx/cpu"
 import io "ps:psx/io"
@@ -536,7 +537,7 @@ main :: proc() {
 		{"flatcb", OUTSIDE},
 	}
 	for c in all[:len(all) - (core.FLAT ? 0 : 2)] {
-		state, _, errs, perr := os.process_exec({command = {self, c.name}}, context.temp_allocator)
+		state, _, errs, perr := capture.exec({command = {self, c.name}}, context.temp_allocator)
 		check(perr == nil && state.exit_code == 1, fmt.tprintf("child %s: %v exit %d", c.name, perr, state.exit_code))
 		check(strings.contains(string(errs), c.said), fmt.tprintf("child %s said %q", c.name, string(errs)))
 	}

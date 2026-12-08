@@ -43,6 +43,7 @@ import "core:os"
 import "core:strings"
 import "ps:core"
 import "ps:ps2"
+import "ps:tests/capture"
 import cpu "ps:ps2/cpu"
 import iop "ps:ps2/iop"
 import kernel "ps:ps2/kernel"
@@ -476,7 +477,7 @@ CHILDREN :: [?]Child{{"none", mem.MOD_ORIGINAL}, {"before", G_X}, {"inside", G_Y
 children :: proc() {
 	self, _ := os.get_executable_path(context.temp_allocator)
 	for c in CHILDREN {
-		state, _, errs, perr := os.process_exec({command = {self, c.name}}, context.temp_allocator)
+		state, _, errs, perr := capture.exec({command = {self, c.name}}, context.temp_allocator)
 		check(perr == nil && state.exit_code == 1, fmt.tprintf("child %s: %v exit %d", c.name, perr, state.exit_code))
 		check(strings.contains(string(errs), "outside a replacement"), fmt.tprintf("child %s said %q", c.name, string(errs)))
 	}

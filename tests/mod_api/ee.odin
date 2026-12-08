@@ -31,6 +31,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "ps:core"
+import "ps:tests/capture"
 import kernel "ps:ps2/kernel"
 import "ps:ps2/mem"
 import isa "ps:ps2/r5900"
@@ -231,7 +232,7 @@ ee_fpu_list :: proc(tmp: string) {
 	}
 	write(join({tmp, "ee"}), "fpu.txt", transmute([]u8)strings.to_string(input))
 	cmd := []string{"llvm-mc", "--disassemble", "-triple=mips64el", "-mcpu=mips3", join({tmp, "ee", "fpu.txt"})}
-	state, out, _, err := os.process_exec({command = cmd}, context.temp_allocator)
+	state, out, _, err := capture.exec({command = cmd}, context.temp_allocator)
 	check(err == nil && state.exited, fmt.tprint("ee: llvm-mc", err))
 	if err != nil {return}
 	has, lacks: map[string]bool

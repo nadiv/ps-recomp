@@ -23,6 +23,7 @@ import "core:path/filepath"
 import "core:strings"
 import "ps:core"
 import "ps:psx"
+import "ps:tests/capture"
 import cpu "ps:psx/cpu"
 
 @(private = "file")
@@ -173,7 +174,7 @@ main :: proc() {
 	if len(os.args) == 2 && os.args[1] == "overflow" {overflow()}
 	{
 		self, _ := os.get_executable_path(context.allocator)
-		state, _, errs, err := os.process_exec({command = {self, "overflow"}}, context.temp_allocator)
+		state, _, errs, err := capture.exec({command = {self, "overflow"}}, context.temp_allocator)
 		check(err == nil && state.exit_code == 1, fmt.tprintf("overflow child: %v exit %d", err, state.exit_code))
 		check(strings.contains(string(errs), "fatal: mod: the hook at 1f400000 overflowed the 16384-byte mod stack"), fmt.tprintf("overflow child said %q", string(errs)))
 	}

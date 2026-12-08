@@ -12,6 +12,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "ps:core"
+import "ps:tests/capture"
 
 Obj :: struct {
 	n:    int,
@@ -226,7 +227,7 @@ xlate_run :: proc(stage: string) -> string {
 	state: os.Process_State
 	out, errs: []u8
 	if err == nil {
-		state, out, errs, err = os.process_exec({command = {self, stage}}, context.temp_allocator)
+		state, out, errs, err = capture.exec({command = {self, stage}}, context.temp_allocator)
 	}
 	if err != nil || !state.exited || state.exit_code != 0 {
 		fmt.eprintfln("FAIL across builds, %s: %v, exited %v, status %d, stdout %q, stderr:\n%s", stage, err, state.exited, state.exit_code, out, errs)

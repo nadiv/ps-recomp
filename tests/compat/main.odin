@@ -41,6 +41,7 @@ import "core:slice"
 import "core:strings"
 import "ps:core"
 import "ps:ps2"
+import "ps:tests/capture"
 import ps2_cpu "ps:ps2/cpu"
 import ps2_host "ps:ps2/host"
 import "ps:ps2/iop"
@@ -147,7 +148,7 @@ run :: proc(name: string, compat: bool, status: int, frames: u64 = FRAMES) -> (l
 	state: os.Process_State
 	out, errs: []u8
 	if err == nil {
-		state, out, errs, err = os.process_exec({command = {self, name}}, context.temp_allocator)
+		state, out, errs, err = capture.exec({command = {self, name}}, context.temp_allocator)
 	}
 	if err != nil {
 		check(name, false, fmt.tprintf("cannot run the child: %v", err))

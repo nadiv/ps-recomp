@@ -106,6 +106,7 @@ import "ps:core"
 import "ps:core/disc"
 import "ps:play"
 import "ps:ps2/kernel"
+import "ps:tests/capture"
 import "ps:tests/discimg"
 
 @(private = "file")
@@ -771,7 +772,7 @@ run :: proc(name, path: string, status := 0, frames := FRAMES) -> (errs: string,
 	state: os.Process_State
 	out, e: []u8
 	if err == nil {
-		state, out, e, err = os.process_exec({command = {self, path}}, context.temp_allocator)
+		state, out, e, err = capture.exec({command = {self, path}}, context.temp_allocator)
 	}
 	if err != nil {
 		check(name, false, fmt.tprintf("cannot run play: %v", err))
@@ -1409,7 +1410,7 @@ test_export :: proc() {
 	// with the file.
 	when ODIN_OS != .Windows {
 		setup_tsv :: proc(name, out: string) -> string {
-			state, _, e, err := os.process_exec({command = {"sh", "-c", "PS_RECOMP=.; odin() { return 1; }; . ./setup.sh"}, working_dir = out}, context.temp_allocator)
+			state, _, e, err := capture.exec({command = {"sh", "-c", "PS_RECOMP=.; odin() { return 1; }; . ./setup.sh"}, working_dir = out}, context.temp_allocator)
 			check(name, err == nil && state.exit_code != 0, fmt.tprintf("setup.sh in %s did not stop at the odin build: %v %s", out, err, e))
 			return read(out, "build/recomp.tsv")
 		}
@@ -2164,7 +2165,7 @@ run_compat :: proc(name: string, args: []string) -> (out, errs: string, ok: bool
 	append(&command, ..args)
 	state: os.Process_State
 	o, e: []u8
-	state, o, e, err = os.process_exec({command = command[:]}, context.temp_allocator)
+	state, o, e, err = capture.exec({command = command[:]}, context.temp_allocator)
 	if err != nil {
 		check(name, false, fmt.tprintf("cannot run play: %v", err))
 		return

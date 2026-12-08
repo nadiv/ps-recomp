@@ -21,6 +21,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "ps:tests/capture"
 import bios "ps:psx/bios"
 import cpu "ps:psx/cpu"
 import io "ps:psx/io"
@@ -662,7 +663,7 @@ run_case :: proc(c: Case) {
 	state: os.Process_State
 	out, errs: []u8
 	if err == nil {
-		state, out, errs, err = os.process_exec({command = {self, c.name}}, context.temp_allocator)
+		state, out, errs, err = capture.exec({command = {self, c.name}}, context.temp_allocator)
 	}
 	if err != nil {
 		fmt.eprintfln("FAIL psx_flat_switch %s: cannot run the child: %v", c.name, err)
