@@ -178,6 +178,23 @@ micro_writes :: proc() {
 	changed[2] = 0x8000033d
 	mpg(&vu.vifs[1], changed[:])
 	start(false, "VU1 MPG of other code")
+	mpg_wrap(&vu.vifs[0], vu.vu0.micro, "VU0")
+	mpg_wrap(&vu.vifs[1], vu.vu1.micro, "VU1")
+}
+
+// An MPG of 3 pairs at the last pair of micro memory: the first pair lands
+// at the end, the other two wrap to address 0.
+@(private = "file")
+mpg_wrap :: proc(vif: ^vu.Vif, micro: []u8, name: string) {
+	code := [6]u32{0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555, 0x66666666}
+	end := len(micro) - 8
+	w: [8]u32
+	w[1] = 0x4a << 24 | 3 << 16 | u32(end / 8) // after a NOP, so code is 64-bit aligned
+	copy(w[2:], code[:])
+	vu.vif_feed(vif, ([^]u8)(&w[0])[:len(w) * 4])
+	m := ([^]u32)(raw_data(micro))[:len(micro) / 4]
+	got := [6]u32{m[end / 4], m[end / 4 + 1], m[0], m[1], m[2], m[3]}
+	if got != code {fail("%s MPG wrapping past the end of micro memory: %08x, want %08x", name, got, code)}
 }
 
 // The add and multiply family on infinities, NaNs and denormals, which

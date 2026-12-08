@@ -203,9 +203,12 @@ vif_cmd :: #force_inline proc(v: ^Vif, code: u32, arg: []u32) -> bool #no_bounds
 	case 0x30: v.row = {arg[0], arg[1], arg[2], arg[3]}
 	case 0x31: v.col = {arg[0], arg[1], arg[2], arg[3]}
 	case 0x4a: // MPG
-		dst := (imm * 8) % u32(len(v.vu.micro))
+		// At most 2 KiB (256 pairs) into micro memory of 4 or 16 KiB, so the
+		// write wraps past the end once at most: two copies, no divide per byte.
+		dst := int(imm * 8) % len(v.vu.micro)
 		src := ([^]u8)(&arg[0])[:len(arg) * 4]
-		for b, j in src {v.vu.micro[(dst + u32(j)) % u32(len(v.vu.micro))] = b}
+		n := copy(v.vu.micro[dst:], src)
+		copy(v.vu.micro, src[n:])
 		if v.vu == &vu1 {vu1_micro_touch()} else {vu0_micro_touch()}
 	case 0x50, 0x51: // DIRECT, DIRECTHL: stall before the code while another path holds the GIF
 		if !gif.gif_feed(1, ([^]u8)(&arg[0])[:len(arg) * 4], cmd == 0x51) {
