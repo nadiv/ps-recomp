@@ -177,6 +177,7 @@ CASES := [?]Case {
 	{"clut run csm2", clut_run_csm2},
 	{"clut run prior", clut_run_prior},
 	{"clut run cap", clut_run_cap},
+	{"clut run list", clut_run_list},
 }
 
 // Local memory after each case of each software round.
@@ -1745,17 +1746,34 @@ clut_run_prior :: proc() {
 	clut_band(6, no_load(a))
 }
 
-// 72 loads of new keys in one run, each drawn, PSMT4 and PSMT8 mixed: more
-// copies than the host resolves (CLUT_OUTS), so the run takes the serial walk.
+// n loads of new keys in one run, each drawn, PSMT4 and PSMT8 mixed, then a
+// draw with no load: n copies. Five sources (two more PSMT4 tables on pages
+// 304, 305) at csa 0..31 give up to 160 keys.
 @(private = "file")
-clut_run_cap :: proc() {
-	hit_setup(150)
-	srcs := [3]u64{H4, H4B, HA}
-	for q in u64(0) ..< 72 {
-		src := srcs[q % 3]
-		clut_band(q % 8, clut_tex(src, src != HA, q / 3))
+clut_run_loads :: proc(salt: u32, n: u64) {
+	assert(n <= 5 * 32)
+	hit_setup(salt)
+	picture(9728, 1, 8, 2, 0, salt + 4)
+	picture(9760, 1, 8, 2, 0, salt + 5)
+	srcs := [5]u64{H4, H4B, HA, 9728, 9760}
+	for q in u64(0) ..< n {
+		src := srcs[q % 5]
+		clut_band(q % 8, clut_tex(src, src != HA, q / 5))
 	}
 	clut_band(0, no_load(clut_tex(HA)))
+}
+
+// More copies in one run than the host resolves (CLUT_OUTS): the run takes
+// the serial walk.
+@(private = "file")
+clut_run_cap :: proc() {clut_run_loads(150, gs.CLUT_OUTS + 8)}
+
+// 100 copies in one run, past the 64 the host once resolved but within
+// CLUT_OUTS: the run takes the list path, every copy past 64 included.
+@(private = "file")
+clut_run_list :: proc() {
+	#assert(100 <= gs.CLUT_OUTS)
+	clut_run_loads(160, 100)
 }
 
 // After a state's first primitive writes its frame and depth pages, the

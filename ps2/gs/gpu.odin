@@ -53,9 +53,8 @@ CLUT_SIZE :: 512 * 4 // bytes of one table: clut_cur holds two (clut_half)
 @(private)
 CLUT_IVS :: 32
 // Ring copies one run resolves on the host; past it the run takes clut.comp's
-// serial walk.
-@(private)
-CLUT_OUTS :: 64
+// serial walk (Jak's longest runs make 65..80).
+CLUT_OUTS :: 128
 // Words of resolved tables per slot (Slot.lists); a run past it takes the
 // serial walk.
 @(private)
