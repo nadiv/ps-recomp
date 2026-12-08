@@ -10,6 +10,7 @@
 // each vblank submits the slot with the read circuit's output.
 package ps2_gs
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
@@ -28,8 +29,9 @@ HW :: true
 // they matched: a game resumed from a FLAT state (ps2/kernel cross.odin) ran
 // hw_draw 0x280 bytes deeper, and Jak took 27.5 ms a frame there against
 // 21.6 from boot. Here the distance is fixed by the link.
+// As 16 B lanes, so each vertex is built and stored whole (see hw_lanes).
 @(private)
-hw_out: [6]Hw_Vert
+hw_out: [6]Hw_Lanes
 
 @(private)
 VERT_CAP :: 1 << 18 // vertices per slot (20 MiB)
@@ -81,6 +83,11 @@ Hw_Vert :: struct {
 	_:           [3]u32,
 }
 #assert(size_of(Hw_Vert) == 80)
+
+// A Hw_Vert as its five 16 B lanes, in field order.
+@(private)
+Hw_Lanes :: [5]#simd[4]u32
+#assert(size_of(Hw_Lanes) == size_of(Hw_Vert))
 
 @(private)
 Hw_State :: struct {
@@ -1687,6 +1694,24 @@ hw_vert :: #force_inline proc(v: ^Vertex, fst: bool, state: u32) -> Hw_Vert {
 	return o
 }
 
+// hw_vert in lanes, x and s from xv, y and t from yv, the rest from zv but
+// the colour: built in registers and stored 16 B at a time, so the copy's
+// 16 B loads each read one store whole (forwarded), where loads over the
+// field-by-field stores of hw_vert wait for them to retire.
+@(private)
+hw_lanes :: #force_inline proc "contextless" (xv, yv, zv: ^Vertex, fst: bool, state: u32, c: [4]f32) -> Hw_Lanes {
+	MAX :: 0x7f7fffff // max(f32)
+	NEG_MAX :: 0xff7fffff // -max(f32)
+	s, t := fst ? xv.u : xv.s, fst ? yv.v : yv.t
+	return {
+		{transmute(u32)xv.x, transmute(u32)yv.y, transmute(u32)f32(zv.z), u32(min(zv.z, 4294967295))},
+		transmute(#simd[4]u32)c,
+		{transmute(u32)s, transmute(u32)t, transmute(u32)zv.q, transmute(u32)zv.fog},
+		{state, NEG_MAX, NEG_MAX, MAX},
+		{MAX, 0, 0, 0},
+	}
+}
+
 // Upscaled, a pixel just inside a primitive's edge samples nearer that edge
 // than any native pixel centre does, and bilinear filtering there reaches
 // the texel beyond it: seams where a picture is drawn as tiles (the logos'
@@ -1773,28 +1798,23 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	// Built here and copied once: s.verts is mapped write-combined memory,
 	// and reading it back (uv_clamp) stalls on every load. Off the stack
 	// (hw_out), so the stack depth hw_draw is called at cannot move it.
-	out := &hw_out
+	lanes := &hw_out
+	out := (^[6]Hw_Vert)(lanes)
 	n := 0
 	switch kind {
 	case 3, 4, 5: // triangles
 		a, b, d := &queue[0], &queue[1], &queue[2]
 		if a.z == b.z && b.z == d.z {st |= CONST_Z}
-		out[0], out[1], out[2] = hw_vert(a, c.fst, st), hw_vert(b, c.fst, st), hw_vert(d, c.fst, st)
-		if !c.iip {out[0].c, out[1].c = d.c, d.c}
+		ca, cb := c.iip ? a.c : d.c, c.iip ? b.c : d.c
+		lanes[0], lanes[1], lanes[2] = hw_lanes(a, a, a, c.fst, st, ca), hw_lanes(b, b, b, c.fst, st, cb), hw_lanes(d, d, d, c.fst, st, d.c)
 		n = 3
 	case 6: // sprite: a and b are opposite corners; x attributes follow x
 		a, b := &queue[0], &queue[1]
-		base := hw_vert(b, c.fst, st | CONST_Z)
-		corner :: #force_inline proc(base: Hw_Vert, xv, yv: ^Vertex, fst: bool) -> Hw_Vert {
-			o := base
-			o.x, o.y = xv.x, yv.y
-			o.s, o.t = fst ? xv.u : xv.s, fst ? yv.v : yv.t
-			return o
-		}
-		aa, ba := corner(base, a, a, c.fst), corner(base, b, a, c.fst)
-		ab, bb := corner(base, a, b, c.fst), corner(base, b, b, c.fst)
-		out[0], out[1], out[2] = aa, ba, ab
-		out[3], out[4], out[5] = ba, bb, ab
+		sst := st | CONST_Z
+		aa, ba := hw_lanes(a, a, b, c.fst, sst, b.c), hw_lanes(b, a, b, c.fst, sst, b.c)
+		ab, bb := hw_lanes(a, b, b, c.fst, sst, b.c), hw_lanes(b, b, b, c.fst, sst, b.c)
+		lanes[0], lanes[1], lanes[2] = aa, ba, ab
+		lanes[3], lanes[4], lanes[5] = ba, bb, ab
 		n = 6
 	case 1, 2: // line: a one-pixel-wide quad across the minor axis
 		a, b := hw_vert(&queue[0], c.fst, st), hw_vert(&queue[1], c.fst, st)
@@ -1832,7 +1852,10 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	dec_ok := c.tme && hw.dec_seq == hw.seq
 	prim_write(c, out[:n])
 	if dec_ok && !hw.tex_meet {hw.dec_seq = hw.seq}
-	copy(([^]Hw_Vert)(s.verts.ptr)[s.nverts:][:n], out[:n])
+	// 16 B at a time, volatile so it stays that (not a memmove call, whose
+	// wider loads straddle two stores and cannot be forwarded).
+	src, dst := ([^]#simd[4]u32)(lanes), ([^]#simd[4]u32)(&([^]Hw_Vert)(s.verts.ptr)[s.nverts])
+	for i in 0 ..< n * 5 {intrinsics.volatile_store(&dst[i], intrinsics.volatile_load(&src[i]))}
 	s.nverts += n
 	hw.clip = {min(hw.clip[0], c.sx0), min(hw.clip[1], c.sy0), max(hw.clip[2], c.sx1), max(hw.clip[3], c.sy1)}
 }
