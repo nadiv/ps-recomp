@@ -130,10 +130,11 @@ VU_NOW := [Flag]u32 {
 
 // The bytes of import scratch, and what they hold: a VF register before and
 // after a hazard pair's upper op, and a quadword of data memory for ILW and
-// ISW.
+// ISW, and the VIs a fixed branch reads (fix_branches), it at SCR_VI and is
+// at SCR_VI + 2. Offsets 0 and 2 hold vu.vi_branch's values.
 SCRATCH_SIZE :: 64
 @(private = "file")
-SCR_SAVED, SCR_RESULT, SCR_QUAD :: 0, 16, 32
+SCR_SAVED, SCR_RESULT, SCR_QUAD, SCR_VI :: 0, 16, 32, 48
 
 // Each unit's data memory size in quadwords, less one: the mask of an
 // address in vi.
@@ -358,6 +359,91 @@ cycle_pend: u32
 // The carry labels' dispatch entries native_program has emitted.
 @(private = "file")
 carry_stubs: int
+// The delayed branches native_program has emitted, and those of them
+// fixed (fix_branches).
+@(private = "file")
+delayed_branches, fixed_branches: int
+
+// A delayed branch (delay_pairs) whose four pairs before it run in a line:
+// no label among them or at it but on the first, none a branch, an E-bit
+// pair or left out. The runtime's vi_branch then looks back over exactly
+// those pairs, so compiled code works out at compile time where its walk
+// ends: on the pair before the branch (the current value), or before the
+// oldest write it takes, whose old value it saves into scratch just
+// before that pair. Per pair: fixed for the branch, which reads saved[k]
+// at SCR_VI + 2k instead of calling vu.vi_branch; save[k], the VI to
+// store at SCR_VI + 2k before the pair runs (0: none); no_label for the
+// three pairs after the first and the branch, which take no label beyond
+// the dispatch targets, so a run cannot start inside. A window holds no
+// branch, so windows never share a pair.
+@(private = "file")
+Fix :: struct {
+	fixed, no_label: bool,
+	saved:           [2]bool,
+	save:            [2]u8,
+}
+
+// The Fix of each pair (temp allocator); fixed alone as delay_pairs takes
+// it. labelled: every pair takes a label (no entries), so none is fixed.
+@(private = "file")
+fix_branches :: proc(pairs: []Pair, ext: []bool, target, delayed: []bool, labelled: bool) -> (fix: []Fix, fixed: []bool) {
+	fix = make([]Fix, len(pairs), context.temp_allocator)
+	fixed = make([]bool, len(pairs), context.temp_allocator)
+	if labelled {return}
+	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
+	// As the runtime's vu_after_slot, for pair j: ok false past the start.
+	after_slot :: proc(pairs: []Pair, j: int) -> (after, ok: bool) {
+		if j < 2 {return false, false}
+		p := pairs[j - 2]
+		if p.ibit {return false, true}
+		switch p.lw >> 25 {
+		case 0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2c ..= 0x2f: return true, true
+		}
+		return false, true
+	}
+	// Where vi_branch's walk for vi[n] at branch i ends, as it walks:
+	// the pair whose old value it reads, or -1 for the current value.
+	walk :: proc(pairs: []Pair, i: int, n: u32) -> (from: int, ok: bool) {
+		from = -1
+		if n == 0 {return from, true}
+		if after, ok := after_slot(pairs, i); after || !ok {return from, ok}
+		for k in 0 ..< 4 {
+			j := i - 1 - k
+			e := vih_entry(pairs[j].uw, pairs[j].lw)
+			if e & VIH_WRITE != 0 && (e >> 16) & 15 == n {
+				if e & VIH_FLAGS != 0 {break}
+				from = j
+			} else if k == 0 {
+				break
+			}
+			after := after_slot(pairs, j) or_return
+			if after {break}
+		}
+		return from, true
+	}
+	outer: for p, i in pairs {
+		if !delayed[i] || i < 4 || !in_ext(ext, i) || p.ibit || p.branch != .Cond || leave_pair(pairs, i) {continue}
+		for j in i - 4 ..< i {
+			q := pairs[j]
+			if !in_ext(ext, j) || q.ebit || (!q.ibit && q.branch != .None) {continue outer}
+			if j > i - 4 && target[j] {continue outer}
+		}
+		if target[i] {continue}
+		it, is := (p.lw >> 16) & 15, (p.lw >> 11) & 15
+		if p.lw >> 25 >= 0x2c {it = 0} // IBLTZ and on read only is
+		from_it := walk(pairs, i, it) or_continue
+		from_is := walk(pairs, i, is) or_continue
+		fix[i].fixed, fixed[i] = true, true
+		for j in i - 3 ..= i {fix[j].no_label = true}
+		froms := [2]int{from_it, from_is}
+		for from, k in froms {
+			if from < 0 {continue}
+			fix[i].saved[k] = true
+			fix[from].save[k] = u8(k == 0 ? it : is)
+		}
+	}
+	return
+}
 
 // Add n, maybe negative, to Vu.cycle. Uses A, except on x86-64.
 @(private = "file")
@@ -1453,14 +1539,19 @@ micro_wait_pair :: proc(a: ^native.Asm, u: Unit, p: Pair, pc: u32, slow: ^map[st
 
 // T = whether branch lw is taken, as 0 or 1, or for JR and JALR its
 // target; then the link register. As emit_branch: a delayed branch
-// (delay_pairs) reads its VIs through vu.vi_branch.
+// (delay_pairs) reads its VIs through vu.vi_branch, unless it is fixed
+// (fix_branches): then it reads vi[it] from SCR_VI when saved[0], vi[is]
+// from SCR_VI + 2 when saved[1], and the current value otherwise.
 @(private = "file")
-micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool) {
+micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool, saved: [2]bool) {
 	it, is := (lw >> 16) & 15, (lw >> 11) & 15
 	op := lw >> 25
-	get := proc(a: ^native.Asm, u: Unit, r: native.Reg, n: u32, delayed: bool, signed := false) {
+	get := proc(a: ^native.Asm, u: Unit, r: native.Reg, n: u32, delayed, saved: bool, signed := false) {
+		off := u32(0 if r == .A else 2)
 		if delayed {
-			native.imp_load(a, r, IMPORTS[u][.Scratch], 0 if r == .A else 2, .B16, signed)
+			native.imp_load(a, r, IMPORTS[u][.Scratch], off, .B16, signed)
+		} else if saved {
+			native.imp_load(a, r, IMPORTS[u][.Scratch], SCR_VI + off, .B16, signed)
 		} else {
 			vi_get(a, u, r, n, signed)
 		}
@@ -1474,14 +1565,16 @@ micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool) 
 	}
 	switch op {
 	case 0x28, 0x29: // IBEQ, IBNE
-		get(a, u, .A, it, delayed)
-		get(a, u, .B, is, delayed)
+		get(a, u, .A, it, delayed, saved[0])
+		get(a, u, .B, is, delayed, saved[1])
 		native.set_cond(a, native.Cond.Eq if lw >> 25 == 0x28 else native.Cond.Ne, .A, .B)
 		native.mov(a, .T, .A)
 	case 0x2c ..= 0x2f: // IBLTZ, IBGTZ, IBLEZ, IBGEZ
 		CONDS := [4]native.Cond{.Lt, .Gt, .Le, .Ge}
 		if delayed {
 			native.imp_load(a, .A, IMPORTS[u][.Scratch], 2, .B16, true)
+		} else if saved[1] {
+			native.imp_load(a, .A, IMPORTS[u][.Scratch], SCR_VI + 2, .B16, true)
 		} else {
 			vi_get(a, u, .A, is, signed = true)
 		}
@@ -1549,7 +1642,7 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	defer kick_timed = saved
 	cycle_pend = 0
 	pairs, target := analyze(words, ext, entries, u, u == .VU0 ? STATUS_ALL : status)
-	delayed, enter := delay_pairs(pairs, ext)
+	delayed, _ := delay_pairs(pairs, ext)
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
 	run_pc := IMPORTS[u][.Run_Pc]
 	// No EE fields are cached here: the code reaches no EE state, and its
@@ -1574,6 +1667,8 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	// up front; the others as the loop reaches them, the search after it.
 	known := KNOWN_NONE
 	k := VU_CLAMP_ELIDE && entries != nil ? &known : nil
+	fix, fixed := fix_branches(pairs, ext, target, delayed, k == nil)
+	_, enter := delay_pairs(pairs, ext, fixed)
 	fell := false // the previous pair falls through
 	at := native.func_begin(a, K, round_zero_span(a.arch, pairs, ext))
 	labels := make(map[u32]native.Label, context.temp_allocator)
@@ -1615,7 +1710,8 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 		if !in_ext(ext, i) {continue}
 		pc := u32(i) * 8
 		next := i + 1 < len(pairs) ? pairs[i + 1] : Pair{}
-		if !fell || k == nil || target[i] || known == KNOWN_NONE {
+		// A fixed branch's window takes no label inside (Fix.no_label).
+		if !fell || k == nil || target[i] || (known == KNOWN_NONE && !fix[i].no_label) {
 			if pc not_in labels {labels[pc] = native.new_label(a)}
 			if fell && !fwd[i] {
 				if cycle_pend != 0 {carry[pc] = cycle_pend}
@@ -1635,7 +1731,11 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 		case branch:
 			op := p.lw >> 25
 			micro_wait_pair(a, u, p, pc, slow, k, p.waits)
-			micro_branch(a, u, p.lw, pc, mask, delayed[i])
+			if delayed[i] && op >= 0x28 {
+				delayed_branches += 1
+				fixed_branches += int(fix[i].fixed)
+			}
+			micro_branch(a, u, p.lw, pc, mask, delayed[i] && !fix[i].fixed, fix[i].saved)
 			micro_wait_pair(a, u, next, pc + 8, slow, k, waits_after(p, p.waits))
 			not_taken, go := native.new_label(a), native.new_label(a)
 			cond := op >= 0x28
@@ -1711,6 +1811,11 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 			cycle_flush(a, u)
 			leave(a, exit, (pc + 16) & mask, end = true)
 		case:
+			for n, s in fix[i].save { // fix_branches
+				if n == 0 {continue}
+				vi_get(a, u, .A, u32(n))
+				native.imp_store(a, IMPORTS[u][.Scratch], .A, SCR_VI + 2 * u32(s), .B16)
+			}
 			if enter[i] { // delay_pairs: as emit_program
 				vf := IMPORTS[u][.Vf]
 				for off := u32(8); ; off -= 4 {
@@ -1772,6 +1877,7 @@ native_programs :: proc(a: ^native.Asm, img: mips.Image, capture: string, u: Uni
 	if u == .VU0 && capture == "" {return true}
 	progs := load_programs(img, capture, u) or_return
 	carry_stubs = 0
+	delayed_branches, fixed_branches = 0, 0
 	status := status_all ? STATUS_ALL : status_kept(reads_status(progs[:], u))
 	timed := 0
 	for p in progs {
@@ -1791,5 +1897,6 @@ native_programs :: proc(a: ^native.Asm, img: mips.Image, capture: string, u: Uni
 		free_all(context.temp_allocator)
 	}
 	if u == .VU1 {fmt.eprintfln("vu1: %d of %d programs can XGKICK and count their pairs, %d dispatch entries carry pairs", timed, len(progs), carry_stubs)}
+	fmt.eprintfln("vu%d: %d delayed branches, %d of them fixed at compile time", int(u), delayed_branches, fixed_branches)
 	return true
 }

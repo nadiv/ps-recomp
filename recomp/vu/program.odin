@@ -202,9 +202,11 @@ vih_entry :: proc(uw, lw: u32) -> u32 {
 // other branch stops at the pair before it, which wrote no VI it reads, or
 // was run by the interpreter, which enters every pair. A jump to a pair either marks clears Vu.vih, as the
 // interpreter's jumps do, and so does every JR and JALR. Both are in the
-// temp allocator.
+// temp allocator. A branch fixed marks (native's fix_branches) stays
+// delayed but enters no pairs: compiled code works out at compile time
+// which value it reads, and no reader of Vu.vih looks back into its pairs.
 @(private)
-delay_pairs :: proc(pairs: []Pair, ext: []bool) -> (delayed, enter: []bool) {
+delay_pairs :: proc(pairs: []Pair, ext: []bool, fixed: []bool = nil) -> (delayed, enter: []bool) {
 	n := len(pairs)
 	delayed = make([]bool, n, context.temp_allocator)
 	enter = make([]bool, n, context.temp_allocator)
@@ -228,6 +230,7 @@ delay_pairs :: proc(pairs: []Pair, ext: []bool) -> (delayed, enter: []bool) {
 		if ext != nil && !ext[before] {writes = true}
 		if !writes && !leave_pair(pairs, i) {continue}
 		delayed[i] = true
+		if fixed != nil && fixed[i] {continue}
 		for k in 1 ..= 4 {enter[(i + n - k) % n] = true}
 	}
 	return

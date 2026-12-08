@@ -612,6 +612,77 @@ DELAY := []u32 {
 // Entries at each part, and inside the first two windows.
 DELAY_PCS := []u32{0, 0x38, 0x48, 0x58, 0x60, 0x88, 0xb0, 0xd0, 0xf8}
 
+// The branch VI delay worked out at compile time (recomp/vu
+// fix_branches), entered at 0 only: the four pairs before each of the
+// first four branches run in a line, the last's hold a jump target. Each
+// branch picks a path the wrong value would not; vi3 counts delay slots.
+//   0x40: IADDIU vi1 += 1, then IBNE vi1, vi2 (6): taken on the old 5;
+//         vi4 = 1 if not.
+//   0x80: two IADDIU vi5 += 1 from 7, then IBEQ vi5, vi6 (9): not taken
+//         on the 7 before both; vi7 = 1.
+//   0xb8: FSAND vi9 (0) after IADDIU vi9 += 1 from 3, then IBNE vi9,
+//         vi0: the FSAND ends the look back, so not taken on its 0 (the 3
+//         before the add would take it); vi8 = 1.
+//   0x100: IADDIU vi10 += 1 right after a delay slot and again before
+//         IBEQ vi10, vi11 (1): taken on the 1 before the first; vi7 += 2
+//         if not.
+//   0x140: IADDIU vi12 = 4 and += 1, then IBEQ vi12, vi13 (5), with a
+//         jump target (0x130) between them: first not taken on the 2
+//         from before; the IBEQ at 0x158 back to 0x130 (once: vi14 counts
+//         the laps) runs the add again, and the branch, looking back to
+//         the jump, is taken on 5. vi7 += 4 on each lap not taken there,
+//         vi15 = 1 at the end.
+FIX := []u32 {
+	lower_op(IADDIU, 0, 1, 0, 5), NOP_U,
+	lower_op(IADDIU, 0, 2, 0, 6), NOP_U,
+	lower_op(IADDIU, 0, 12, 0, 2), NOP_U,
+	lower_op(IADDIU, 0, 13, 0, 5), NOP_U,
+	lower_op(IADDIU, 0, 14, 0, 0), NOP_U, // 0x20
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 9, 0, 3), NOP_U, // 0x30
+	lower_op(IADDIU, 0, 1, 1, 1), NOP_U,
+	lower_op(IBNE, 0, 1, 2, 2), NOP_U, // 0x40
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 4, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 5, 0, 7), NOP_U, // 0x58
+	lower_op(IADDIU, 0, 6, 0, 9), NOP_U,
+	lower_op(IADDIU, 0, 11, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 5, 5, 1), NOP_U,
+	lower_op(IADDIU, 0, 5, 5, 1), NOP_U,
+	lower_op(IBEQ, 0, 5, 6, 2), NOP_U, // 0x80
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 7, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 10, 0, 1), NOP_U, // 0x98
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 9, 9, 1), NOP_U,
+	fs_op(FSAND, 9, 0), NOP_U,
+	lower_op(IBNE, 0, 9, 0, 2), NOP_U, // 0xb8
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 8, 0, 1), NOP_U,
+	lower_op(IBEQ, 0, 0, 0, 1), NOP_U, // 0xd0, to the pair after its slot
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 10, 10, 1), NOP_U, // 0xe0
+	NOP_L, NOP_U,
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 10, 10, 1), NOP_U,
+	lower_op(IBEQ, 0, 10, 11, 2), NOP_U, // 0x100
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 7, 7, 2), NOP_U,
+	NOP_L, NOP_U, // 0x118
+	lower_op(IADDIU, 0, 12, 0, 4), NOP_U,
+	NOP_L, NOP_U,
+	NOP_L, NOP_U, // 0x130
+	lower_op(IADDIU, 0, 12, 12, 1), NOP_U,
+	lower_op(IBEQ, 0, 12, 13, 4), NOP_U, // 0x140
+	lower_op(IADDIU, 0, 14, 14, 1), NOP_U,
+	lower_op(IADDIU, 0, 7, 7, 4), NOP_U,
+	lower_op(IBEQ, 0, 14, 11, 0x7fa), NOP_U, // 0x158, to 0x130
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 15, 0, 1), NOP_U, // 0x168
+	NOP_L, NOP_U | E_BIT,
+	NOP_L, NOP_U,
+}
+
 // Round toward zero (recomp/vu round_zero_span): 27 add and mul ops to
 // one each of DIV, ITOF and ESADD, so the span runs its add and mul in
 // RZ and those three in round to nearest. MADD, MSUB and OPMSUB take the
@@ -662,7 +733,7 @@ programs :: proc() -> (progs: [dynamic]Prog) {
 	// entered at each pc.
 	late := [?]struct {
 		words, pcs: []u32,
-	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}}
+	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}}
 	for l in late {
 		for u in vu.Unit {append(&progs, Prog{l.words, u, nil, l.pcs, nil}, Prog{l.words, u, l.pcs, l.pcs, nil})}
 	}
