@@ -363,9 +363,10 @@ xfer: struct {
 }
 
 // TRXDIR write: start a host-to-local or local-to-host transfer, or run a
-// local copy.
+// local copy. Kept out of line: inlined into write, which every GS register
+// write calls, it gave write six pushes and a 0xf8 B frame before its switch.
 @(private)
-xfer_start :: proc(dir: u32) {
+xfer_start :: #force_no_inline proc(dir: u32) {
 	blt := state.regs[0x50]
 	pos := state.regs[0x51]
 	reg := state.regs[0x52]
