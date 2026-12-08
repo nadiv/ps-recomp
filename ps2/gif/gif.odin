@@ -324,8 +324,29 @@ gif_run :: proc(path: int, data: []u8) -> int {
 		}
 		switch p.flg {
 		case 0: // PACKED
-			gif_packed(u8(p.regs >> (4 * p.reg)) & 0xf, lo, hi)
-			gif_next_reg(p)
+			// The tag's data qwords run here with its state in locals, the
+			// register nibbles decoded once. gs_write reaches only the gs
+			// package and INTC's flags, never gif_paths or gif_arb, so the
+			// locals stay right across it; the loop ends at the tag's end or
+			// the data's, and writes nloop and reg back for the next call.
+			nloop, reg, nreg := p.nloop, p.reg, p.nreg
+			regs: [16]u8 = ---
+			#no_bounds_check {
+				for k in 0 ..< nreg {regs[k] = u8(p.regs >> (4 * k)) & 0xf}
+				for {
+					gif_packed(regs[reg], lo, hi)
+					reg += 1
+					if reg == nreg {
+						reg = 0
+						nloop -= 1
+						if nloop == 0 {break}
+					}
+					if i + 1 == n {break}
+					i += 1
+					lo, hi = q[2 * i], q[2 * i + 1]
+				}
+			}
+			p.nloop, p.reg = nloop, reg
 		case 1: // REGLIST: two registers per qword
 			for v in ([2]u64{lo, hi}) {
 				if p.nloop == 0 {break}

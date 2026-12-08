@@ -861,6 +861,8 @@ gif_paths :: proc() {
 	gif_directhl()
 	gif_rst()
 	gif_stat_bits()
+	gif_packed_cut()
+	gif_packed_p3_stop()
 	gif_mask()
 	gif_mask_rst()
 	gif_guard()
@@ -1002,6 +1004,104 @@ gif_rst :: proc() {
 		fail("VIF0 FBRST.RST: stalled %v, %d bytes held, STAT %x, CL %d, want CL %d", vu.vifs[0].stalled, len(vu.vifs[0].hold), stat, vu.vifs[0].cl, cl)
 	}
 	mem.intc_stat, mem.intc_pending = 0, 0
+	gif_clear()
+}
+
+// Each GS write the GIF made, in order, for the PACKED checks below.
+@(private = "file")
+Gs_Write :: struct {
+	reg: u8,
+	v:   u64,
+}
+
+@(private = "file")
+gs_writes: [dynamic]Gs_Write
+
+@(private = "file")
+gs_write_log :: proc(reg: u8, v: u64) {append(&gs_writes, Gs_Write{reg, v})}
+
+// A PACKED packet of 43 qwords: a tag with PRE (PRIM 5) of nloop 3 and nreg
+// 3 (ST, RGBAQ, XYZF2), its 9 qwords, then a tag with EOP of nloop 2 and
+// nreg 16 (encoded 0) whose list has A+D, NOP and every pack, its 32 qwords.
+// The data is pseudo-random, but each A+D goes to SCISSOR_1/2 or ALPHA_1.
+@(private = "file")
+gif_packed_packet :: proc() -> []u8 {
+	regs2 := [16]u8{0x0, 0xe, 0xf, 0x2, 0x1, 0x4, 0x5, 0x3, 0xa, 0x0, 0xe, 0xf, 0x6, 0x8, 0xe, 0x5}
+	b := make([]u8, 16 * 43, context.temp_allocator)
+	w := ([^]u64)(raw_data(b))
+	x := u64(0x9e3779b97f4a7c15)
+	for i in 0 ..< 43 {
+		x = x * 6364136223846793005 + 1442695040888963407
+		lo := x
+		x = x * 6364136223846793005 + 1442695040888963407
+		w[2 * i], w[2 * i + 1] = lo, x
+		if i >= 11 && regs2[(i - 11) % 16] == 0xe {w[2 * i + 1] = 0x40 + u64(i % 3)}
+	}
+	w[0], w[1] = 3 | 1 << 46 | 5 << 47 | 3 << 60, 0x412
+	w[20], w[21] = 2 | 1 << 15, 0
+	for r, k in regs2 {w[21] |= u64(r) << (4 * uint(k))}
+	return b
+}
+
+// The PACKED packet fed whole gives the GS writes today's gif_run gives
+// (count and hash from a7c6344), and fed in two parts cut at each qword it
+// gives the same writes: a tag cut mid-loop resumes at its register, reg 0
+// or past it, also in an nreg 16 tag.
+@(private = "file")
+gif_packed_cut :: proc() {
+	gif_clear()
+	gs.state.write = gs_write_log
+	defer gs.state.write = nil
+	pkt := gif_packed_packet()
+	clear(&gs_writes)
+	gif.gif_feed(2, pkt)
+	whole := slice.clone(gs_writes[:], context.temp_allocator)
+	h := u64(0xcbf29ce484222325)
+	for g in whole {
+		e := transmute([16]u8)[2]u64{u64(g.reg), g.v}
+		for b in e {h = (h ~ u64(b)) * 0x100000001b3}
+	}
+	if len(whole) != 38 || h != 0xb8fca93563be4837 {fail("PACKED packet: %d GS writes, hash %x, want 38 and today's gif_run's", len(whole), h)}
+	for cut in 1 ..< 43 {
+		clear(&gs_writes)
+		gif.gif_feed(2, pkt[:16 * cut])
+		gif.gif_feed(2, pkt[16 * cut:])
+		got := gs_writes[:]
+		for g, k in whole {
+			if k >= len(got) || got[k] != g {fail("PACKED packet cut at qword %d: GS write %d is %v, want %v (%d writes)", cut, k, k < len(got) ? got[k] : Gs_Write{}, g, len(got))}
+		}
+		if len(got) != len(whole) {fail("PACKED packet cut at qword %d: %d GS writes, want %d", cut, len(got), len(whole))}
+	}
+	gif_clear()
+}
+
+// PATH3 holds the GIF in an open packet and an XGKICK waits: the packet's
+// last tag runs its PACKED data to EOP, then the XGKICK goes in, then the
+// A+D packet behind it on PATH3.
+@(private = "file")
+gif_packed_p3_stop :: proc() {
+	gif_clear()
+	gs.state.write = gs_write_log
+	defer gs.state.write = nil
+	clear(&gs_writes)
+	open := [2][4]u32{{1, 1 << 28, 0xe, 0}, gif_ad(0x40, 0x1111)} // no EOP
+	gif.gif_feed(2, ([^]u8)(&open)[:32])
+	gif_kick()
+	rest := [7][4]u32 {
+		{2 | 1 << 15, 2 << 28, 0x51, 0}, // nloop 2, EOP, nreg 2: RGBAQ, XYZ2
+		{1, 2, 3, 4},
+		{5, 6, 7, 0},
+		{8, 9, 10, 11},
+		{12, 13, 14, 0},
+		gif_tag(1),
+		gif_ad(0x42, 0x3333),
+	}
+	gif.gif_feed(2, ([^]u8)(&rest)[:16 * len(rest)])
+	want := [7]u8{0x40, gs.GS_RGBAQ, gs.GS_XYZ2, gs.GS_RGBAQ, gs.GS_XYZ2, 0x41, 0x42}
+	got := gs_writes[:]
+	ok := len(got) == len(want)
+	for g, k in got {ok = ok && k < len(want) && g.reg == want[k]}
+	if !ok {fail("PATH3 PACKED to EOP with an XGKICK waiting: GS writes %v, want registers %v", got, want)}
 	gif_clear()
 }
 
