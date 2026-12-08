@@ -20,9 +20,9 @@
 // floors.
 package main
 
+import "core:c/libc"
 import "core:fmt"
 import "core:os"
-import "core:slice"
 import "ps:core"
 import "ps:ps2/gs"
 
@@ -50,6 +50,15 @@ rnd :: proc() -> u64 {
 @(private = "file")
 rndn :: proc(n: u64) -> u64 {return rnd() % n}
 
+// Whether a and b hold the same words. libc's memcmp, not ==: the runtime's
+// compare that == and slice.equal call is built unoptimised with the test,
+// and comparing all of local memory twice a trial was most of its time.
+@(private = "file")
+same :: proc(a, b: []u32) -> bool {
+	assert(len(a) == len(b))
+	return libc.memcmp(raw_data(a), raw_data(b), uint(len(a) * size_of(u32))) == 0
+}
+
 // The words of a that differ from b. A trial changes few blocks of local
 // memory: a block of 1024 words equal in both is skipped whole, which an
 // unoptimised build's per-word loop over all of it would not (most of the
@@ -59,7 +68,7 @@ changed_words :: proc(a, b: ^[1 << 20]u32) -> int {
 	BLOCK :: 1024
 	n := 0
 	for c := 0; c < len(a); c += BLOCK {
-		if slice.equal(a[c:][:BLOCK], b[c:][:BLOCK]) {continue}
+		if same(a[c:][:BLOCK], b[c:][:BLOCK]) {continue}
 		#no_bounds_check for k in c ..< c + BLOCK {n += int(a[k] != b[k])}
 	}
 	return n
@@ -310,7 +319,7 @@ fold_trials :: proc() {
 		gs.probe_fold(false)
 		replay()
 		if gs.probe_flat() {fail("fold trial %d (%v): flat with the fold off", i, cls)}
-		if after_fast != gs.vram {
+		if !same(after_fast[:], gs.vram[:]) {
 			for v, j in after_fast {
 				if v != gs.vram[j] {
 					fail("fold trial %d (%v, PX_FAST %d): word %x folded %08x, not folded %08x", i, cls, fi, j, v, gs.vram[j])
@@ -477,7 +486,7 @@ main :: proc() {
 		gs.probe_generic(true)
 		replay()
 		if gs.probe_fast() != -1 {fail("trial %d: generic run took a fast proc", i)}
-		if after_fast != gs.vram {
+		if !same(after_fast[:], gs.vram[:]) {
 			for v, j in after_fast {
 				if v != gs.vram[j] {
 					fail("trial %d (PX_FAST %d): word %x fast %08x generic %08x", i, fi, j, v, gs.vram[j])
