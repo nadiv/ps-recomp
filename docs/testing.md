@@ -13,6 +13,7 @@ odin run tests/vu_capture_delta -collection:ps=.
 odin run tests/ee_spin -collection:ps=.
 odin run tests/ee_spin_flat -collection:ps=. -define:PS_FLAT=true
 odin run tests/fpu -collection:ps=.
+odin run tests/ee_mmi -collection:ps=.
 odin run tests/lower -collection:ps=.
 odin run tests/discover -collection:ps=.
 odin run tests/vu -collection:ps=.

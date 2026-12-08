@@ -3,6 +3,7 @@ package ps2_cpu
 
 import "base:intrinsics"
 import "core:math"
+import "core:simd"
 
 // R5900 MULT/MULTU also write the low word of the product to rd.
 // `unit` 1 is the second pipe (MULT1), writing HI1/LO1.
@@ -111,21 +112,19 @@ pmsubw :: proc(rd, rs, rt: u8) {pmulw(.Msub, rd, rs, rt)}
 
 // PMULTH, PMADDH and PMSUBH: the eight halfword products land in LO and HI
 // words in the order lo0 lo1 hi0 hi1 lo2 lo3 hi2 hi3; rd gets LO and HI's
-// even words.
+// even words. As whole vectors: each register is one 16-byte store, so the
+// next 16-byte load of LO, HI or rd forwards from it.
 @(private = "file")
 pmulh :: proc(op: Pmul, rd, rs, rt: u8) #no_bounds_check {
-	s, t := state.r[rs & 31], state.r[rt & 31]
-	for k in 0 ..< 8 {
-		p := i32(s.sh[k]) * i32(t.sh[k])
-		dst := (k & 2) != 0 ? &state.hi : &state.lo
-		lane := (k & 1) | ((k >> 1) & 2)
-		#partial switch op {
-		case .Madd: dst.sw[lane] += p
-		case .Msub: dst.sw[lane] -= p
-		case:       dst.sw[lane] = p
-		}
+	p := cast(#simd[8]i32)state.r[rs & 31].vh * cast(#simd[8]i32)state.r[rt & 31].vh
+	lo := simd.shuffle(p, p, 0, 1, 4, 5)
+	hi := simd.shuffle(p, p, 2, 3, 6, 7)
+	#partial switch op {
+	case .Madd: lo, hi = state.lo.vsw + lo, state.hi.vsw + hi
+	case .Msub: lo, hi = state.lo.vsw - lo, state.hi.vsw - hi
 	}
-	if rd != 0 {state.r[rd & 31].w = {state.lo.w[0], state.hi.w[0], state.lo.w[2], state.hi.w[2]}}
+	state.lo.vsw, state.hi.vsw = lo, hi
+	if rd != 0 {state.r[rd & 31].vsw = simd.shuffle(lo, hi, 0, 4, 2, 6)}
 }
 
 pmulth :: proc(rd, rs, rt: u8) {pmulh(.Mult, rd, rs, rt)}
@@ -185,7 +184,7 @@ pmfhl :: proc(rd, sa: u8) #no_bounds_check {
 	case 2:
 		d.d[0] = sx32(sat32(i64(u64(hi.w[0]) << 32 | u64(lo.w[0]))))
 		d.d[1] = sx32(sat32(i64(u64(hi.w[2]) << 32 | u64(lo.w[2]))))
-	case 3: d.h = {lo.h[0], lo.h[2], hi.h[0], hi.h[2], lo.h[4], lo.h[6], hi.h[4], hi.h[6]}
+	case 3: d.vh = simd.shuffle(lo.vh, hi.vh, 0, 2, 8, 10, 4, 6, 12, 14)
 	case 4:
 		d.h = {sat16(lo.sw[0]), sat16(lo.sw[1]), sat16(hi.sw[0]), sat16(hi.sw[1]),
 		       sat16(lo.sw[2]), sat16(lo.sw[3]), sat16(hi.sw[2]), sat16(hi.sw[3])}
