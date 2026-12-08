@@ -145,7 +145,9 @@ time: `vu_macro`, `vu_micro` and `ee_emit` write their generated cases
 into the tree, and keep the cases' build there for the next run (see
 `gencases` below). A line carries `-o:speed` where the optimised build saves
 more run time than it costs (`vu_native`, `vu_rz`); the rest keep Odin's
-`-o:minimal`, whose build is seconds shorter.
+`-o:minimal`, whose build is seconds shorter. The generated cases of
+`vu_macro`, `vu_micro` and `ee_emit` build `-o:speed` (gencases' cache
+pays that build once per change to what they are built from).
 
 ## What each test covers
 

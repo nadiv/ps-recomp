@@ -11,7 +11,11 @@
 // binary instead of building it again. The core: and base: packages come
 // with the odin version.
 //
-//	if e := gencases.run(CASES_DIR, DIR + "/../..", out); e != "" {fail("%s", e)}
+// The cases are built -o:speed: with the build cached, the optimised one
+// (seconds longer, paid once per change) runs the cases two to three times
+// faster.
+//
+//	if e := gencases.run(CASES_DIR, DIR + "/../..", out, "-o:speed"); e != "" {fail("%s", e)}
 package gencases
 
 import "core:fmt"
@@ -22,12 +26,14 @@ import "core:slice"
 import "core:strings"
 import "ps:tests/capture"
 
-// Build the package in dir (ps: is root) to out and run it, or run out as
-// a past run built it when the key matches. "" when the cases ran and
+// Build the package in dir (ps: is root) to out, with flags added to the
+// build command (so they are in the key), and run it, or run out as a past
+// run built it when the key matches. "" when the cases ran and
 // passed, else what went wrong.
-run :: proc(dir, root, out: string) -> string {
+run :: proc(dir, root, out: string, flags: ..string) -> string {
 	ta := context.temp_allocator
-	command := []string{"odin", "run", dir, strings.concatenate({"-collection:ps=", root}, ta), strings.concatenate({"-out:", out}, ta), "-keep-executable"}
+	base := []string{"odin", "run", dir, strings.concatenate({"-collection:ps=", root}, ta), strings.concatenate({"-out:", out}, ta), "-keep-executable"}
+	command := slice.concatenate([][]string{base, flags}, ta)
 	key_path := strings.concatenate({out, ".key"}, ta)
 	key, key_err := build_key(dir, root, command)
 	if key_err == "" && os.exists(out) {

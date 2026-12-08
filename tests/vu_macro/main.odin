@@ -79,7 +79,7 @@ main :: proc() {
 	// Build and run the cases, or run the last build when nothing it is
 	// built from changed (tests/gencases).
 	out :: CASES_DIR + "/vu_macro_cases" + (".exe" when ODIN_OS == .Windows else "")
-	if e := gencases.run(dir, DIR + "/../..", out); e != "" {fail("%s", e)}
+	if e := gencases.run(dir, DIR + "/../..", out, "-o:speed"); e != "" {fail("%s", e)}
 }
 
 @(private = "file")
