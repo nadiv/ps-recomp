@@ -28,8 +28,8 @@ odin run tests/gs_upload -collection:ps=.
 odin run tests/gs_hw -collection:ps=.
 odin run tests/vu_macro -collection:ps=.
 odin run tests/vu_micro -collection:ps=.
-odin run tests/vu_native -collection:ps=.
-odin run tests/vu_rz -collection:ps=.   # x86-64 only
+odin run tests/vu_native -collection:ps=. -o:speed
+odin run tests/vu_rz -collection:ps=. -o:speed   # x86-64 only
 odin run tests/vu_text -collection:ps=.
 odin run tests/ee_emit -collection:ps=.
 odin run tests/spu -collection:ps=.
@@ -142,7 +142,9 @@ as it ends, then names each failing one, and exits 1 if any failed.
 a package changed since `REF`; `--only TEXT` keeps only the lines holding
 `TEXT`; `--list` prints the lines chosen. One runner per worktree at a
 time: `vu_macro`, `vu_micro` and `ee_emit` write their generated cases
-into the tree.
+into the tree. A line carries `-o:speed` where the optimised build saves
+more run time than it costs (`vu_native`, `vu_rz`); the rest keep Odin's
+`-o:minimal`, whose build is seconds shorter.
 
 ## What each test covers
 
