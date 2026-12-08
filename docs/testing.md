@@ -126,8 +126,8 @@ odin run tests/psx_task_switch -collection:ps=. -define:PS_FLAT=true
 odin build tests/psx_task_switch -collection:ps=. -target:wasi_wasm32 -target-features:atomics,bulk-memory -extra-linker-flags:"--export-table --growable-table --shared-memory --import-memory --export-memory --max-memory=4294967296" -out:psx_task_switch.wasm
 node tests/psx_task_switch/run.mjs psx_task_switch.wasm
 odin run tests/gamedata -collection:ps=.
-odin run tests/gs_band -collection:ps=. -- 2 8
-odin run tests/gs_band -collection:ps=. -- 4 4e
+odin run tests/gs_band -collection:ps=. -define:PS_BAND_SPIN=0 -- 2 8
+odin run tests/gs_band -collection:ps=. -define:PS_BAND_SPIN=0 -- 4 4e
 odin run tests/play -collection:ps=. -define:COMMIT=test
 ```
 
@@ -147,7 +147,10 @@ into the tree, and keep the cases' build there for the next run (see
 more run time than it costs (`vu_native`, `vu_rz`); the rest keep Odin's
 `-o:minimal`, whose build is seconds shorter. The generated cases of
 `vu_macro`, `vu_micro` and `ee_emit` build `-o:speed` (gencases' cache
-pays that build once per change to what they are built from).
+pays that build once per change to what they are built from). `gs_band`
+runs with `-define:PS_BAND_SPIN=0`, the web's value: its workers sleep at
+once instead of spinning, which takes the same time and about 15% less CPU
+from the jobs beside it.
 
 ## What each test covers
 
