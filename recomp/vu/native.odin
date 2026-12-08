@@ -1640,8 +1640,12 @@ SPAN_CONSTS := [4]u32{VU_MAX, VU_SIGN, VU_NORM, VU_ABS}
 // multiplies are then addps and mulps of the cut operands (ps2_add,
 // ps2_mul), when they outnumber the ops that need the host's rounding
 // back, each an MXCSR load either side (near_begin: the EFU, ITOF;
-// XGKICK's call), 8 to 1. DIV, SQRT and RSQRT round by integer ops there
-// (float_div_rn), with no MXCSR load.
+// XGKICK's call), 5 to 1. DIV, SQRT and RSQRT round by integer ops there
+// (float_div_rn), with no MXCSR load. Since an RZ add or mul dropped its
+// result clamp and takes a 4-op operand clamp, the break-even sits below
+// the 8 to 1 it once was: in Jak, its VU1 spans 56, 169 and 57, at 6.9,
+// 5.8 and 7.6 to 1 and nearly every near op alone, ran about 0.7 ms a
+// frame faster forced to RZ.
 @(private = "file")
 round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 	if arch != .X64_SysV && arch != .X64_Win {return false}
@@ -1661,7 +1665,7 @@ round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 		case 0x6c, 0x70 ..= 0x7a, 0x7c ..= 0x7e: near += 1
 		}
 	}
-	return add_mul > 0 && add_mul >= 8 * near
+	return add_mul > 0 && add_mul >= 5 * near
 }
 
 // The keys outlive the temp allocator, which each program frees.

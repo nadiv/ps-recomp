@@ -721,12 +721,46 @@ RZ_MIX := []u32 {
 	NOP_L, NOP_U,
 }
 
+// round_zero_span's ratio, either side of 5 to 1: RZ_EDGE has 12 add and
+// mul ops to two near ops (ESADD, ITOF), 6 to 1, and runs in round toward
+// zero; RZ_UNDER has 8 to the same two, 4 to 1, and stays at round to
+// nearest (tests/vu_native round_zero_spans).
+RZ_EDGE := []u32 {
+	lower_sp(ESADD, XYZ, 0, 4), upper(ADD, 16, 3, 1),
+	NOP_L, upper(MUL, 17, 16, 2),
+	NOP_L, upper(MADD, 18, 17, 3),
+	NOP_L, upper(SUB, 19, 18, 1),
+	NOP_L, upper(MUL, 20, 19, 17),
+	NOP_L, upper(ADDx, 21, 20, 18),
+	NOP_L, upper_sp(ITOF0, 15, 10, 11),
+	NOP_L, upper(MSUB, 22, 21, 10),
+	NOP_L, upper(ADD, 23, 22, 4),
+	NOP_L, upper(MUL, 24, 23, 22),
+	NOP_L, upper(MADD, 25, 24, 21),
+	NOP_L, upper(SUB, 26, 25, 23),
+	NOP_L, upper(MUL, 27, 26, 25) | E_BIT,
+	NOP_L, NOP_U,
+}
+RZ_UNDER := []u32 {
+	lower_sp(ESADD, XYZ, 0, 4), upper(ADD, 16, 3, 1),
+	NOP_L, upper(MUL, 17, 16, 2),
+	NOP_L, upper(MADD, 18, 17, 3),
+	NOP_L, upper(SUB, 19, 18, 1),
+	NOP_L, upper_sp(ITOF0, 15, 10, 11),
+	NOP_L, upper(MSUB, 22, 19, 10),
+	NOP_L, upper(ADD, 23, 22, 4),
+	NOP_L, upper(MUL, 24, 23, 22),
+	NOP_L, upper(MADD, 25, 24, 17) | E_BIT,
+	NOP_L, NOP_U,
+}
+
 // Every program, on each unit it runs on.
 programs :: proc() -> (progs: [dynamic]Prog) {
 	for w in PROGRAMS {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS_DIV {append(&progs, Prog{w, .VU0, nil, AT_0, nil}, Prog{status_first(w), .VU1, nil, AT_0, nil})}
 	for w in DIV_DUE {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	append(&progs, Prog{RZ_MIX, .VU1, nil, AT_0, nil}, Prog{RZ_MIX, .VU0, nil, AT_0, nil})
+	for w in ([2][]u32{RZ_EDGE, RZ_UNDER}) {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS_VU0 {append(&progs, Prog{w, .VU0, nil, AT_0, nil})}
 	// The late-flag and Q programs, every pair labelled and as captured images
 	// entered at each pc.

@@ -1133,9 +1133,9 @@ test_div_rn :: proc(arch: native.Arch) -> (fails: int) {
 // 0xffc0 (DAZ on), ldmxcsr [rsp].
 RZ_SET :: [?]u8{0x68, 0xc0, 0xff, 0x00, 0x00, 0x0f, 0xae, 0x14, 0x24}
 
-// On x64 the RZ_MIX program's function on each unit must set round toward
-// zero (recomp/vu round_zero_span); says how many functions do. Returns
-// the failures.
+// On x64 the RZ_MIX and RZ_EDGE programs' functions on each unit must set
+// round toward zero (recomp/vu round_zero_span), and RZ_UNDER's must not;
+// says how many functions do. Returns the failures.
 round_zero_spans :: proc(code: core.Native_Code, progs: []vu_programs.Prog) -> (fails: int) {
 	when ODIN_ARCH != .amd64 {return}
 	bytes := ([^]u8)(rawptr(code.base))[:code.size]
@@ -1149,8 +1149,12 @@ round_zero_spans :: proc(code: core.Native_Code, progs: []vu_programs.Prog) -> (
 			if slice.equal(bytes[i:][:len(set)], set[:]) {has = true; break}
 		}
 		if has {n += 1}
-		if raw_data(p.words) == raw_data(vu_programs.RZ_MIX) && !has {
-			fmt.eprintfln("FAIL vu_native: program %d (vu%d), RZ_MIX, does not set round toward zero", k, p.unit == .VU0 ? 0 : 1)
+		if (raw_data(p.words) == raw_data(vu_programs.RZ_MIX) || raw_data(p.words) == raw_data(vu_programs.RZ_EDGE)) && !has {
+			fmt.eprintfln("FAIL vu_native: program %d (vu%d), %d words, does not set round toward zero", k, p.unit == .VU0 ? 0 : 1, len(p.words))
+			fails += 1
+		}
+		if raw_data(p.words) == raw_data(vu_programs.RZ_UNDER) && has {
+			fmt.eprintfln("FAIL vu_native: program %d (vu%d), RZ_UNDER, 4 add or mul ops to 1 near op, sets round toward zero", k, p.unit == .VU0 ? 0 : 1)
 			fails += 1
 		}
 	}
