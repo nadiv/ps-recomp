@@ -47,7 +47,7 @@ state: struct {
 // No bounds checks: reg is range-checked first.
 gs_write :: proc(reg: u8, v: u64) #no_bounds_check {
 	if reg >= len(state.regs) {return}
-	if cpu.debug == 3 {fmt.eprintfln("gs: %02x = %016x", reg, v)}
+	if cpu.debug == 3 {debug_write(reg, v)}
 	state.regs[reg] = v
 	switch reg {
 	case GS_PRIM, GS_RGBAQ, GS_ST, GS_UV, GS_XYZF2, GS_XYZ2, GS_FOG, GS_XYZF3, GS_XYZ3, GS_HWREG:
@@ -67,11 +67,20 @@ gs_write :: proc(reg: u8, v: u64) #no_bounds_check {
 	}
 }
 
+// The debug prints of gs_write and gs_raise, kept out of line: fmt inlined
+// into gs_write, which every GIF register write calls, gave it a 0x478 B
+// frame and six pushes on every call.
+@(private = "file")
+debug_write :: #force_no_inline proc(reg: u8, v: u64) {fmt.eprintfln("gs: %02x = %016x", reg, v)}
+
+@(private = "file")
+debug_raise :: #force_no_inline proc(bit: u32) {fmt.eprintfln("gs: raise %x imr %x", bit, mem.gs_imr)}
+
 // Set a CSR event bit and interrupt the EE unless IMR masks it.
 @(private)
 gs_raise :: proc(bit: u32, imr_mask: u32) {
 	mem.gs_csr |= bit
-	if cpu.debug == 2 {fmt.eprintfln("gs: raise %x imr %x", bit, mem.gs_imr)}
+	if cpu.debug == 2 {debug_raise(bit)}
 	if mem.gs_imr & imr_mask == 0 {
 		mem.intc_raise(mem.INTC_GS)
 	}
