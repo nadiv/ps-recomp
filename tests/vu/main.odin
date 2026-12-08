@@ -1834,6 +1834,52 @@ kick_latch :: proc() {
 				kick_path1_idle("XGKICK store either side", how)
 			},
 		},
+		// The same lines for a packet that wraps past the end of VU1
+		// memory: tag at 1022, qwords 1023 and 0. Native code tests the read
+		// window before it calls, wrap included.
+		{
+			name = "XGKICK read in time across the memory wrap",
+			setup = proc() {
+				w := vu1_words()
+				w[4088], w[4089], w[4090], w[4091] = 2 | 1 << 15, 1 << 28, 0xe, 0 // q1022: NLOOP 2, EOP
+				w[4092], w[4093], w[4094], w[4095] = 0x1111, 0, 0x41, 0 // q1023, read at K+4
+				w[0], w[1], w[2], w[3] = 0x2222, 0, 0x42, 0 // q0, read at K+6
+				vi := &vu.vu1.vi
+				vi[1], vi[4], vi[5], vi[6], vi[7] = 1022, 0x3333, 0x5555, 0x6666, 0x7777
+				gs.state.regs[0x41], gs.state.regs[0x42] = 0, 0
+			},
+			pairs = {
+				{kick_xg(1), KICK_UNOP}, // K
+				{KICK_NOP, KICK_UNOP},
+				{KICK_NOP, KICK_UNOP},
+				{kick_isw(4, 0, 1023), KICK_UNOP}, // K+3: q1023's 41 data, in
+				{kick_isw(5, 0, 1023), KICK_UNOP}, // K+4: q1023's 41 data, out
+				{kick_isw(6, 0, 0), KICK_UNOP}, // K+5: q0's 42 data, in
+				{kick_isw(7, 0, 0), KICK_E}, // K+6: q0's 42 data, out
+				{KICK_NOP, KICK_UNOP},
+			},
+			compiled = proc(_: u32, _: ^int) -> (u32, vu.Vu_Exit) {
+				vi, c := &vu.vu1.vi, &vu.vu1.cycle
+				compiled_ran = true
+				c^ += 1
+				vu.vu1_xgkick(vi[1])
+				c^ += 2
+				q := [4]u32{1023, 1023, 0, 0}
+				for r, k in q {
+					c^ += 1
+					kick_put(r, vi[k + 4])
+				}
+				c^ += 1
+				return 0x40, .End
+			},
+			check = proc(how: string) {
+				r := gs.state.regs
+				if r[0x41] != 0x3333 || r[0x42] != 0x6666 {
+					fail("XGKICK store across the wrap (%s): GS 41 %x 42 %x, want 3333 6666", how, r[0x41], r[0x42])
+				}
+				kick_path1_idle("XGKICK store across the wrap", how)
+			},
+		},
 		// A loop label after n pairs: its fallthrough's pairs stay pending
 		// into it (the carry), and the branch back adds its own less them.
 		// Visit j stores at 1+n+3j into qword 1+j, read at 3+2j: n = 1

@@ -1147,6 +1147,16 @@ call :: proc(a: ^Asm, name: string, args: ..Reg) {
 	call_leave(a, "", name, ..args)
 }
 
+// call, of a procedure that runs no float op that rounds (moves and
+// integer work only): in a round_zero function MXCSR stays MXCSR_RZ
+// around it, with no swap to the host's and back.
+call_no_float :: proc(a: ^Asm, name: string, args: ..Reg) {
+	saved := a.round_zero
+	a.round_zero = false
+	call_leave(a, "", name, ..args)
+	a.round_zero = saved
+}
+
 // call; then, with leave not "", when the byte at import `leave` is set,
 // leave the function at once (call_after).
 call_leave :: proc(a: ^Asm, leave, name: string, args: ..Reg) {

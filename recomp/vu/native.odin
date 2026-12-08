@@ -332,7 +332,9 @@ kick_check :: proc(a: ^native.Asm, u: Unit) {
 		native.alu_imm(a, .Add, .C, cycle_pend)
 		native.imp_store(a, vf, .C, VU_CYCLE)
 	}
-	native.call(a, IMPORTS[u][.Kick_Store], .A)
+	// vu1_kick_store does integer work only (no rounding float op), so
+	// MXCSR stays as the span sets it.
+	native.call_no_float(a, IMPORTS[u][.Kick_Store], .A)
 	if cycle_pend != 0 {
 		native.imp_load(a, .C, vf, VU_CYCLE)
 		native.alu_imm(a, .Sub, .C, cycle_pend)
