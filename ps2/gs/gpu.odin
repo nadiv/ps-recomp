@@ -918,8 +918,12 @@ tex_spans :: proc(t: ^Tex) -> (spans: [7][2]u32, n: int) {
 // The texels one axis of a primitive's samples reads, given the box of its
 // vertices' coordinates on it, a0..a1 (wrap_coord in prim.frag): one or two
 // ranges, two when a repeat runs past the texture's edge to the other side.
-// A repeat that covers the axis, and a region repeat, read every texel up to
-// the last tex_spans takes.
+// A repeat that covers the axis reads every texel of it. A region repeat
+// reads (i & lo) | hi (lo the mask, hi the fix; no wrap at size): for a box
+// of i from 0 up, every i & lo lies within the bits of a1 under the mask, so
+// texels hi to ((next_pow2(a1 + 1) - 1) & lo) | hi; a box past 0 on the low
+// side reaches any bit of the mask, every texel up to the last tex_spans
+// takes.
 @(private)
 box_axis :: proc(a0, a1: i32, wm, size, lo, hi: u32) -> (r: [2][2]i32, n: int) {
 	s := i32(size)
@@ -935,7 +939,9 @@ box_axis :: proc(a0, a1: i32, wm, size, lo, hi: u32) -> (r: [2][2]i32, n: int) {
 		if lo <= hi {return {{clamp(a0, i32(lo), i32(hi)), clamp(a1, i32(lo), i32(hi))}, {}}, 1}
 		return {{0, max(s - 1, i32(hi))}, {}}, 1 // an empty region: GLSL leaves clamp's result undefined
 	}
-	return {{0, max(s - 1, i32(lo | hi))}, {}}, 1
+	if a0 < 0 {return {{0, max(s - 1, i32(lo | hi))}, {}}, 1}
+	m := u32(math.next_power_of_two(int(a1) + 1) - 1)
+	return {{i32(hi), i32(m & lo | hi)}, {}}, 1
 }
 
 // The pages of level 0 a primitive of kind samples, for hw_snap: the box of

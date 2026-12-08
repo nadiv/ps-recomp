@@ -125,6 +125,9 @@ CASES := [?]Case {
 	{"box bilinear", box_bilinear},
 	{"box repeat", box_repeat},
 	{"box region", box_region},
+	{"box region repeat", box_region_rep},
+	{"box region fix", box_region_fix},
+	{"box region low", box_region_low},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -634,6 +637,58 @@ box_region :: proc() {
 	for p in 1 ..= u64(PASSES) {
 		fill_rows(0, 32, box_rgba(p, 5), p)
 		tex_rows(128, 32, 8, 100 << 4 + 8, W << 4 + 8, 132 << 4 + 8, p)
+	}
+}
+
+// Region repeat, u mask 63 and v mask 31, fix 0: texture u 64.5..320.5 and v
+// 100.5..132.5 reach texels 0..63 by 0..31, page 0 alone, of the rows 0..63
+// the fill writes just before. Then fix u 64 and v 32: the same box reaches
+// page 5 (texels 64..127 by 32..63), which the first sprite left stale.
+@(private = "file")
+box_region_rep :: proc() {
+	box_region_rep_setup()
+	for p in 1 ..= u64(PASSES) {box_region_rep_pass(p)}
+}
+
+@(private = "file")
+box_region_rep_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 3 | 3 << 2 | 63 << 4 | 31 << 24, tex0(0, 4, 8, 8))
+}
+
+@(private = "file")
+box_region_rep_pass :: proc(p: u64) {
+	gs.gs_write(0x08, 3 | 3 << 2 | 63 << 4 | 31 << 24) // CLAMP_1: fix 0
+	fill_rows(0, 64, box_rgba(p, 6), p)
+	tex_rows(128, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
+	gs.gs_write(0x08, 3 | 3 << 2 | 63 << 4 | 64 << 14 | 31 << 24 | 32 << 34) // CLAMP_1: fix u 64, v 32
+	tex_rows(192, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
+}
+
+// Region repeat on v, mask 63 and fix 128: v 100.5..132.5 reaches rows
+// 128..191, two rows of pages, of which v's own bits (133 & 63 = 5) name
+// only the first. The fill writes both just before.
+@(private = "file")
+box_region_fix :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 3 << 2 | 63 << 24 | 128 << 34, tex0(0, 4, 8, 8))
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(128, 64, box_rgba(p, 7), p)
+		tex_rows(16, 32, 8, 100 << 4 + 8, W << 4 + 8, 132 << 4 + 8, p)
+	}
+}
+
+// Region repeat on v, mask 63, bilinear: v 0..8 over 64 rows, so the top
+// row's first tap reads row -1, row 63, the next row of pages. Rows 0..63
+// are one colour, written just before.
+@(private = "file")
+box_region_low :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 3 << 2 | 63 << 24, tex0(0, 4, 8, 8))
+	gs.gs_write(0x14, 1 << 5 | 1 << 6) // TEX1_1: MMAG and MMIN linear
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 64, box_rgba(p, 8), p)
+		tex_rows(128, 64, 0, 0, W << 4, 8 << 4, p)
 	}
 }
 
@@ -1647,7 +1702,8 @@ dec_fresh :: proc(scale: u32) {
 // frame is copied each pass; levels apart from the frame not at all. Box
 // far copies only the pages of each sprite's UV box, a texel wider: rows
 // 0..33 (pages 0..7) and 127..161 (pages 12..23), 20 a pass; copying every
-// written page took 36.
+// written page took 36. Box region repeat copies page 0, then page 5, 2 a
+// pass; copying the whole texture's written pages took more.
 @(private = "file")
 snap_pages :: proc(scale: u32) {
 	Snap :: struct {
@@ -1668,6 +1724,7 @@ snap_pages :: proc(scale: u32) {
 		{"mask ct32", mask_ct32_setup, alpha_rows, true, 4 * N, 8 * N},
 		{"mask fbmsk", mask_fbmsk_setup, alpha_rows, true, 0, 0},
 		{"box far", box_far_setup, box_far_pass, true, 20 * N, 20 * N},
+		{"box region repeat", box_region_rep_setup, box_region_rep_pass, true, 2 * N, 2 * N},
 	}
 	for c in cases {
 		c.setup()
