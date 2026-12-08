@@ -137,6 +137,7 @@ main :: proc() {
 
 	signal_test()
 	snap_cur_test()
+	strip_test()
 
 	if failed > 0 {os.exit(1)}
 	fmt.println("ok gs")
@@ -185,6 +186,102 @@ snap_cur_test :: proc() {
 	gs.gs_write(0x02, f(0.4) | f(0.4) << 32)
 	gs.gs_write(0x05, 16 << 4 | (16 << 4) << 16)
 	if got := px(D); got != TEXEL {fail("vertex after a snapshot load lost the saved RGBAQ or ST: %x, want %x", got, u32(TEXEL))}
+}
+
+// Page G: a Gouraud triangle strip; page H: a textured UV strip sampling G,
+// a Gouraud STQ fan and a fogged Gouraud line strip. Every vertex after a
+// strip's or fan's first primitive draws with queue entries the vertex queue
+// shifted, so a shift that drops, misplaces or mixes up a piece changes the
+// pixels. The hashes are main's (a7c6344) output. Then the same draws with a
+// snapshot saved after the UV strip's second vertex, a sprite drawn elsewhere
+// over the queue and the snapshot loaded: the same hashes.
+@(private = "file")
+strip_test :: proc() {
+	G, H, J :: 0xc0, 0xe0, 0x120
+	HASH_G :: 0x20b36145
+	HASH_H :: 0xc849a2b6
+	if g, h := strip_draw(false); g != HASH_G || h != HASH_H {
+		fail("strip, fan and line strip: hashes %x %x, want %x %x", g, h, u32(HASH_G), u32(HASH_H))
+	}
+	if g, h := strip_draw(true); g != HASH_G || h != HASH_H {
+		fail("strip with a snapshot loaded mid-strip: hashes %x %x, want %x %x", g, h, u32(HASH_G), u32(HASH_H))
+	}
+
+	strip_draw :: proc(snap: bool) -> (g, h: u32) {
+		f :: proc(x: f32) -> u64 {return u64(transmute(u32)x)}
+		xy :: proc(x, y: u64) -> u64 {return x << 4 | (y << 4) << 16}
+		frame :: proc(p: u64) {
+			gs.gs_write(0x4c, p | 1 << 16) // FRAME_1: FBW 1, PSMCT32
+			gs.gs_write(0x00, 6) // SPRITE: clear the page
+			gs.gs_write(0x01, 0)
+			gs.gs_write(0x05, 0)
+			gs.gs_write(0x05, xy(64, 64))
+		}
+		gs.gs_write(0x4e, Z | 1 << 32) // ZBUF_1: ZMSK
+		gs.gs_write(0x40, 63 << 16 | 63 << 48) // SCISSOR_1: 0..63
+		gs.gs_write(0x18, 0) // XYZOFFSET_1
+		gs.gs_write(0x1a, 1) // PRMODECONT
+		gs.gs_write(0x3d, 0x00ff00ff) // FOGCOL
+
+		frame(G)
+		gs.gs_write(0x00, 4 | 1 << 3) // TRISTRIP, IIP
+		@(static, rodata) gc := [4]u64{0xff0000ff, 0xff00ff00, 0xffff0000, 0xff808080}
+		@(static, rodata) gv := [4][2]u64{{0, 0}, {64, 0}, {0, 64}, {64, 64}}
+		for v, i in gv {
+			gs.gs_write(0x01, gc[i])
+			gs.gs_write(0x05, xy(v[0], v[1]))
+		}
+
+		frame(H)
+		gs.gs_write(0x06, G * 32 | 1 << 14 | 6 << 26 | 6 << 30 | 1 << 35) // TEX0_1: page G, 64x64, DECAL
+		gs.gs_write(0x00, 4 | 1 << 4 | 1 << 8) // TRISTRIP, TME, FST
+		@(static, rodata) uv := [5][2]u64{{8, 4}, {60, 2}, {3, 50}, {40, 30}, {10, 63}}
+		@(static, rodata) sv := [5][2]u64{{0, 0}, {40, 0}, {0, 24}, {48, 20}, {8, 40}}
+		for v, i in sv {
+			gs.gs_write(0x03, uv[i][0] << 4 | (uv[i][1] << 4) << 16) // UV
+			gs.gs_write(0x05, xy(v[0], v[1]))
+			if !(snap && i == 1) {continue}
+			clear(&snap_parts)
+			clear(&snap_saved)
+			gs.snap_regions(proc(b: []u8, _: string, _: ^runtime.Type_Info) {append(&snap_parts, b)})
+			for b in snap_parts {append(&snap_saved, slice.clone(b, context.temp_allocator))}
+			regs, q := gs.state.regs, gs.state.q // core.snap_add's part of the GS
+			gs.gs_write(0x4c, J | 1 << 16)
+			gs.gs_write(0x00, 6)
+			gs.gs_write(0x01, 0xffffffff)
+			gs.gs_write(0x05, xy(1, 1))
+			gs.gs_write(0x05, xy(9, 9))
+			for b, k in snap_parts {copy(b, snap_saved[k])}
+			gs.state.regs, gs.state.q = regs, q
+			for hook in core.snap_hooks {hook.load(0)}
+		}
+
+		gs.gs_write(0x06, G * 32 | 1 << 14 | 6 << 26 | 6 << 30) // TEX0_1: page G, MODULATE
+		gs.gs_write(0x00, 5 | 1 << 3 | 1 << 4) // TRIFAN, IIP, TME, STQ
+		@(static, rodata) fv := [5][2]u64{{48, 48}, {63, 40}, {56, 63}, {36, 60}, {30, 44}}
+		@(static, rodata) fst := [5][3]f32{{0.5, 0.5, 1}, {0.9, 0.2, 2}, {0.6, 0.95, 0.5}, {0.1, 0.8, 1.5}, {0.3, 0.3, 1}}
+		for v, i in fv {
+			gs.gs_write(0x01, gc[i % 4] | f(fst[i][2]) << 32) // RGBAQ
+			gs.gs_write(0x02, f(fst[i][0] * fst[i][2]) | f(fst[i][1] * fst[i][2]) << 32) // ST
+			gs.gs_write(0x05, xy(v[0], v[1]))
+		}
+
+		gs.gs_write(0x00, 2 | 1 << 3 | 1 << 5) // LINESTRIP, IIP, FGE
+		@(static, rodata) lv := [5][2]u64{{2, 60}, {20, 34}, {30, 62}, {50, 8}, {62, 30}}
+		for v, i in lv {
+			gs.gs_write(0x01, gc[(i + 1) % 4])
+			gs.gs_write(0x04, xy(v[0], v[1]) | u64(i * 60) << 56) // XYZF2: fog
+		}
+		return strip_hash(G), strip_hash(H)
+	}
+
+	strip_hash :: proc(p: u32) -> u32 {
+		hash := u32(2166136261)
+		for y in u32(0) ..< 64 {
+			for x in u32(0) ..< 64 {hash = (hash ~ gs.read_raw(0, p * 32, 1, x, y)) * 16777619}
+		}
+		return hash
+	}
 }
 
 @(private = "file")

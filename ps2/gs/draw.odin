@@ -136,6 +136,34 @@ prim_attrs :: proc() -> u64 {
 	return prim
 }
 
+// Stores a queue entry in pieces every reader of the queue loads inside of: x,y,z 16 B,
+// c 16 B, s,t 8 B, q 4 B, u,v 8 B, fog 4 B. A load that lies inside one pending store is
+// forwarded from it at any offset; a load spanning two stores waits for both to retire
+// (about 18 cycles on Zen 4). draw, hw_state and haz load u,v 8 B at +0x2c, which spanned
+// the old 16 B s,t,q,u and 8 B v,fog pieces. The 8 and 4 B pieces are volatile so LLVM
+// does not merge them back into wider stores.
+@(private)
+queue_put :: #force_inline proc "contextless" (e: ^Vertex, xyz: #simd[2]u64, c: #simd[4]f32, st: u64, q: u32, uv: u64, fog: u32) {
+	intrinsics.unaligned_store((^#simd[2]u64)(e), xyz)
+	intrinsics.unaligned_store((^#simd[4]f32)(&e.c), c)
+	intrinsics.volatile_store((^u64)(&e.s), st)
+	intrinsics.volatile_store((^u32)(&e.q), q)
+	intrinsics.volatile_store((^u64)(&e.u), uv)
+	intrinsics.volatile_store((^u32)(&e.fog), fog)
+}
+
+// Copies a queue entry piece by piece, loading each piece at the width queue_put stored it.
+@(private)
+queue_copy :: #force_inline proc "contextless" (d, s: ^Vertex) {
+	xyz := intrinsics.unaligned_load((^#simd[2]u64)(s))
+	c := intrinsics.unaligned_load((^#simd[4]f32)(&s.c))
+	st := intrinsics.volatile_load((^u64)(&s.s))
+	q := intrinsics.volatile_load((^u32)(&s.q))
+	uv := intrinsics.volatile_load((^u64)(&s.u))
+	fog := intrinsics.volatile_load((^u32)(&s.fog))
+	queue_put(d, xyz, c, st, q, uv, fog)
+}
+
 @(private)
 vertex :: proc(xyz: u64, z: f64, kick: bool) #no_bounds_check {
 	prim := prim_attrs()
@@ -146,18 +174,14 @@ vertex :: proc(xyz: u64, z: f64, kick: bool) #no_bounds_check {
 	// cur is read field by field at the widths write stored it (volatile, so
 	// the loads are not merged into wider ones): a whole-struct copy loads
 	// 16 bytes over its narrow stores and stalls. The queue entry is stored
-	// as the 16, 16, 16 and 8 byte pieces the queue's shifts copy it in.
+	// as queue_put's pieces.
 	c := intrinsics.unaligned_load((^#simd[4]f32)(&cur.c))
 	st := intrinsics.volatile_load((^u64)(&cur.s))
 	q := transmute(u32)intrinsics.volatile_load(&cur.q)
-	u := transmute(u32)intrinsics.volatile_load(&cur.u)
-	vf := u64(transmute(u32)intrinsics.volatile_load(&cur.v)) | u64(transmute(u32)intrinsics.volatile_load(&cur.fog)) << 32
+	uv := u64(transmute(u32)intrinsics.volatile_load(&cur.u)) | u64(transmute(u32)intrinsics.volatile_load(&cur.v)) << 32
+	fog := transmute(u32)intrinsics.volatile_load(&cur.fog)
 	if nq >= len(queue) {panic("gs: vertex queue overrun")}
-	e := &queue[nq]
-	intrinsics.unaligned_store((^#simd[2]u64)(e), #simd[2]u64{transmute(u64)[2]f32{x, y}, transmute(u64)z})
-	intrinsics.unaligned_store((^#simd[4]f32)(&e.c), c)
-	intrinsics.unaligned_store((^#simd[4]u32)(&e.s), #simd[4]u32{u32(st), u32(st >> 32), q, u})
-	(^u64)(&e.v)^ = vf
+	queue_put(&queue[nq], #simd[2]u64{transmute(u64)[2]f32{x, y}, transmute(u64)z}, c, st, q, uv, fog)
 	nq += 1
 	kind := prim & 7
 	@(static, rodata) need := [8]int{1, 2, 2, 3, 3, 3, 2, 1}
@@ -165,13 +189,14 @@ vertex :: proc(xyz: u64, z: f64, kick: bool) #no_bounds_check {
 	if kick && kind != 7 {draw(kind, prim)}
 	switch kind {
 	case 2: // line strip
-		queue[0] = queue[1]
+		queue_copy(&queue[0], &queue[1])
 		nq = 1
 	case 4: // triangle strip
-		queue[0], queue[1] = queue[1], queue[2]
+		queue_copy(&queue[0], &queue[1])
+		queue_copy(&queue[1], &queue[2])
 		nq = 2
 	case 5: // triangle fan
-		queue[1] = queue[2]
+		queue_copy(&queue[1], &queue[2])
 		nq = 2
 	case:
 		nq = 0
