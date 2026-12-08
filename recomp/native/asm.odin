@@ -240,6 +240,13 @@ Asm :: struct {
 	kreg:       [4]u32,
 	kregs:      int,
 	near:       int, // the near regions open
+	// x86-64: 1 + the import whose address rdx holds, 0 when none is known.
+	// An import access through rdx loads its slot only when dx names
+	// another import. Whatever else writes rdx sets 0: a call, mul_wide,
+	// mac64, mac64_wrap, div_wide, store_index, merge_at and store_at. So
+	// do bind, as a jump can reach a label with another rdx, and the start
+	// of each function, entry and slow routine (align_code).
+	dx:         int,
 	wa:        Wasm, // wasm32 only
 }
 
@@ -414,6 +421,7 @@ new_label :: proc(a: ^Asm) -> Label {
 
 bind :: proc(a: ^Asm, l: Label) {
 	assert(a.labels[l] == -1, "native: label bound twice")
+	a.dx = 0
 	if a.arch == .Wasm32 {
 		wasm_bind(a, l)
 		return
@@ -519,9 +527,11 @@ func_entry :: proc(a: ^Asm, state: string) -> int {
 	return at
 }
 
-// Functions and slow routines start 16-byte aligned (arm64 needs 4).
+// Functions and slow routines start 16-byte aligned (arm64 needs 4). Each
+// is an entry, which no import address in rdx reaches (Asm.dx).
 @(private = "file")
 align_code :: proc(a: ^Asm) {
+	a.dx = 0
 	for len(a.code) % 16 != 0 {
 		if a.arch == .Arm64 {
 			emit32(a, 0xd503201f) // nop

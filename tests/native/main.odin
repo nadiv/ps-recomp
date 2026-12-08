@@ -38,6 +38,10 @@ funnel: [32]u8
 next: u64
 flags: u8
 seen_ctx: int
+// Two imports for the rdx reuse case, which reads them and stores back
+// what imp_a holds.
+imp_a := [2]u32{0x1111_0a0a, 0x3333_0a0a}
+imp_b := [2]u32{0x2222_0b0b, 0x4444_0b0b}
 
 Kind :: enum u8 {
 	Const, // imm
@@ -952,6 +956,33 @@ build_main :: proc() {
 		check_kept({})
 	}
 
+	// An import access reuses the address an earlier one left in rdx
+	// (x86-64), until a mul_wide, a call or a label a jump reaches: each
+	// load below would read the other import if one of them kept it.
+	native.mov_imm(&a, .A, imp_a[0])
+	native.imp_store(&a, "imp_a", .A)
+	native.imp_load(&a, .B, "imp_a")
+	native.state_store(&a, add({kind = .Const, imm = imp_a[0]}), .B)
+	native.imp_load(&a, .B, "imp_b")
+	native.state_store(&a, add({kind = .Const, imm = imp_b[0]}), .B)
+	native.imp_load(&a, .B, "imp_a", 4)
+	native.state_store(&a, add({kind = .Const, imm = imp_a[1]}), .B)
+	load_vals()
+	native.mul_wide(&a, false, add({kind = .Any}), add({kind = .Any}), .A, .B)
+	native.imp_load(&a, .B, "imp_a")
+	native.state_store(&a, add({kind = .Const, imm = imp_a[0]}), .B)
+	native.imp_load(&a, .B, "imp_b")
+	native.call(&a, "f3", .A, .B, .C) // x86-64 SysV: the third in rdx
+	native.imp_load(&a, .B, "imp_b", 4)
+	native.state_store(&a, add({kind = .Const, imm = imp_b[1]}), .B)
+	native.imp_load(&a, .B, "imp_a")
+	jumped := native.new_label(&a)
+	native.jmp(&a, jumped)
+	native.imp_load(&a, .B, "imp_b") // never runs
+	native.bind(&a, jumped)
+	native.imp_load(&a, .B, "imp_b", 4)
+	native.state_store(&a, add({kind = .Const, imm = imp_b[1]}), .B)
+
 	// A backward jump: B = 3 * (IN0 & 15).
 	native.state_load(&a, .T, IN0)
 	native.alu_imm(&a, .And, .T, 15)
@@ -1151,6 +1182,8 @@ main :: proc() {
 	imports["state"] = p(&state)
 	imports["next"] = p(&next)
 	imports["flags"] = p(&flags)
+	imports["imp_a"] = p(&imp_a)
+	imports["imp_b"] = p(&imp_b)
 	imports["f0"] = p(rawptr(f0))
 	imports["f3"] = p(rawptr(f3))
 	imports["fc"] = p(rawptr(fc))

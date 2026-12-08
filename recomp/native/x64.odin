@@ -326,6 +326,18 @@ x64_not :: proc(a: ^Asm, dst: Reg) {
 	op_rr(a, false, 0xf7, 2, X64_REG[dst])
 }
 
+// RDX = the address in import base, loaded from its slot unless rdx holds
+// it already (Asm.dx).
+@(private = "file")
+x64_dx :: proc(a: ^Asm, base: string) -> u8 {
+	k := imp(a, base)
+	if a.dx != k + 1 {
+		op_imp(a, true, 0x8b, RDX, k) // mov rdx, [slot]
+		a.dx = k + 1
+	}
+	return RDX
+}
+
 // movdqu of the field at off: in the state, or from the address in import
 // base, through r15 when it is the pinned import, else through rdx.
 x64_vec_ldst :: proc(a: ^Asm, v: Vreg, off: u32, store: bool, base := "") {
@@ -340,8 +352,7 @@ x64_vec_ldst :: proc(a: ^Asm, v: Vreg, off: u32, store: bool, base := "") {
 	if base != "" && base == a.pin {
 		reg = R15
 	} else if base != "" {
-		op_imp(a, true, 0x8b, RDX, imp(a, base)) // mov rdx, [slot]
-		reg = RDX
+		reg = x64_dx(a, base)
 	}
 	emit8(a, 0xf3)
 	op_state(a, false, 0x0f7f if store else 0x0f6f, u8(v), off, reg)
@@ -350,6 +361,7 @@ x64_vec_ldst :: proc(a: ^Asm, v: Vreg, off: u32, store: bool, base := "") {
 // Through rdx = buf and xmm0.
 x64_vec_funnel8 :: proc(a: ^Asm, dst, lo, hi: u32, buf: int) {
 	op_imp(a, true, 0x8b, RDX, buf) // mov rdx, [slot]
+	a.dx = buf + 1
 	x64_vec_ldst(a, .V0, lo, false)
 	emit8(a, 0xf3, 0x0f, 0x7f, 0x02) // movdqu [rdx], xmm0
 	x64_vec_ldst(a, .V0, hi, false)
@@ -367,7 +379,7 @@ x64_vec_ldst_at :: proc(a: ^Asm, v: Vreg, base: string, store: bool) {
 		emit8(a, 0xf3, 0x41, 0x0f, 0x7f if store else 0x6f, 0x04 | u8(v) << 3, 0x07) // movdqu [r15 + rax]
 		return
 	}
-	op_imp(a, true, 0x8b, RDX, imp(a, base)) // mov rdx, [slot]
+	x64_dx(a, base)
 	emit8(a, 0xf3, 0x0f, 0x7f if store else 0x6f, 0x04 | u8(v) << 3, 0x02) // movdqu [rdx + rax]
 }
 
@@ -708,8 +720,7 @@ x64_vec_shuf16 :: proc(a: ^Asm, dst, src: Vreg, lanes: [4]u8) {
 x64_vec_splat_load :: proc(a: ^Asm, dst: Vreg, base: string, off: u32) {
 	reg: u8 = R15
 	if base != a.pin {
-		op_imp(a, true, 0x8b, RDX, imp(a, base)) // mov rdx, [slot]
-		reg = RDX
+		reg = x64_dx(a, base)
 	}
 	emit8(a, 0x66)
 	op_state(a, false, 0x0f6e, u8(dst), off, reg) // movd
@@ -726,8 +737,7 @@ x64_imp_ldst :: proc(a: ^Asm, r: Reg, base: string, store: bool, off: u32, w: Wi
 	assert(w == .B16 || w == .B32, "native: import access width")
 	reg: u8 = R15
 	if base != a.pin {
-		op_imp(a, true, 0x8b, RDX, imp(a, base)) // mov rdx, [slot]
-		reg = RDX
+		reg = x64_dx(a, base)
 	}
 	op: u32
 	switch {
@@ -747,8 +757,7 @@ x64_imp_ldst :: proc(a: ^Asm, r: Reg, base: string, store: bool, off: u32, w: Wi
 x64_imp_add_imm :: proc(a: ^Asm, base: string, off: u32, n: i32) {
 	reg: u8 = R15
 	if base != a.pin {
-		op_imp(a, true, 0x8b, RDX, imp(a, base)) // mov rdx, [slot]
-		reg = RDX
+		reg = x64_dx(a, base)
 	}
 	if n >= -128 && n < 128 {
 		op_state(a, false, 0x83, 0, off, reg)
@@ -780,6 +789,7 @@ x64_mul_wide :: proc(a: ^Asm, signed: bool, lo, hi: u32, x, y: Reg) {
 	x, y := x, y
 	if y == .A {x, y = y, x}
 	mov(a, .A, x)
+	a.dx = 0
 	op_rr(a, false, 0xf7, 5 if signed else 4, X64_REG[y]) // edx:eax = eax * y
 	op_state(a, false, 0x89, 0, lo)
 	op_state(a, false, 0x89, RDX, hi)
@@ -787,6 +797,7 @@ x64_mul_wide :: proc(a: ^Asm, signed: bool, lo, hi: u32, x, y: Reg) {
 
 x64_mac64 :: proc(a: ^Asm, op: Mac, x, y: Reg) {
 	op_rr(a, true, 0x63, RCX, X64_REG[x]) // movsxd rcx, x
+	a.dx = 0
 	op_rr(a, true, 0x63, RDX, X64_REG[y]) // movsxd rdx, y
 	op_rr(a, true, 0x0faf, RCX, RDX) // imul rcx, rdx
 	switch op {
@@ -813,6 +824,7 @@ x64_mac64_wrap :: proc(a: ^Asm, n: u32, dst: Reg) {
 	emit8(a, u8(64 - n))
 	op_rr(a, true, 0xc1, 7, RCX) // sar rcx, 64 - n
 	emit8(a, u8(64 - n))
+	a.dx = 0
 	op_rr(a, true, 0x89, 0, RDX) // mov rdx, rax
 	op_rr(a, true, 0x29, RCX, RDX) // sub rdx, rcx
 	op_rr(a, true, 0xc1, 7, RDX) // sar rdx, n
@@ -827,6 +839,7 @@ x64_div_wide :: proc(a: ^Asm, signed: bool, lo, hi: u32, x, y: Reg) {
 		op_rr(a, false, 0x89, d, RCX) // mov ecx, eax
 		d = RCX
 	}
+	a.dx = 0
 	mov(a, .A, x)
 	if signed {
 		emit8(a, 0x99) // cdq
@@ -847,6 +860,7 @@ x64_call :: proc(a: ^Asm, k: int, args: []Reg) {
 	rz := a.round_zero && a.near == 0
 	if rz {x64_mxcsr(a, MXCSR_RN)} // the callee runs as the host does
 	op_imp(a, false, 0xff, 2, k) // call [slot]
+	a.dx = 0
 	if rz {x64_mxcsr(a, MXCSR_RZ)}
 	x64_kreg_load(a)
 }
@@ -977,13 +991,14 @@ x64_store :: proc(a: ^Asm, s: Slow, far, guarded: Label) {
 store_index :: proc(a: ^Asm, mask: u32, far, guarded: Label) {
 	r := a.ram
 	for g in r.guards {
-		op_imp(a, true, 0x8b, RDX, imp(a, g.addr)) // mov rdx, [slot]
+		x64_dx(a, g.addr)
 		emit8(a, 0xf6, 0x02, g.mask) // test byte [rdx], mask
 		jump(a, 0x5, guarded) // jnz
 	}
 	br_outside(a, far)
 	op_rr(a, false, 0x89, X64_REG[.A], RCX) // mov ecx, A
 	op_imm(a, 4, RCX, mask) // and
+	a.dx = 0
 	op_rr(a, false, 0x89, RCX, RDX) // mov edx, ecx
 	op_rr(a, false, 0xc1, 5, RDX) // shr edx, page_shift
 	emit8(a, u8(r.page_shift))
@@ -1024,6 +1039,7 @@ merge_at :: proc(a: ^Asm, s: Slow) {
 		op_imm(a, 0, ra, 56 if wide else 24) // add
 	}
 	emit8(a, 0x48, 0x91) // xchg rax, rcx
+	a.dx = 0
 	op_ram(a, 0x8b, RDX, ra, wide) // mov rdx, [r15 + rax]
 	op_state(a, true, 0x8b, rb, s.off) // mov r10, [rbx + off]
 	src, dst := u8(RDX), rb
@@ -1068,6 +1084,7 @@ store_at :: proc(a: ^Asm, s: Slow) {
 		if s.w == .B16 {emit8(a, 0x66)}
 		op_ram(a, 0x88 if s.w == .B8 else 0x89, src, RCX)
 	case .B64:
+		a.dx = 0
 		if s.zero {
 			op_rr(a, false, 0x31, RDX, RDX) // xor edx, edx
 		} else {
@@ -1114,6 +1131,7 @@ x64_call_label :: proc(a: ^Asm, l: Label) {
 	emit8(a, 0xe8)
 	append(&a.jumps, Fixup{at = len(a.code), target = int(l), kind = .Rel32})
 	emit32(a, 0)
+	a.dx = 0
 	if rz {x64_mxcsr(a, MXCSR_RZ)}
 	x64_kreg_load(a)
 }
