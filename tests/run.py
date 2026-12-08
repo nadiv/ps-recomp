@@ -215,9 +215,16 @@ def save_times(jobs):
 			f.write(f"{s:.1f}\t{label}\n")
 
 
+def cpus():
+	"""The CPUs this process may run on; all of them where the OS cannot say (macOS, Windows)."""
+	if hasattr(os, "sched_getaffinity"):
+		return len(os.sched_getaffinity(0))
+	return os.cpu_count() or 1
+
+
 def main():
 	ap = argparse.ArgumentParser(description="Run docs/testing.md's suite in parallel.")
-	ap.add_argument("-j", type=int, default=max(1, len(os.sched_getaffinity(0)) // 2), help="jobs at once")
+	ap.add_argument("-j", type=int, default=max(1, cpus() // 2), help="jobs at once")
 	ap.add_argument("--since", help="only jobs a change since this git ref can touch")
 	ap.add_argument("--only", action="append", default=[], help="only jobs whose line holds this text (repeatable)")
 	ap.add_argument("--list", action="store_true", help="print the jobs chosen and run none")
