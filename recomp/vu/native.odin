@@ -1594,6 +1594,13 @@ micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool, 
 	}
 }
 
+// The constants a span reads most, held in registers where the target has
+// them to spare (native.func_begin's consts): clamp's, in Jak's hottest VU
+// spans about 2 in 3 of their 16-byte loads from the state, and those spans
+// make one call for each 7 to 67 such loads, so every span holds them.
+@(private = "file", rodata)
+SPAN_CONSTS := [4]u32{VU_MAX, VU_SIGN, VU_NORM, VU_ABS}
+
 // Whether a span of pairs (those ext marks) runs in round toward zero
 // (native.func_begin's round_zero): on x86-64 only, where its adds and
 // multiplies are then addps and mulps of the cut operands (ps2_add,
@@ -1673,7 +1680,7 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	fix, fixed := fix_branches(pairs, ext, target, delayed, k == nil)
 	_, enter := delay_pairs(pairs, ext, fixed)
 	fell := false // the previous pair falls through
-	at := native.func_begin(a, K, round_zero_span(a.arch, pairs, ext))
+	at := native.func_begin(a, K, round_zero_span(a.arch, pairs, ext), SPAN_CONSTS[:])
 	labels := make(map[u32]native.Label, context.temp_allocator)
 	pcs := make([dynamic]u32, context.temp_allocator)
 	for i in 0 ..< len(pairs) {

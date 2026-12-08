@@ -233,6 +233,12 @@ Asm :: struct {
 	// back at each exit, around each call out of the function, and inside
 	// each near region (near_begin).
 	round_zero: bool,
+	// x86-64 SysV: the state fields at these offsets (kregs of them), which
+	// nothing stores while the function runs, held in vector registers no
+	// Vreg names (func_begin's consts): loaded at each entry and after each
+	// call, and a vec_load of one is a register copy.
+	kreg:       [4]u32,
+	kregs:      int,
 	near:       int, // the near regions open
 	wa:        Wasm, // wasm32 only
 }
@@ -444,10 +450,24 @@ get32 :: proc(a: ^Asm, at: int) -> u32 {
 // import state uses that register too, rather than reading the slot.
 // With round_zero (x86-64 only), the function's float code runs with MXCSR
 // at MXCSR_RZ, but for its near regions and its calls out (Asm.round_zero).
-func_begin :: proc(a: ^Asm, state: string, round_zero := false) -> int {
+//
+// consts: at most four state fields (offsets, each a multiple of 16) the
+// function reads often and nothing stores while it runs. x86-64 SysV holds
+// them in registers (Asm.kreg); elsewhere they are plain fields: Win64's
+// spare vector registers are callee-saved, and the others have no spare.
+func_begin :: proc(a: ^Asm, state: string, round_zero := false, consts: []u32 = nil) -> int {
 	assert(!round_zero || a.arch == .X64_SysV || a.arch == .X64_Win, "native: round_zero off x86-64")
+	assert(len(consts) <= len(a.kreg), "native: too many consts")
 	if a.arch == .Wasm32 {return wasm_func_begin(a, state)}
 	a.round_zero = round_zero
+	a.kregs = 0
+	if a.arch == .X64_SysV {
+		for off, n in consts {
+			assert(off % 16 == 0, "native: const offset")
+			a.kreg[n] = off
+		}
+		a.kregs = len(consts)
+	}
 	align_code(a)
 	at := len(a.code)
 	a.epilogue = new_label(a)
@@ -566,6 +586,7 @@ func_end :: proc(a: ^Asm, left := "") {
 	clear(&a.cold)
 	assert(a.near == 0, "native: a near region left open")
 	a.round_zero = false
+	a.kregs = 0
 }
 
 // From near_begin to its near_end, a round_zero function's float code

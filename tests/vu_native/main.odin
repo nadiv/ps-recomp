@@ -30,6 +30,7 @@ package main
 import "base:intrinsics"
 import "core:fmt"
 import "core:math/rand"
+import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "ps:core"
@@ -1057,5 +1058,31 @@ wait_check :: proc() {
 	wait_calls += 1
 	if !host_round_nearest() {wait_fails += 1}
 }
-wait0 :: proc(s: u32) {wait_check(); vu.vu0_wait(s)}
-wait1 :: proc(s: u32) {wait_check(); vu.vu1_wait(s)}
+wait0 :: proc(s: u32) {wait_check(); vu.vu0_wait(s); clobber()}
+wait1 :: proc(s: u32) {wait_check(); vu.vu1_wait(s); clobber()}
+
+// x86-64 SysV: every vector register is caller-saved, so a call out of a
+// span may change the ones holding its constants (recomp/native Asm.kreg),
+// which the span must load again after it. vu.wait and vu1.wait set
+// xmm12-15 to all ones (pcmpeqd) before they return, from code mapped
+// once (clobber_code); Win64 keeps them across a call, arm64 has none.
+CLOBBER := [?]u8 {
+	0x66, 0x45, 0x0f, 0x76, 0xe4, // pcmpeqd xmm12, xmm12
+	0x66, 0x45, 0x0f, 0x76, 0xed, // pcmpeqd xmm13, xmm13
+	0x66, 0x45, 0x0f, 0x76, 0xf6, // pcmpeqd xmm14, xmm14
+	0x66, 0x45, 0x0f, 0x76, 0xff, // pcmpeqd xmm15, xmm15
+	0xc3, // ret
+}
+clobber_code: proc "c" ()
+clobber :: proc() {
+	when ODIN_ARCH == .amd64 && ODIN_OS != .Windows {
+		if clobber_code == nil {
+			page, err := virtual.reserve_and_commit(4096)
+			assert(err == nil, "vu_native: clobber page")
+			copy(page, CLOBBER[:])
+			assert(virtual.protect(raw_data(page), 4096, {.Read, .Execute}), "vu_native: clobber page protect")
+			clobber_code = transmute(proc "c" ())raw_data(page)
+		}
+		clobber_code()
+	}
+}

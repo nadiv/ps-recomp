@@ -37,6 +37,9 @@ RBP :: 5
 R12 :: 12
 @(private = "file")
 R15 :: 15
+// Asm.kreg[n] is in xmm(XMM_K + n).
+@(private = "file")
+XMM_K :: 12
 
 @(private = "file", rodata)
 SYSV_ARGS := [4]u8{7, 6, 2, 1} // rdi rsi rdx rcx
@@ -160,6 +163,18 @@ x64_prologue :: proc(a: ^Asm, state: int) {
 		// (ud2) at an entry that finds the host's MXCSR is not it.
 		when ODIN_DEBUG {x64_mxcsr_check(a)}
 		x64_mxcsr(a, MXCSR_RZ)
+	}
+	x64_kreg_load(a)
+}
+
+// The registers of Asm.kreg from the state: at each entry, and after each
+// call, which may change them (SysV's vector registers are all
+// caller-saved).
+@(private = "file")
+x64_kreg_load :: proc(a: ^Asm) {
+	for n in 0 ..< a.kregs {
+		emit8(a, 0xf3)
+		op_state(a, false, 0x0f6f, XMM_K + u8(n), a.kreg[n]) // movdqu
 	}
 }
 
@@ -315,6 +330,13 @@ x64_not :: proc(a: ^Asm, dst: Reg) {
 // base, through r15 when it is the pinned import, else through rdx.
 x64_vec_ldst :: proc(a: ^Asm, v: Vreg, off: u32, store: bool, base := "") {
 	reg: u8 = RBX
+	for n in 0 ..< a.kregs {
+		if base != "" || a.kreg[n] != off {continue}
+		assert(!store, "native: a store to a field held in a register")
+		emit8(a, 0x66)
+		op_rr(a, false, 0x0f6f, u8(v), XMM_K + u8(n)) // movdqa v, xmm
+		return
+	}
 	if base != "" && base == a.pin {
 		reg = R15
 	} else if base != "" {
@@ -826,6 +848,7 @@ x64_call :: proc(a: ^Asm, k: int, args: []Reg) {
 	if rz {x64_mxcsr(a, MXCSR_RN)} // the callee runs as the host does
 	op_imp(a, false, 0xff, 2, k) // call [slot]
 	if rz {x64_mxcsr(a, MXCSR_RZ)}
+	x64_kreg_load(a)
 }
 
 // MXCSR = v, with no register free: push imm32; ldmxcsr [rsp]; lea rsp,
@@ -1092,6 +1115,7 @@ x64_call_label :: proc(a: ^Asm, l: Label) {
 	append(&a.jumps, Fixup{at = len(a.code), target = int(l), kind = .Rel32})
 	emit32(a, 0)
 	if rz {x64_mxcsr(a, MXCSR_RZ)}
+	x64_kreg_load(a)
 }
 
 x64_return :: proc(a: ^Asm) {
