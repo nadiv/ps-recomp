@@ -722,9 +722,9 @@ RZ_MIX := []u32 {
 }
 
 // round_zero_span's ratio, either side of 5 to 1: RZ_EDGE has 12 add and
-// mul ops to two near ops (ESADD, ITOF), 6 to 1, and runs in round toward
-// zero; RZ_UNDER has 8 to the same two, 4 to 1, and stays at round to
-// nearest (tests/vu_native round_zero_spans).
+// mul ops to two near ops (two ESADDs; ITOF is not one), 6 to 1, and runs
+// in round toward zero; RZ_UNDER has 8 to the same two, 4 to 1, and stays
+// at round to nearest (tests/vu_native round_zero_spans).
 RZ_EDGE := []u32 {
 	lower_sp(ESADD, XYZ, 0, 4), upper(ADD, 16, 3, 1),
 	NOP_L, upper(MUL, 17, 16, 2),
@@ -732,7 +732,7 @@ RZ_EDGE := []u32 {
 	NOP_L, upper(SUB, 19, 18, 1),
 	NOP_L, upper(MUL, 20, 19, 17),
 	NOP_L, upper(ADDx, 21, 20, 18),
-	NOP_L, upper_sp(ITOF0, 15, 10, 11),
+	lower_sp(ESADD, XYZ, 0, 5), upper_sp(ITOF0, 15, 10, 11),
 	NOP_L, upper(MSUB, 22, 21, 10),
 	NOP_L, upper(ADD, 23, 22, 4),
 	NOP_L, upper(MUL, 24, 23, 22),
@@ -746,7 +746,7 @@ RZ_UNDER := []u32 {
 	NOP_L, upper(MUL, 17, 16, 2),
 	NOP_L, upper(MADD, 18, 17, 3),
 	NOP_L, upper(SUB, 19, 18, 1),
-	NOP_L, upper_sp(ITOF0, 15, 10, 11),
+	lower_sp(ESADD, XYZ, 0, 5), upper_sp(ITOF0, 15, 10, 11),
 	NOP_L, upper(MSUB, 22, 19, 10),
 	NOP_L, upper(ADD, 23, 22, 4),
 	NOP_L, upper(MUL, 24, 23, 22),

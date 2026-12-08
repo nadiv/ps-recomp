@@ -23,7 +23,7 @@
 // On x86-64 the host rounds to nearest after each run, and in each call
 // the RZ_MIX program makes out to vu.wait or vu1.wait (wait_check). DIV,
 // SQRT and RSQRT round in a round_zero function as the interpreter does
-// (test_div_rn).
+// (test_div_rn), and so does ITOF (test_itof_rz).
 // The seed is fixed, so a run is reproducible.
 //
 //   odin run tests/vu_native -collection:ps=.
@@ -234,6 +234,7 @@ main :: proc() {
 	}
 
 	rz_fails += test_div_rn(arch)
+	rz_fails += test_itof_rz(arch)
 	rz_fails += test_macc_guard(arch)
 
 	// A VU1 program with no status read, registered alone, so compiled VU1
@@ -1127,6 +1128,117 @@ test_div_rn :: proc(arch: native.Arch) -> (fails: int) {
 		fails += 1
 	}
 	return fails + op_fails[0] + op_fails[1] + op_fails[2]
+}
+
+// ITOF0, ITOF4, ITOF12 and ITOF15 in a round_zero function (recomp/vu op:
+// only a lane outside -2^24 ..< 2^24 converts in round to nearest) leave
+// the interpreter's vf3 bit for bit: each beside an ADD, alone in a VU1
+// program, from vf1 with every lane at each edge value (2^24 - 1, 2^24,
+// 2^24 + 1, their negatives, the i32 extremes, 0, 2^25 - 1 and 2^25 + 1,
+// and an odd value above 2^30), each edge value in one lane among small
+// ones, and ITOF_RZ_CASES random vectors, each lane in range or any i32 by
+// a coin. On x86-64 each program must set round toward zero. The failures.
+ITOF_RZ_CASES :: 200_000
+@(private = "file")
+test_itof_rz :: proc(arch: native.Arch) -> (fails: int) {
+	P :: vu_programs
+	progs: [4][]u32
+	a := r5900.native_asm(arch)
+	spans: [4]native.Blob_Span
+	status: [4]u32
+	for bc in 0 ..< 4 {
+		progs[bc] = make([]u32, 6)
+		copy(progs[bc], []u32{P.NOP_L, P.upper_sp(P.ITOF0 + u32(bc), 15, 3, 1), P.NOP_L, P.upper(P.ADD, 4, 2, 2) | P.E_BIT, P.NOP_L, P.NOP_U})
+		status[bc] = P.status_kept(progs[bc], .VU1)
+		slow: map[string]int
+		ranges := make([]native.Blob_Range, 1)
+		ranges[0] = {0, progs[bc]}
+		spans[bc] = {.Vu1, 0, u32(rvu.native_program(&a, progs[bc], nil, nil, .VU1, status[bc], &slow)), ranges}
+		if len(slow) != 0 {
+			fmt.eprintfln("FAIL vu_native ITOF_RZ: bc %d calls the interpreter for %v", bc, slow)
+			fails += 1
+		}
+	}
+	code, err := core.native_load(native.make_blob(&a, nil, {}, spans[:]), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("FAIL vu_native ITOF_RZ: native_load:", err)
+		return fails + 1
+	}
+	when ODIN_ARCH == .amd64 {
+		bytes := ([^]u8)(rawptr(code.base))[:code.size]
+		set := RZ_SET
+		for s, k in code.spans {
+			end := k + 1 < len(code.spans) ? int(code.spans[k + 1].off) : code.size
+			has := false
+			for i in int(s.off) ..= end - len(set) {
+				if slice.equal(bytes[i:][:len(set)], set[:]) {has = true; break}
+			}
+			if !has {
+				fmt.eprintfln("FAIL vu_native ITOF_RZ: bc %d's program does not set round toward zero", k)
+				fails += 1
+			}
+		}
+	}
+
+	v := &vu.vu1
+	saved := v^
+	saved_micro := slice.clone(v.micro[:])
+	defer {
+		copy(v.micro[:], saved_micro)
+		delete(saved_micro)
+		v^ = saved
+		vu.vu1_micro_touch()
+	}
+	mem := ([^]u32)(raw_data(v.mem))[:len(v.mem) / 4]
+	mem_init := make([]u32, len(mem))
+	defer delete(mem_init)
+	init: vu.Vu = v^
+	random_state(&init, mem_init)
+	copy(mem, mem_init)
+	runs, bc_fails := 0, [4]int{}
+	// One case: lanes x of vf1.
+	check :: proc(bc: int, x: [4]i32, code: core.Native_Code, init: ^vu.Vu, status: [4]u32, bc_fails: ^[4]int, runs: ^int) {
+		v := &vu.vu1
+		nr := &vu.native_run[1]
+		start := init^
+		start.vf[1].i = x
+		v^ = start
+		vu.vu1_start(0)
+		want := v^
+		v^ = start
+		nr.pc, nr.budget = 0, BUDGET
+		run := cast(proc())rawptr(code.base + uintptr(code.spans[bc].off))
+		run()
+		drain(v, u32(nr.pc))
+		runs^ += 1
+		if u32(nr.pc) == want.tpc | END_BIT && same_regs(v, &want, status[bc]) && v.cycle == want.cycle {return}
+		bc_fails[bc] += 1
+		if bc_fails[bc] <= 5 {
+			fmt.eprintfln("FAIL vu_native ITOF_RZ bc %d, vf1 %v: vf3 %08x, want %08x", bc, x, v.vf[3].u, want.vf[3].u)
+		}
+	}
+	EDGE := [?]i32{1 << 24 - 1, 1 << 24, 1 << 24 + 1, -(1 << 24) + 1, -(1 << 24), -(1 << 24) - 1, min(i32), max(i32), 0, 1 << 25 - 1, 1 << 25 + 1, 0x4000_0001}
+	for bc in 0 ..< 4 {
+		for &b in v.micro {b = 0}
+		copy(([^]u32)(&v.micro[0])[:len(progs[bc])], progs[bc])
+		vu.vu1_micro_touch()
+		small :: proc() -> i32 {return i32(rand.uint32() % (1 << 25)) - 1 << 24}
+		for e in EDGE {
+			check(bc, {e, e, e, e}, code, &init, status, &bc_fails, &runs)
+			for l in 0 ..< 4 {
+				x := [4]i32{small(), small(), small(), small()}
+				x[l] = e
+				check(bc, x, code, &init, status, &bc_fails, &runs)
+			}
+		}
+		for _ in 0 ..< ITOF_RZ_CASES {
+			x: [4]i32
+			for &l in x {l = rand.uint32() & 1 == 0 ? small() : i32(rand.uint32())}
+			check(bc, x, code, &init, status, &bc_fails, &runs)
+		}
+	}
+	fmt.printfln("vu_native ITOF_RZ: %d runs, failing ITOF0 %d, ITOF4 %d, ITOF12 %d, ITOF15 %d", runs, bc_fails[0], bc_fails[1], bc_fails[2], bc_fails[3])
+	return fails + bc_fails[0] + bc_fails[1] + bc_fails[2] + bc_fails[3]
 }
 
 // ldmxcsr of round toward zero (recomp/native x64_mxcsr MXCSR_RZ): push

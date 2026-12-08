@@ -101,6 +101,8 @@ VU_ITOF, VU_FTOI, VU_BIG :: 336, 384, 432 // ITOF and FTOI rows for bc 1-3
 VU_NORM :: 448
 @(private = "file")
 VU_23, VU_ONE, VU_MASK29, VU_ABS64, VU_TINY64 :: 464, 480, 496, 512, 528
+@(private = "file")
+VU_ITOF_BIAS, VU_ITOF_EDGE :: 544, 560 // ITOF's lane range test in a round_zero function
 
 // The offsets of vi and the other registers from vf in vu.Vu, which
 // ps2/native.odin asserts: they are reached through import vf, which a
@@ -814,13 +816,31 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 		// NaN or denormal.
 		if ft == 0 {return true}
 		native.vec_load(a, .V1, 16 * fs, vf)
-		native.near_begin(a) // the conversion rounds to nearest
-		native.vec_op(a, .Itof, .V0, .V1)
+		if round_zero(a) {
+			// The conversion rounds to nearest, but cvtdq2ps is exact in any
+			// rounding for a lane in -2^24 ..= 2^24: only a dest lane outside
+			// -2^24 ..< 2^24 takes the near path. i + 0x81000000 is i + 2^24
+			// with its top bit flipped, so as signed it is above 0x81ffffff
+			// just where i + 2^24, unsigned, is 2^25 or more.
+			native.vec_load(a, .V2, VU_ITOF_BIAS, K)
+			native.vec_op(a, .Add32, .V2, .V1)
+			native.vec_load(a, .V3, VU_ITOF_EDGE, K)
+			native.vec_op(a, .Gt32, .V2, .V3)
+			native.vec_signs(a, .C, .V2)
+			native.alu_imm(a, .And, .C, dest)
+			far, done := native.out_of_line(a, itof_near)
+			native.br_zero(a, .C, far, nonzero = true)
+			native.vec_op(a, .Itof, .V0, .V1)
+			native.bind(a, done)
+		} else {
+			native.vec_op(a, .Itof, .V0, .V1) // rounds to nearest here
+		}
+		// Exact in any rounding: an integer f32 times a power of two no
+		// smaller than 2^-15 is a normal f32 or zero.
 		if bc != 0 {
 			native.vec_load(a, .V1, VU_ITOF + 16 * (bc - 1), K)
 			native.vec_op(a, .Fmul, .V0, .V1)
 		}
-		native.near_end(a)
 		put(a, 16 * ft, vf, dest)
 		wrote(known, ft, dest, true)
 		return true
@@ -1104,6 +1124,15 @@ product :: proc(a: ^native.Asm, dest: u32) {
 	far, done := native.out_of_line(a, product_near)
 	native.br_zero(a, .C, far, nonzero = true)
 	native.bind(a, done)
+}
+
+// ITOF's rare path in a round_zero function: V0 = the i32 lanes of V1 as
+// f32, rounded to nearest.
+@(private = "file")
+itof_near :: proc(a: ^native.Asm) {
+	native.near_begin(a)
+	native.vec_op(a, .Itof, .V0, .V1)
+	native.near_end(a)
 }
 
 // product's rare path: V0 = V2 * V1 again, as ps2_mul in round to nearest.
@@ -1639,13 +1668,14 @@ SPAN_CONSTS := [4]u32{VU_MAX, VU_SIGN, VU_NORM, VU_ABS}
 // (native.func_begin's round_zero): on x86-64 only, where its adds and
 // multiplies are then addps and mulps of the cut operands (ps2_add,
 // ps2_mul), when they outnumber the ops that need the host's rounding
-// back, each an MXCSR load either side (near_begin: the EFU, ITOF;
-// XGKICK's call), 5 to 1. DIV, SQRT and RSQRT round by integer ops there
-// (float_div_rn), with no MXCSR load. Since an RZ add or mul dropped its
-// result clamp and takes a 4-op operand clamp, the break-even sits below
-// the 8 to 1 it once was: in Jak, its VU1 spans 56, 169 and 57, at 6.9,
-// 5.8 and 7.6 to 1 and nearly every near op alone, ran about 0.7 ms a
-// frame faster forced to RZ.
+// back, each an MXCSR load either side (near_begin: the EFU; XGKICK's
+// call), 5 to 1. ITOF is not one: it loads MXCSR only for a dest lane
+// outside -2^24 ..< 2^24 (op), about 1 lane in 50 in Jak and SO3. DIV,
+// SQRT and RSQRT round by integer ops there (float_div_rn), with no MXCSR
+// load. Since an RZ add or mul dropped its result clamp and takes a 4-op
+// operand clamp, the break-even sits below the 8 to 1 it once was: in Jak,
+// its VU1 spans 56, 169 and 57, at 6.9, 5.8 and 7.6 to 1 and nearly every
+// near op alone, ran about 0.7 ms a frame faster forced to RZ.
 @(private = "file")
 round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 	if arch != .X64_SysV && arch != .X64_Win {return false}
@@ -1657,7 +1687,6 @@ round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 		if fn < 0x30 || (fn >= 0x3c && key < 0x30) {
 			switch key {
 			case 0x00 ..= 0x0f, 0x18 ..= 0x1c, 0x1e, 0x20 ..= 0x2a, 0x2c ..= 0x2e: add_mul += 1 // ADD SUB MADD MSUB MUL OPMULA OPMSUB, all forms
-			case 0x10 ..= 0x13: if fn >= 0x3c {near += 1} // ITOF
 			}
 		}
 		if p.ibit || p.lw >> 25 != 0x40 || p.lw & 63 < 0x3c {continue}
