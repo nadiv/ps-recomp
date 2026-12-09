@@ -65,6 +65,13 @@
 // the scissor leaves empty (in place: they draw nothing), and sprites
 // whose left and top edges lie half a pixel into the region's first pixel
 // (copied: at scale > 1 a sample point there lies in pixel 0).
+// Five draw depth-tested sprites, which the GPU GS tests before the
+// interlock too (ZPRE) only while no depth word can have gone down since
+// the last barrier: ALWAYS sprites lowering the depth between GEQUAL ones,
+// a frame drawn over the depth pages between them, PSMZ24 and PSMZ16 on the
+// same pages, PSMZ32 raising words whose low 24 bits a PSMZ24 test reads,
+// and GEQUAL and GREATER sprites alone (tested before the interlock), each
+// with the count of primitives drawn so checked.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -126,6 +133,11 @@ CASES := [?]Case {
 	{"upload read", upload_read},
 	{"upload apart", upload_apart},
 	{"upload z read", upload_z_read},
+	{"zpre always", zpre_always},
+	{"zpre frame", zpre_frame},
+	{"zpre z16", zpre_z16},
+	{"zpre z32", zpre_z32},
+	{"zpre rising", zpre_rising},
 	{"earlier draw", earlier_draw},
 	{"earlier draw repeat", earlier_repeat},
 	{"untouched", untouched},
@@ -959,6 +971,122 @@ upload_z_read :: proc() {
 	}
 }
 
+// The zpre cases: a frame at page 64 and a depth buffer at page 0, each
+// ZPRE_PAIRS times two sprites over all of it, in one pass but where a
+// split is named. Each pair's depths lie below the pair before's, so a
+// test that read a word as it stood before an earlier sprite wrote it
+// would fail where the GS passes.
+@(private = "file")
+ZPRE_PAIRS :: 64
+
+@(private = "file")
+ZTE_ALWAYS :: 1 << 16 | 1 << 17
+
+@(private = "file")
+ZTE_GEQ :: 1 << 16 | 2 << 17
+
+@(private = "file")
+ZTE_GREATER :: 1 << 16 | 3 << 17
+
+// An untextured sprite over the frame, (0, 0) to (W, H), at depth z.
+@(private = "file")
+zsprite :: proc(z, rgba: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, rgba)
+	gs.gs_write(0x05, z << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x05, W << 4 | (H << 4) << 16 | z << 32) // XYZ2 (W, H)
+}
+
+// Per pair an ALWAYS sprite lowers every depth, then a GEQUAL sprite just
+// above it must pass everywhere: no primitive tests before the interlock.
+@(private = "file")
+zpre_always :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 400)
+	setup(64 | 4 << 16, 0, ZTE_ALWAYS, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x47, ZTE_ALWAYS) // TEST_1
+		zsprite(0x10000 - k * 0x100, 0x80102030 + k)
+		gs.gs_write(0x47, ZTE_GEQ)
+		zsprite(0x10000 - k * 0x100 + 8, 0x80302010 + k)
+	}
+}
+
+// Per pair a sprite drawn as a PSMCT32 frame over the depth pages lowers
+// every depth, then a GEQUAL sprite above it must pass everywhere. The
+// frame's layout differs from the depth's, so each change splits the pass
+// and the GEQUAL sprites test before the interlock.
+@(private = "file")
+zpre_frame :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 401)
+	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x4c, 0 | 4 << 16) // FRAME_1: the depth pages
+		gs.gs_write(0x4e, ZMSK) // ZBUF_1
+		gs.gs_write(0x47, ZTE_ALWAYS)
+		zsprite(0, 0x100 + k)
+		gs.gs_write(0x4c, 64 | 4 << 16)
+		gs.gs_write(0x4e, 0)
+		gs.gs_write(0x47, ZTE_GEQ)
+		zsprite(0x10000 - k * 0x100, 0x80302010 + k)
+	}
+}
+
+// Per pair a PSMZ24 GEQUAL sprite, then a PSMZ16 one on the same pages,
+// reading halves of words the first wrote: the layouts differ, so each
+// change splits the pass and both test before the interlock.
+@(private = "file")
+zpre_z16 :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 402)
+	setup(64 | 4 << 16, 1 << 24, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x4e, 1 << 24) // ZBUF_1: PSMZ24
+		zsprite(0x800000 - k * 0x1000, 0x80102030 + k)
+		gs.gs_write(0x4e, 2 << 24) // PSMZ16
+		zsprite(0x8000 - k * 0x100, 0x80302010 + k)
+	}
+}
+
+// Per pair a PSMZ32 GEQUAL sprite raises every word's top byte and lowers
+// its low 24 bits, then a PSMZ24 GEQUAL sprite above those bits must pass
+// everywhere. PSMZ24 shares PSMZ32's layout, so nothing splits the pass:
+// only the PSMZ32 sprites test before the interlock.
+@(private = "file")
+zpre_z32 :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 403)
+	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x4e, 0) // ZBUF_1: PSMZ32
+		zsprite((0xc0 + k) << 24 | 0x10, 0x80102030 + k)
+		gs.gs_write(0x4e, 1 << 24) // PSMZ24
+		zsprite(0x800000 - k * 0x100, 0x80302010 + k)
+	}
+}
+
+// GEQUAL and GREATER sprites in turn, each pair's depths above the last,
+// some failing against the uploaded depths: every one tests before the
+// interlock.
+@(private = "file")
+zpre_rising :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 404)
+	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x47, ZTE_GEQ) // TEST_1
+		zsprite(k << 26, 0x80102030 + k)
+		gs.gs_write(0x47, ZTE_GREATER)
+		zsprite(k << 26 | 0x2000000, 0x80302010 + k)
+	}
+}
+
+// A zpre case draws want primitives with ZPRE.
+@(private = "file")
+zpre_count :: proc(scale: u32, name: string, draw: proc(), want: u64) {
+	n0 := gs.probe_hw_zpre()
+	draw()
+	if n := gs.probe_hw_zpre() - n0; n != want {
+		fail("FAIL gs_hw scale %d, %s: %d primitives tested before the interlock, want %d", scale, name, n, want)
+	}
+}
+
 // A sprite over the frame, (0, 0) to (W, H), sampling texels (0, 0) to (W, H).
 @(private = "file")
 upload_sample :: proc() {
@@ -1326,6 +1454,11 @@ child :: proc(scale: u32) -> ! {
 	screen_overflow(scale)
 	dec_fresh(scale)
 	snap_pages(scale)
+	zpre_count(scale, "zpre always", zpre_always, 0)
+	zpre_count(scale, "zpre frame", zpre_frame, ZPRE_PAIRS)
+	zpre_count(scale, "zpre z16", zpre_z16, 2 * ZPRE_PAIRS)
+	zpre_count(scale, "zpre z32", zpre_z32, ZPRE_PAIRS)
+	zpre_count(scale, "zpre rising", zpre_rising, 2 * ZPRE_PAIRS)
 	own_vs_snap(scale, "own pixel", own_pixel)
 	own_vs_snap(scale, "own pixel t4hh", own_t4hh)
 	own_vs_snap(scale, "own pixel t8h", own_t8h)

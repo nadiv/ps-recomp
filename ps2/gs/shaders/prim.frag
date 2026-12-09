@@ -211,7 +211,9 @@ void main() {
 	uvec2 hp = uvec2(gl_FragCoord.xy);
 	LB = ((hp.y % sc) * sc + hp.x % sc) * VRAM_WORDS;
 	uint px = hp.x / sc, py = hp.y / sc;
-	uint key = i_state & 0x7fffffffu;
+	uint key = i_state & 0x3fffffffu;
+	// The largest float below 2^32, so the conversion stays in range.
+	uint z = (i_state & 0x80000000u) != 0u ? i_zi : uint(clamp(i_z, 0.0, 4294967040.0));
 	uint fl;
 	bool alive, write_fb, write_z, write_alpha;
 	ivec4 src;
@@ -233,6 +235,16 @@ void main() {
 #endif
 		fl = S.flags;
 		alive = px >= S.sx0 && px <= S.sx1 && py >= S.sy0 && py <= S.sy1;
+		// ZPRE (../gpu.odin hw_draw): the depth word can only have gone up
+		// since any write this read can miss, so a GEQUAL or GREATER test
+		// failing here fails inside the interlock too, ahead of the texel
+		// fetch. The test runs again there.
+		if (alive && (i_state & 0x40000000u) != 0u) {
+			uint zmax = S.zpsm == PSMZ24 ? 0xffffffu : (S.zpsm == PSMZ16 || S.zpsm == PSMZ16S) ? 0xffffu : 0xffffffffu;
+			uint zz = min(z, zmax);
+			uint dz = read_raw(S.zpsm, S.zbp, S.fbw, px, py);
+			if ((S.ztst == 2u && zz < dz) || (S.ztst == 3u && zz <= dz)) alive = false;
+		}
 
 		// Bias for float interpolation error; see pixel() in draw.odin.
 		src = ivec4(i_col + 1.0 / 256.0);
@@ -262,9 +274,7 @@ void main() {
 	}
 	S = pc.states.s[key];
 	fl = S.flags;
-
-	// The largest float below 2^32, so the conversion stays in range.
-	uint z = (i_state & 0x80000000u) != 0u ? i_zi : uint(clamp(i_z, 0.0, 4294967040.0));
+	if (!alive && (i_state & 0x40000000u) != 0u) discard;
 
 	beginInvocationInterlockARB();
 	// The texture is the frame, each pixel sampling its own position (see

@@ -66,6 +66,8 @@ UP_CAP :: 1 << 22 // transfer words per slot (16 MiB)
 @(private)
 CONST_Z :: 0x8000_0000 // Hw_Vert.state: z is the same at every vertex
 @(private)
+ZPRE :: 0x4000_0000 // Hw_Vert.state: the depth test may run before the interlock (hw_draw)
+@(private)
 DEC_WORDS :: 1 << 24 // decoded texture words, all layers (64 MiB)
 @(private)
 DEC_FIRST :: 16 // offset 0 means no decoded texture
@@ -310,6 +312,16 @@ hw: struct {
 	// them (ZTE with ZMSK): in no other set, which an upload ahead of the
 	// open pass must miss as it misses tex_read.
 	z_read:              Page_Set,
+	// The pages a depth value may have gone down on since the last barrier:
+	// written as a frame, or as depth under a test other than GEQUAL or
+	// GREATER. A GEQUAL or GREATER primitive whose depth pages miss it tests
+	// before the interlock too (ZPRE), discarding what fails there.
+	z_low:               Page_Set,
+	// The pages written as PSMZ32 depth since the last barrier. PSMZ24 shares
+	// its layout key, so no split parts them, and a PSMZ32 write that raises
+	// the word can lower its low 24 bits: a PSMZ24 test meeting one waits.
+	z_w32:               Page_Set,
+	zpre:                bool, // the current state tests depth before the interlock too
 	tex_reads:           [7][2]u32, // the current state's levels read from local memory
 	tex_nreads:          int,
 	tex_ok:              bool, // the current state's levels read from local memory miss dirty
@@ -321,6 +333,7 @@ hw: struct {
 	// buffer: read in place (own_pixel), and read from hw.snap.
 	own_draws:           u64,
 	snap_draws:          u64,
+	zpre_draws:          u64, // primitives drawn with ZPRE (tests/gs_hw)
 	// Writes to local memory in command order: seq counts them and page_seq
 	// holds the last to write each page. A decoded texture is valid while no
 	// page of its span has been written since it was decoded.
@@ -493,6 +506,7 @@ hw_prim_create :: proc(pack: bool) {
 hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	core.vk_barrier(cmd)
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
+	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 	hw.up_pages, hw.up_due, hw.drawn = {}, false, false
 }
@@ -726,6 +740,7 @@ hw_split :: proc() {
 	hw_close_pass()
 	hw.barrier_due, hw.up_due = true, false
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
+	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
@@ -1102,6 +1117,10 @@ probe_hw_dec_fresh :: proc() -> bool {
 // (own_pixel) and from hw.snap so far; off sends every one to hw.snap.
 probe_hw_own :: proc() -> (own, snap: u64) {
 	return hw.own_draws, hw.snap_draws
+}
+// Test hook for tests/gs_hw: primitives drawn with ZPRE so far.
+probe_hw_zpre :: proc() -> u64 {
+	return hw.zpre_draws
 }
 probe_hw_own_off :: proc(off: bool) {
 	own_off = off
@@ -1908,6 +1927,34 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		for l in hw.tex_reads[:hw.tex_nreads] {pages_mark(&hw.tex_read, l)}
 		pages_mark(&hw.z_read, hw.zr_pages)
 		hw.fb_marked, hw.tex_ok = true, false
+		// The depth test may also run before the interlock, ahead of the
+		// texel fetch, only while a depth word can have gone nowhere but up
+		// since the read could have seen it. pixel_interlock_ordered runs a
+		// pixel's critical sections in primitive order, so a read outside
+		// one sees the word as of the last barrier or as an earlier
+		// primitive left it, never a later primitive's write. Read low, a
+		// GEQUAL or GREATER test fails there only where it fails inside, and
+		// a failing fragment writes nothing, so discarding it is exact.
+		// Words only go up under GEQUAL and GREATER depth writes of one
+		// layout; this state's own frame pages count before its test. Every
+		// pass ends in a barrier (hw_split, hw_barrier: uploads, snaps,
+		// dispatches; a hoisted upload sets barrier_due, so the barrier
+		// comes ahead of the pass's draws), so the sets cover the window.
+		// Writes of another layout to the same words split the pass
+		// (pages_alias), except PSMZ24 against PSMZ32, which z_w32 covers.
+		// PSMZ16 reads its half of the word as the test inside does: a
+		// neighbour's write leaves that half, and the half's own
+		// clear-then-set write can only show it lower. With ZTE off no depth
+		// is written here.
+		pages_mark(&hw.z_low, hw.fb_pages)
+		if c.ztst != 2 && c.ztst != 3 {pages_mark(&hw.z_low, hw.z_pages)}
+		if c.zpsm == PSMZ32 {pages_mark(&hw.z_w32, hw.z_pages)}
+		zs := c.zmsk ? hw.zr_pages : hw.z_pages
+		hw.zpre = c.zte && (c.ztst == 2 || c.ztst == 3) && !pages_hit(&hw.z_low, zs) && !(c.zpsm == PSMZ24 && pages_hit(&hw.z_w32, zs))
+	}
+	if hw.zpre {
+		st |= ZPRE
+		hw.zpre_draws += 1
 	}
 
 	// Built here and copied once: s.verts is mapped write-combined memory,
