@@ -58,7 +58,8 @@
 //
 // Then UNPACK against a reference model, the common shapes vif_unpack
 // takes a fast loop for and some it does not, over the cycle settings,
-// modes, signedness and TOPS-relative addresses.
+// modes, signedness and TOPS-relative addresses; then random packets of
+// every format against a full model, with the write mask and filling.
 //
 // Then the XGKICK latch: the packet is read when the program stops or kicks
 // again, not at the instruction, so a tag stored in the pair after the kick
@@ -487,6 +488,108 @@ unpacks :: proc() {
 		}
 	}
 	v.cl, v.wl, v.mode, v.row, v.tops = saved.cl, saved.wl, saved.mode, saved.row, saved.tops
+}
+
+// UNPACK on VIF1 against a full reference over random packets: every
+// format (V4-5 included), the write mask, signedness, modes 0, 1 and 2,
+// cycle settings that skip quadwords and ones that fill (WL > CL), random
+// MASK, ROW and COL, and addresses that wrap or are TOPS-relative. Each
+// packet's VU1 memory and ROW must match the model's.
+@(private = "file")
+unpacks_random :: proc() {
+	v := &vu.vifs[1]
+	saved := v^
+	codes := [?]u32{0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x8, 0x9, 0xa, 0xc, 0xd, 0xe, 0xf} // VN << 2 | VL
+	seed: u32 = 0x2468ace
+	next :: proc(seed: ^u32) -> u32 {
+		seed^ = seed^ * 1103515245 + 12345
+		return seed^ ~ seed^ << 13 ~ seed^ >> 17
+	}
+	want: [vu.VU1_MEM / 16][4]u32
+	for case_ in 0 ..< 6000 {
+		code := codes[next(&seed) % len(codes)] | (next(&seed) & 1 != 0 ? 0x10 : 0)
+		vn, vl := code >> 2 & 3, code & 3
+		cl, wl := next(&seed) % 6 + 1, next(&seed) % 6 + 1
+		mode := next(&seed) % 3
+		unsigned := next(&seed) & 1
+		mask := next(&seed)
+		row := [4]u32{next(&seed), next(&seed), next(&seed), next(&seed)}
+		col := [4]u32{next(&seed), next(&seed), next(&seed), next(&seed)}
+		num := case_ % 50 == 0 ? 256 : next(&seed) % 40 + 1
+		imm := next(&seed) & 0x83ff | unsigned << 14
+		srcs := wl <= cl ? num : num / wl * cl + min(num % wl, cl)
+		bits := vl == 3 ? 16 : (32 >> vl) * (vn + 1)
+		words := make([]u32, (srcs * bits + 31) / 32, context.temp_allocator)
+		for &w in words {w = next(&seed)}
+
+		v.tops = 0x200
+		for &b, k in vu.vu1_mem {b = u8(u32(k) * 7 + u32(case_))}
+		copy(([^]u8)(&want)[:vu.VU1_MEM], vu.vu1_mem[:])
+		wrow := row
+		addr := imm & 0x3ff + (imm & 0x8000 != 0 ? v.tops : 0)
+		cyc, sidx: u32
+		elem := u32(32) >> vl
+		for _ in 0 ..< num {
+			filling := wl > cl && cyc >= cl
+			val: [4]u32
+			if !filling {
+				bit := sidx * bits
+				if vl == 3 {
+					h := words[bit / 32] >> (bit % 32) & 0xffff
+					val = {(h & 0x1f) << 3, (h >> 5 & 0x1f) << 3, (h >> 10 & 0x1f) << 3, (h >> 15) << 7}
+				} else {
+					for c in 0 ..= vn {
+						b := bit + c * elem
+						x := words[b / 32] >> (b % 32) & (elem == 32 ? 0xffffffff : (1 << elem) - 1)
+						if unsigned == 0 && elem < 32 && x >> (elem - 1) != 0 {x |= ~u32(0) << elem}
+						val[c] = x
+					}
+					switch vn {
+					case 0: val = val[0]
+					case 1: val = {val[0], val[1], val[0], val[1]}
+					}
+				}
+				sidx += 1
+			}
+			mc := min(cyc, 3)
+			q := &want[addr & 0x3ff]
+			for c in u32(0) ..< 4 {
+				sel := code & 0x10 != 0 ? mask >> (mc * 8 + c * 2) & 3 : 0
+				if filling && sel == 0 {sel = 1}
+				switch sel {
+				case 0:
+					x := val[c]
+					if mode != 0 {x += wrow[c]}
+					if mode == 2 {wrow[c] = x}
+					q[c] = x
+				case 1: q[c] = wrow[c]
+				case 2: q[c] = col[mc]
+				}
+			}
+			addr += 1
+			cyc += 1
+			if cyc == wl {
+				if wl <= cl {addr += cl - wl}
+				cyc = 0
+			}
+		}
+
+		feed(v, 0x01000000 | wl << 8 | cl, 0x05000000 | mode, 0x20000000, mask)
+		feed(v, 0x30000000, row[0], row[1], row[2], row[3], 0x31000000, col[0], col[1], col[2], col[3])
+		packet := make([dynamic]u32, context.temp_allocator)
+		append(&packet, (0x60 | code) << 24 | (num & 0xff) << 16 | imm)
+		append(&packet, ..words)
+		feed(v, ..packet[:])
+		got := (^[vu.VU1_MEM / 16][4]u32)(&vu.vu1_mem[0])
+		for qw in 0 ..< vu.VU1_MEM / 16 {
+			if got[qw] != want[qw] {
+				fail("UNPACK case %d %x imm %x num %d CL %d WL %d mode %d mask %08x: qword %x = %x, want %x", case_, code, imm, num, cl, wl, mode, mask, qw, got[qw], want[qw])
+			}
+		}
+		if v.row != wrow {fail("UNPACK case %d %x CL %d WL %d mode %d mask %08x: row %x, want %x", case_, code, cl, wl, mode, mask, v.row, wrow)}
+		free_all(context.temp_allocator)
+	}
+	v.cl, v.wl, v.mode, v.mask, v.row, v.col, v.tops = saved.cl, saved.wl, saved.mode, saved.mask, saved.row, saved.col, saved.tops
 }
 
 @(private = "file")
@@ -2345,6 +2448,7 @@ main :: proc() {
 	vif_head()
 	tops_wrap()
 	unpacks()
+	unpacks_random()
 	gif_paths()
 	gif_tte()
 	vif_dma()

@@ -305,22 +305,45 @@ vif_unpack :: proc(v: ^Vif, cmd, imm, num: u32, src: []u32) #no_bounds_check {
 	num := num == 0 ? 256 : num
 	bits := vif_unpack_bits(cmd)
 	bytes := ([^]u8)(raw_data(src))
-	if !masked && v.wl <= v.cl && v.mode < 2 {
-		// The shapes games send most, keyed by VN, VL, unsigned and row add.
+	if v.wl <= v.cl && v.mode < 3 {
+		// The shapes games send most, keyed by the command's mask bit, VN
+		// and VL, unsigned (0x20) and MODE (0x40 row add, 0x80 row
+		// writeback). Unsigned is in the key only where a lane is narrower
+		// than 32 bits.
+		F :: vif_unpack_fast
 		fast := true
-		switch cmd & 0xf | (unsigned ? 0x10 : 0) | (v.mode == 1 ? 0x20 : 0) {
-		case 0x0c, 0x1c: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 0, false, false)
-		case 0x2c, 0x3c: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 0, false, true)
-		case 0x08, 0x18: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 2, 0, false, false)
-		case 0x28, 0x38: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 2, 0, false, true)
-		case 0x0d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, true, false)
-		case 0x1d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, false, false)
-		case 0x2d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, true, true)
-		case 0x3d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, false, true)
-		case 0x0e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, true, false)
-		case 0x1e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, false, false)
-		case 0x2e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, true, true)
-		case 0x3e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, false, true)
+		switch cmd & 0x1f | (unsigned ? 0x20 : 0) | v.mode << 6 {
+		// V4-32, V3-32
+		case 0x0c, 0x2c: F(v, addr, num, qmask, bytes, 3, 0, false, 0, false)
+		case 0x4c, 0x6c: F(v, addr, num, qmask, bytes, 3, 0, false, 1, false)
+		case 0x08, 0x28: F(v, addr, num, qmask, bytes, 2, 0, false, 0, false)
+		case 0x48, 0x68: F(v, addr, num, qmask, bytes, 2, 0, false, 1, false)
+		// V4-16, V4-8
+		case 0x0d: F(v, addr, num, qmask, bytes, 3, 1, true, 0, false)
+		case 0x2d: F(v, addr, num, qmask, bytes, 3, 1, false, 0, false)
+		case 0x4d: F(v, addr, num, qmask, bytes, 3, 1, true, 1, false)
+		case 0x6d: F(v, addr, num, qmask, bytes, 3, 1, false, 1, false)
+		case 0x0e: F(v, addr, num, qmask, bytes, 3, 2, true, 0, false)
+		case 0x2e: F(v, addr, num, qmask, bytes, 3, 2, false, 0, false)
+		case 0x4e: F(v, addr, num, qmask, bytes, 3, 2, true, 1, false)
+		case 0x6e: F(v, addr, num, qmask, bytes, 3, 2, false, 1, false)
+		// V4-5
+		case 0x0f, 0x2f: F(v, addr, num, qmask, bytes, 3, 3, false, 0, false)
+		case 0x4f, 0x6f: F(v, addr, num, qmask, bytes, 3, 3, false, 1, false)
+		// S-32, V2-32, V2-16, V3-16, V3-8
+		case 0x40, 0x60: F(v, addr, num, qmask, bytes, 0, 0, false, 1, false)
+		case 0x04, 0x24: F(v, addr, num, qmask, bytes, 1, 0, false, 0, false)
+		case 0x05: F(v, addr, num, qmask, bytes, 1, 1, true, 0, false)
+		case 0x09: F(v, addr, num, qmask, bytes, 2, 1, true, 0, false)
+		case 0x89: F(v, addr, num, qmask, bytes, 2, 1, true, 2, false)
+		case 0x0a: F(v, addr, num, qmask, bytes, 2, 2, true, 0, false)
+		case 0x4a: F(v, addr, num, qmask, bytes, 2, 2, true, 1, false)
+		// masked: S-8, V2-16, V3-16
+		case 0x32: F(v, addr, num, qmask, bytes, 0, 2, false, 0, true)
+		case 0x72: F(v, addr, num, qmask, bytes, 0, 2, false, 1, true)
+		case 0x15: F(v, addr, num, qmask, bytes, 1, 1, true, 0, true)
+		case 0x55: F(v, addr, num, qmask, bytes, 1, 1, true, 1, true)
+		case 0x59: F(v, addr, num, qmask, bytes, 2, 1, true, 1, true)
 		case: fast = false
 		}
 		if fast {return}
@@ -388,38 +411,75 @@ vif_unpack :: proc(v: ^Vif, cmd, imm, num: u32, src: []u32) #no_bounds_check {
 	}
 }
 
-// vif_unpack for one V4 or V3 shape with no write mask, no filling (wl <=
-// cl) and mode 0 or 1: source vector i is the i-th write, each lane is
-// read at its fixed offset, and the row adds without being written back.
-// The destination steps as in vif_unpack's loop, skipping cl - wl
-// quadwords after every wl writes. Unchecked for the same reasons as
-// vif_unpack: the destination wraps by qmask and the source is sized by
-// vif_unpack_words.
+// vif_unpack for one shape (VN, VL, signedness, MODE and write mask fixed
+// at compile time) with no filling (wl <= cl): source vector i is the i-th
+// write and each lane is read at its fixed offset. MODE 1 adds the row,
+// MODE 2 adds it and writes the sum back. Under the write mask each lane
+// of a write takes the data, the row, the column of its cycle or the
+// quadword's old value; the four per-cycle selections are decoded into
+// lane masks once, before the loop. The destination steps as in
+// vif_unpack's loop, skipping cl - wl quadwords after every wl writes.
+// Unchecked for the same reasons as vif_unpack: the destination wraps by
+// qmask and the source is sized by vif_unpack_words.
 @(private)
-vif_unpack_fast :: proc(v: ^Vif, row: [4]u32, addr, num, qmask: u32, bytes: [^]u8, $VN, $VL: u32, $SIGNED, $ROW: bool) #no_bounds_check {
-	ELEM :: 4 >> VL // bytes a lane
-	STRIDE :: ELEM * (VN + 1)
-	// Locals and the row argument, so the stores into VU memory need not
-	// reload them from v.
+vif_unpack_fast :: proc(v: ^Vif, addr, num, qmask: u32, bytes: [^]u8, $VN, $VL: u32, $SIGNED: bool, $MODE: u32, $MASKED: bool) #no_bounds_check {
+	ELEM :: 4 >> VL // bytes a lane, but V4-5 (VL 3) packs a vector in 2
+	STRIDE :: ELEM * (VN + 1) + VL / 3 * 2 // V4-5: 0 + 2
+	// Locals, so the stores into VU memory need not reload them from v.
 	vm := ([^]u8)(raw_data(v.vu.mem))
 	wl, skip := v.wl, v.cl - v.wl
+	row := v.row
+	when MASKED {
+		// Per cycle (MASK's byte min(cycle, 3)): the lanes that take the
+		// data, the row or the old value, and the column value in the
+		// lanes that take it.
+		data, rows, keep, cols: [4][4]u32
+		for mc in u32(0) ..< 4 {
+			for c in u32(0) ..< 4 {
+				sel := v.mask >> (mc * 8 + c * 2) & 3
+				data[mc][c] = sel == 0 ? ~u32(0) : 0
+				rows[mc][c] = sel == 1 ? ~u32(0) : 0
+				cols[mc][c] = sel == 2 ? v.col[mc] : 0
+				keep[mc][c] = sel == 3 ? ~u32(0) : 0
+			}
+		}
+	}
 	addr := addr
 	cyc: u32 = 0
 	for i in 0 ..< num {
 		s := bytes[i * STRIDE:]
 		val: [4]u32
-		#unroll for c in 0 ..= VN {
-			when VL == 0 {
-				val[c] = (^u32)(&s[c * ELEM])^
-			} else when VL == 1 {
-				h := (^u16)(&s[c * ELEM])^
-				val[c] = SIGNED ? u32(i32(i16(h))) : u32(h)
-			} else {
-				val[c] = SIGNED ? u32(i32(i8(s[c]))) : u32(s[c])
+		when VL == 3 {
+			h := u32((^u16)(s)^)
+			val = {(h & 0x1f) << 3, (h >> 5 & 0x1f) << 3, (h >> 10 & 0x1f) << 3, (h >> 15) << 7}
+		} else {
+			#unroll for c in 0 ..= VN {
+				when VL == 0 {
+					val[c] = (^u32)(&s[c * ELEM])^
+				} else when VL == 1 {
+					h := (^u16)(&s[c * ELEM])^
+					val[c] = SIGNED ? u32(i32(i16(h))) : u32(h)
+				} else {
+					val[c] = SIGNED ? u32(i32(i8(s[c]))) : u32(s[c])
+				}
+			}
+			when VN == 0 {
+				val = val[0]
+			} else when VN == 1 {
+				val = {val[0], val[1], val[0], val[1]}
 			}
 		}
-		when ROW {val += row}
-		(^[4]u32)(&vm[(addr & qmask) * 16])^ = val
+		when MODE != 0 {val += row}
+		dst := (^[4]u32)(&vm[(addr & qmask) * 16])
+		when MASKED {
+			mc := min(cyc, 3)
+			d := data[mc]
+			when MODE == 2 {row = (val & d) | (row &~ d)}
+			dst^ = (val & d) | (row & rows[mc]) | cols[mc] | (dst^ & keep[mc])
+		} else {
+			when MODE == 2 {row = val}
+			dst^ = val
+		}
 		addr += 1
 		cyc += 1
 		if cyc == wl {
@@ -427,6 +487,7 @@ vif_unpack_fast :: proc(v: ^Vif, row: [4]u32, addr, num, qmask: u32, bytes: [^]u
 			cyc = 0
 		}
 	}
+	when MODE == 2 {v.row = row}
 }
 
 // Emulated state, saved and restored by snapshots (snap.odin).
