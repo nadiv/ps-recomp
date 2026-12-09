@@ -81,7 +81,9 @@
 // the interlock that skips the coherent load keeps a stale colour. Another
 // stacks them on a PSMCT16 frame, each a pixel right of the one before, so
 // the two pixels sharing a word differ at each sprite's left edge: a
-// pixel's store must leave its neighbour's half as it stands.
+// pixel's store must leave its neighbour's half as it stands. One draws a
+// PSMZ16 frame over its own PSMZ16 depth buffer, depth written: the frame
+// store lands on the bits the depth store just set.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -176,6 +178,7 @@ CASES := [?]Case {
 	{"box region low", box_region_low},
 	{"blend stack", blend_stack},
 	{"blend stack 16", blend_stack16},
+	{"zfb same bits", zfb_same_bits},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -536,6 +539,24 @@ blend_stack16 :: proc() {
 		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
 	}
 	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
+}
+
+// A PSMZ16 frame on the PSMZ16 depth buffer's pages, depth written: each
+// pixel's depth and frame bits are the same half word, the depth stored
+// first, so the frame's store must set its bits over the depth just
+// written, not flip them from the frame bits read before it. Overlapping
+// sprites, each at its own depth and colour.
+@(private = "file")
+zfb_same_bits :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 404)
+	setup(4 << 16 | 0x32 << 24, 2 << 24, ZTE_ALWAYS, 0, 0) // FRAME_1 PSMZ16, ZBUF_1 PSMZ16, both page 0
+	for k in u64(0) ..< 8 {
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80 << 24 | (k + 1) * 0x0a1b2c & 0xffffff)
+		z := 0x1357 + k * 0x2468
+		gs.gs_write(0x05, (8 * k) << 4 | ((4 * k) << 4) << 16 | z << 32) // XYZ2 (8k, 4k)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | z << 32) // XYZ2 (W, H)
+	}
 }
 
 // Each pass's copy must see the colour the sprite before it just wrote:

@@ -105,9 +105,13 @@ Hw_State :: struct {
 	dec, dec_ls:                             u32, // see hw_dec: offset in hw.dec (0: none), words per layer
 }
 
-// SNAP: the texture is read from hw.snap (see hw_snap).
+// SNAP: the texture is read from hw.snap (see hw_snap). ZFB, bit 20: the
+// frame and depth buffers share a page while depth is written, so the
+// depth store can change the frame bits prim.frag read before it, and
+// prim.frag reads them again for the frame's store (store_old flips the
+// bits that change from what it is given).
 @(private)
-Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP}
+Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP, ZFB = 20}
 // Hw_State.flags bits 16-18, past Hw_Flag: bit 16 is set when the texture
 // is a texture pack's replacement (texpack.odin), read from tpack.buf at
 // dec; bits 17-18 are its k, 2^k times the texture's size a side.
@@ -1896,6 +1900,9 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 			st.clut = hw.clut_off
 		}
 	}
+	fb := page_span(c.fpsm, c.fbp, c.fbw, st.sy0, st.sy1)
+	z := c.zte && !c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
+	if spans_meet(fb, z) {f += {.ZFB}}
 	st.flags = transmute(u32)f
 	// The texture's decoded copy (or pack replacement) stands until a page
 	// is written.
@@ -1904,8 +1911,6 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 		st.flags |= hw.state.flags & PACK_MASK
 	}
 	if hw.state_ok && st == hw.state && (!c.tme || hw.dec_seq == hw.seq) {return hw.state_idx}
-	fb := page_span(c.fpsm, c.fbp, c.fbw, st.sy0, st.sy1)
-	z := c.zte && !c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
 	zr := c.zte && c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
 	levels: [7][2]u32
 	nl := 0

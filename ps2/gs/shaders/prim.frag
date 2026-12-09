@@ -414,7 +414,13 @@ void main() {
 		z = min(z, zmax);
 		if ((ztst == 2u && z < dz) || (ztst == 3u && z <= dz)) alive = false;
 	}
-	if (alive && write_z && zte) store(zp, z);
+	// dz and dst_raw are the pixel's bits as of this section, so a store
+	// flips only the bits that change (store_old). The depth store comes
+	// first, so dz is current; with the frame and depth buffers on shared
+	// pages (F_ZFB) it can change the frame bits dst_raw holds, and the frame
+	// store reads them again.
+	bool zfb = (fl & F_ZFB) != 0u;
+	if (alive && write_z && zte) store_old(zp, dz, z);
 	if (alive && write_fb) {
 		ivec4 dst;
 		if (fb32) {
@@ -445,7 +451,7 @@ void main() {
 			dst_raw &= 0xffffu;
 			msk = (msk >> 3) & 0x1fu | (msk >> 6) & 0x3e0u | (msk >> 9) & 0x7c00u | (msk >> 16) & 0x8000u;
 		}
-		store(fp, (o & ~msk) | (dst_raw & msk));
+		store_old(fp, zfb ? load(fp) : dst_raw, (o & ~msk) | (dst_raw & msk));
 	}
 	endInvocationInterlockARB();
 }

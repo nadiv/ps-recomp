@@ -53,6 +53,9 @@ struct State {
 // The texture is the frame, each pixel sampling its own position: read in
 // place inside the interlock (../gpu.odin own_pixel).
 #define F_OWN (1u << 19)
+// The frame and depth buffers share a page while depth is written
+// (../gpu.odin Hw_Flag.ZFB).
+#define F_ZFB (1u << 20)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 	Vert v[];

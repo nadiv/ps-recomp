@@ -135,6 +135,25 @@ void store(Pixel p, uint v) {
 	else if (p.m != 0u) store_bits(p.i, p.m << p.sh, v << p.sh);
 }
 
+// store, for a pixel whose bits hold `old` (as load reads them) until this
+// store: inside prim.frag's interlock, which orders every write of the
+// pixel's bits. A partial store flips the bits that change in one atomic
+// (store_bits takes two), leaving the neighbours' bits of the word as they
+// stand, and a store that changes nothing touches no memory.
+void store_old(Pixel p, uint old, uint v) {
+	if (p.m == 0xffffffffu) {
+		store(p, v);
+		return;
+	}
+	uint x = (old ^ v) & p.m;
+	if (x == 0u) return;
+#ifdef VRAM_DESCRIPTOR
+	atomicXor(vram_w[LB + p.i], x << p.sh);
+#else
+	atomicXor(VR.w[LB + p.i], x << p.sh);
+#endif
+}
+
 uint read_raw(uint psm, uint bp, uint bw, uint x, uint y) { return load(pixel(psm, bp, bw, x, y)); }
 
 void write_raw(uint psm, uint bp, uint bw, uint x, uint y, uint v) { store(pixel(psm, bp, bw, x, y), v); }
