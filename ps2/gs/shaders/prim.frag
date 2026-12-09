@@ -68,6 +68,82 @@ uint fetch(uint x, uint y) {
 	return texel_of((S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load(p));
 }
 
+// pixel() of the four texels of a bilinear footprint under one format branch,
+// so their swizzle-table loads share a block and overlap.
+void pixel4(uint psm, uint bp, uint bw, uvec4 x, uvec4 y, out uvec4 i, out uvec4 sh, out uint m) {
+	i = uvec4(0u);
+	sh = uvec4(0u);
+	m = 0u;
+	switch (psm) {
+	case PSMCT32: case PSMZ32: case PSMCT24: case PSMZ24:
+		for (int k = 0; k < 4; k++) i[k] = addr32(psm, bp, bw, x[k], y[k]);
+		m = (psm == PSMCT24 || psm == PSMZ24) ? 0xffffffu : 0xffffffffu;
+		return;
+	case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S:
+		for (int k = 0; k < 4; k++) {
+			uint a = addr16(psm, bp, bw, x[k], y[k]);
+			i[k] = a >> 1;
+			sh[k] = (a & 1u) * 16u;
+		}
+		m = 0xffffu;
+		return;
+	case PSMT8:
+		for (int k = 0; k < 4; k++) {
+			uint a = addr8(bp, bw, x[k], y[k]);
+			i[k] = a >> 2;
+			sh[k] = (a & 3u) * 8u;
+		}
+		m = 0xffu;
+		return;
+	case PSMT4:
+		for (int k = 0; k < 4; k++) {
+			uint n = addr4(bp, bw, x[k], y[k]);
+			i[k] = n >> 3;
+			sh[k] = (n & 7u) * 4u;
+		}
+		m = 15u;
+		return;
+	case PSMT8H: case PSMT4HL: case PSMT4HH:
+		for (int k = 0; k < 4; k++) i[k] = addr32(PSMCT32, bp, bw, x[k], y[k]);
+		sh = uvec4(psm == PSMT4HH ? 28u : 24u);
+		m = psm == PSMT8H ? 0xffu : 15u;
+		return;
+	}
+}
+
+// texel_of of four raw values under one format branch: the four CLUT reads
+// issue together.
+uvec4 texel4(uvec4 raw) {
+	switch (S.tpsm) {
+	case PSMCT32: case PSMCT24: case PSMCT16: case PSMCT16S: {
+		bool aem = (S.flags & F_AEM) != 0u;
+		return uvec4(texel_direct(S.tpsm, raw.x, S.ta, aem), texel_direct(S.tpsm, raw.y, S.ta, aem),
+			texel_direct(S.tpsm, raw.z, S.ta, aem), texel_direct(S.tpsm, raw.w, S.ta, aem));
+	}
+	}
+	uvec4 o = (S.csa * 16u + raw) & 511u;
+	uvec4 e = uvec4(pc.cluts.w[S.clut + o.x], pc.cluts.w[S.clut + o.y], pc.cluts.w[S.clut + o.z], pc.cluts.w[S.clut + o.w]);
+	if (S.cpsm == PSMCT32) return e;
+	return uvec4(expand16(e.x & 0xffffu), expand16(e.y & 0xffffu), expand16(e.z & 0xffffu), expand16(e.w & 0xffffu));
+}
+
+// The four texels of a bilinear footprint, (x0,y0) (x1,y0) (x0,y1) (x1,y1):
+// four addresses, then four raw reads, then four texel_of, so the reads of
+// the four overlap instead of each waiting on the one before.
+uvec4 fetch4(uint x0, uint x1, uint y0, uint y1) {
+	if (DEC != 0u) return uvec4(fetch(x0, y0), fetch(x1, y0), fetch(x0, y1), fetch(x1, y1));
+	uvec4 i, sh;
+	uint m;
+	pixel4(S.tpsm, TBP, TBW, uvec4(x0, x1, x0, x1), uvec4(y0, y0, y1, y1), i, sh, m);
+	uvec4 wd;
+	if ((S.flags & F_SNAP) != 0u) {
+		wd = uvec4(pc.snap.w[LB + i.x], pc.snap.w[LB + i.y], pc.snap.w[LB + i.z], pc.snap.w[LB + i.w]);
+	} else {
+		wd = uvec4(word(i.x), word(i.y), word(i.z), word(i.w));
+	}
+	return texel4((wd >> sh) & m);
+}
+
 ivec4 unpack(uint c) {
 	return ivec4(int(c & 0xffu), int((c >> 8) & 0xffu), int((c >> 16) & 0xffu), int(c >> 24));
 }
@@ -114,8 +190,9 @@ ivec4 sample_level(uint n, float u, float v, bool bilinear) {
 	uint x1 = wrap_coord(iu + 1, wms, w, minu, maxu);
 	uint y0 = wrap_coord(iv, wmt, h, minv, maxv);
 	uint y1 = wrap_coord(iv + 1, wmt, h, minv, maxv);
-	ivec4 c00 = unpack(fetch(x0, y0)), c10 = unpack(fetch(x1, y0));
-	ivec4 c01 = unpack(fetch(x0, y1)), c11 = unpack(fetch(x1, y1));
+	uvec4 t = fetch4(x0, x1, y0, y1);
+	ivec4 c00 = unpack(t.x), c10 = unpack(t.y);
+	ivec4 c01 = unpack(t.z), c11 = unpack(t.w);
 	ivec4 top = c00 + ((c10 - c00) * au) / 256;
 	ivec4 bot = c01 + ((c11 - c01) * au) / 256;
 	return top + ((bot - top) * av) / 256;

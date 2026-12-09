@@ -61,8 +61,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer States {
 	State s[];
 };
-// Decoded textures, page copies and pack textures: written only by
-// decode.comp, hw_snap's copy and tpack_upload's copy, before the barrier ahead of the draws that read them, so
+// Decoded textures, page copies, pack textures and CLUTs: written only by
+// decode.comp, hw_snap's copy, tpack_upload's copy and the CLUT dispatches, before the barrier ahead of the draws that read them, so
 // they need no coherent loads.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer Plain {
 	uint w[];
@@ -71,7 +71,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict b
 layout(push_constant) uniform PC {
 	Words vram;
 	States states;
-	Words cluts;
+	Plain cluts;
 	Verts verts;
 	Plain dec;
 	Plain snap; // local memory's layout, the texture's pages before the primitive

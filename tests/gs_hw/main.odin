@@ -50,7 +50,9 @@
 // Three more read the top byte of a buffer drawn since its last copy, as
 // PSMT4HL or PSMT4HH: of a PSMZ24 depth buffer and of a frame under an
 // FBMSK of the top byte (no copy: the draws keep the bits read), and of a
-// PSMCT32 frame (copied).
+// PSMCT32 frame (copied). One reads the frame's pages as a PSMT8 copy
+// filtered bilinear, through a CLUT at CSA 1 (four taps, four CLUT reads),
+// compared at scale 1 only.
 // One draws triangle strips on the frame, each pixel sampling its own
 // position, which the GPU GS reads in place with no copy; it is drawn
 // again through the copies and every layer compared (own_vs_snap); two
@@ -120,6 +122,7 @@ Case :: struct {
 CASES := [?]Case {
 	{"ct32", ct32},
 	{"t8 clut", t8_clut},
+	{"t8 bilinear csa", t8_bilinear_csa},
 	{"region repeat", region_repeat},
 	{"z as texture", z_texture},
 	{"top pages", top_pages},
@@ -349,6 +352,20 @@ t8_clut :: proc() {
 	PSMT8 :: 0x13
 	setup(4 << 16, 0x100 | ZMSK, 0, 0, 8 << 14 | PSMT8 << 20 | 9 << 26 | 9 << 30 | 1 << 34 | 1 << 35 | CBP << 37 | 1 << 61)
 	sprites(8, 16 << 4 + 8, 32)
+}
+
+// t8_clut filtered: bilinear magnify, CSA 1 (the CLUT from entry 16), each
+// pixel a quarter texel off its texel's centre on both axes, so every sample
+// blends four texels of the frame copy through four CLUT reads.
+@(private = "file")
+t8_bilinear_csa :: proc() {
+	CBP :: 9600 // page 300
+	picture(0, 4, W, 256)
+	picture(CBP, 1, 16, 32)
+	PSMT8 :: 0x13
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, 8 << 14 | PSMT8 << 20 | 9 << 26 | 9 << 30 | 1 << 34 | 1 << 35 | CBP << 37 | 1 << 56 | 1 << 61)
+	gs.gs_write(0x14, 1 << 5) // TEX1_1: MMAG bilinear
+	sprites(12, 16 << 4 + 12, 32)
 }
 
 // The frame as a 64 x 64 texture in region repeat, MINU = MINV = 255 the
@@ -1443,6 +1460,12 @@ child :: proc(scale: u32) -> ! {
 		for c, i in CASES {
 			c.draw()
 			gs.hw_download()
+			// Layer 0's sample point lies off the pixel's centre at scale >
+			// 1, which moves a bilinear sample's weights: drawn (the next
+			// case starts from what it leaves), compared at scale 1 only.
+			if scale > 1 && c.draw == t8_bilinear_csa {
+				continue
+			}
 			for v, a in gs.vram {
 				if v != want[r][i][a] {
 					fail("FAIL gs_hw scale %d, round %d, %s: word %x %08x, software %08x", scale, r + 1, c.name, a, v, want[r][i][a])
