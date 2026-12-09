@@ -574,5 +574,5 @@ tpack_upload :: proc(off: u32, words: []u32) {
 		s.nup += n
 		done += n
 	}
-	hw.barrier_due, hw.up_due = true, false
+	hw.barrier_due, hw.op_due = true, false
 }

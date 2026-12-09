@@ -135,7 +135,8 @@ own_off: bool
 direct_mut: int
 // Mutants of hw_snap's hoist for tests/gs_hw, which must fail under each:
 // 1 hoists past blocks of the open pass, 2 past pages its draws read from
-// hw.snap, 3 without marking the copied pages in up_pages. -1 never hoists.
+// hw.snap, 3 without marking the copied pages as read by an op. -1 never
+// hoists. 4: an op waits for no op that wrote a page it reads (hw_op_waits).
 @(private)
 snap_mut: int = #config(SNAP_MUT, 0)
 @(private)
@@ -276,9 +277,9 @@ hw: struct {
 	out_mem:             vk.DeviceMemory,
 	rendering:           bool, // inside vkCmdBeginRendering
 	barrier_due:         bool, // a memory barrier must precede the next command
-	up_due:              bool, // barrier_due is set by hoisted uploads only (hw_flush_upload)
+	op_due:              bool, // barrier_due is set by ops only, each in ops (hw_op_done)
 	drawn:               bool, // draws recorded since the last barrier, their pages perhaps not in dirty/tex_read
-	up_pages:            Page_Set, // pages hoisted uploads wrote since the last barrier
+	ops:                 Op, // what the ops recorded since the last barrier read and wrote
 	clut_src:            Page_Set, // pages the CLUT loads queued since the last run read
 	batch:               int, // first vertex not yet drawn
 	// The union of the GS scissors of the vertices since batch, in GS
@@ -547,13 +548,67 @@ hw_prim_create :: proc(pack: bool) {
 
 @(private)
 hw_barrier :: proc(cmd: vk.CommandBuffer) {
-	core.vk_barrier(cmd)
-	hw.barriers += 1
+	hw_op_barrier(cmd)
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
 	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
-	hw.up_pages, hw.up_due, hw.drawn = {}, false, false
+	hw.op_due = false
+}
+
+// A barrier that leaves the open pass's sets: before an op recorded ahead
+// of the pass's draws (hoisted), which keep their pages in dirty and
+// tex_read.
+@(private)
+hw_op_barrier :: proc(cmd: vk.CommandBuffer) {
+	core.vk_barrier(cmd)
+	hw.barriers += 1
+	hw.ops, hw.drawn = {}, false
+}
+
+// What a transfer or compute command outside a pass (an op: an upload, a
+// local copy, a copy to hw.snap, a decode, a CLUT run) reads and writes:
+// pages of local memory and of hw.snap, words of hw.dec, the CLUT ring.
+// Back-to-back ops none of whose reads and writes meet share one barrier
+// (hw_op_waits), so the ops at one pass boundary wait together.
+@(private)
+Op :: struct {
+	src, dst: Page_Set, // local memory read, written
+	snap:     Page_Set, // hw.snap written
+	dec:      [2]u32, // hw.dec words written: the first, and past the last
+	clut:     bool, // the CLUT ring read and written
+}
+
+// Whether an op must wait behind a barrier for the work recorded since the
+// last one: draws, a command that is not an op, or an op it meets, one
+// that wrote what it reads or read or wrote what it writes.
+@(private)
+hw_op_waits :: proc(op: ^Op) -> bool {
+	if (hw.barrier_due && !hw.op_due) || hw.drawn {return true}
+	o := &hw.ops
+	for k in 0 ..< PAGES / 64 {
+		if snap_mut != 4 && op.src[k] & o.dst[k] != 0 {return true}
+		if op.dst[k] & (o.src[k] | o.dst[k]) != 0 || op.snap[k] & o.snap[k] != 0 {return true}
+	}
+	if op.dec[0] < op.dec[1] && o.dec[0] < o.dec[1] && op.dec[0] < o.dec[1] && o.dec[0] < op.dec[1] {return true}
+	return op.clut && o.clut
+}
+
+// An op recorded: add it to ops. The next command waits behind a barrier,
+// which another op may skip.
+@(private)
+hw_op_done :: proc(op: ^Op) {
+	o := &hw.ops
+	for k in 0 ..< PAGES / 64 {
+		o.src[k] |= op.src[k]
+		o.dst[k] |= op.dst[k]
+		o.snap[k] |= op.snap[k]
+	}
+	if op.dec[0] < op.dec[1] {
+		o.dec = o.dec[0] < o.dec[1] ? {min(o.dec[0], op.dec[0]), max(o.dec[1], op.dec[1])} : op.dec
+	}
+	o.clut ||= op.clut
+	hw.barrier_due, hw.op_due = true, true
 }
 
 @(private)
@@ -568,7 +623,7 @@ hw_begin_slot :: proc() {
 	assert(hw.clut_npend == 0, "gs: CLUT loads left pending past a slot")
 	clear(&hw_cluts) // their copies are in the other slot's ring
 	hw.rendering = false
-	hw.barrier_due, hw.up_due = true, false // orders this slot after the previous one
+	hw.barrier_due, hw.op_due = true, false // orders this slot after the previous one
 }
 
 @(private)
@@ -652,7 +707,8 @@ hw_clut_run :: proc() {
 	s := &hw.slots[hw.cur]
 	if hw.clut_run == s.njobs {return}
 	assert(!hw.rendering, "gs: CLUT loads queued behind recorded draws")
-	hw_barrier(s.cmd)
+	op := Op{src = hw.clut_src, clut = true}
+	if hw_op_waits(&op) {hw_barrier(s.cmd)}
 	cin := hw.clut_cur.addr + vk.DeviceAddress(hw.clut_half * CLUT_SIZE)
 	cout := hw.clut_cur.addr + vk.DeviceAddress((hw.clut_half ~ 1) * CLUT_SIZE)
 	words := 3 * (hw.clut_nouts + 1) + hw.clut_now.n
@@ -671,7 +727,7 @@ hw_clut_run :: proc() {
 		vk.CmdDispatch(s.cmd, 512 / 64, 1, 1)
 	}
 	hw.clut_half ~= 1
-	hw.barrier_due, hw.up_due = true, false
+	hw_op_done(&op)
 	hw_clut_open()
 }
 
@@ -783,22 +839,28 @@ clut_iv_add :: proc(t: ^Clut_List, e: u32) {
 @(private)
 hw_split :: proc() {
 	hw_close_pass()
-	hw.barrier_due, hw.up_due = true, false
+	hw.barrier_due, hw.op_due = true, false
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
 	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
+// Record a dispatch after the open pass: an op behind a barrier only if it
+// must wait (hw_op_waits), anything else (op nil) always.
 @(private)
-hw_dispatch :: proc(p: vk.Pipeline, pc: ^$T, gx, gy: u32) where size_of(T) <= 128 {
+hw_dispatch :: proc(p: vk.Pipeline, pc: ^$T, gx, gy: u32, op: ^Op = nil) where size_of(T) <= 128 {
 	hw_close_pass()
 	cmd := hw.slots[hw.cur].cmd
-	hw_barrier(cmd)
+	if op == nil || hw_op_waits(op) {hw_barrier(cmd)}
 	vk.CmdBindPipeline(cmd, .COMPUTE, p)
 	vk.CmdPushConstants(cmd, hw.comp_layout, {.COMPUTE}, 0, size_of(T), pc)
 	vk.CmdDispatch(cmd, gx, gy, 1)
-	hw.barrier_due, hw.up_due = true, false
+	if op != nil {
+		hw_op_done(op)
+	} else {
+		hw.barrier_due, hw.op_due = true, false
+	}
 }
 
 @(private)
@@ -828,25 +890,21 @@ hw_flush_upload :: proc() {
 	// The draws and loads before it in GS order do not see its pages: none
 	// writes them (dirty) or reads them (tex_read, z_read, clut_src). Those after it
 	// are recorded behind the barrier barrier_due puts before the next draw
-	// or load, so they see the new data. Back-to-back uploads share one
-	// barrier unless their pages meet (up_pages: their writes may overlap).
-	// dread: the pages read in place by snap_direct.
+	// or load, so they see the new data. Back-to-back ops share one barrier
+	// unless they meet (hw_op_waits). dread: the pages read in place by
+	// snap_direct.
+	op: Op
+	pages_mark(&op.dst, span)
 	if pages_hit(&hw.dirty, span) || pages_hit(&hw.tex_read, span) || pages_hit(&hw.z_read, span) || pages_hit(&hw.clut_src, span) || pages_hit(&hw.dread, span) {
-		hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1)
+		hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1, &op)
 		return
 	}
 	assert(!hw.rendering, "gs: upload hoisted into a recording pass")
-	if (hw.barrier_due && !hw.up_due) || hw.drawn || pages_hit(&hw.up_pages, span) {
-		// Not hw_barrier: the open pass's draws keep their pages in dirty and tex_read.
-		core.vk_barrier(s.cmd)
-		hw.barriers += 1
-		hw.up_pages, hw.drawn = {}, false
-	}
+	if hw_op_waits(&op) {hw_op_barrier(s.cmd)}
 	vk.CmdBindPipeline(s.cmd, .COMPUTE, hw.upload)
 	vk.CmdPushConstants(s.cmd, hw.comp_layout, {.COMPUTE}, 0, size_of(pc), &pc)
 	vk.CmdDispatch(s.cmd, (u.count + 63) / 64, 1, 1)
-	pages_mark(&hw.up_pages, span)
-	hw.barrier_due, hw.up_due = true, true
+	hw_op_done(&op)
 }
 
 @(private)
@@ -930,8 +988,12 @@ hw_copy :: proc(sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h: u32) {
 	if w == 0 || h == 0 {return}
 	hw_flush_upload()
 	pc := Copy_PC{hw.vram.addr, sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h, hw.scale * hw.scale}
-	pages_write(rect_pages(dpsm, dbp, dbw, dx, dy, w, h))
-	hw_dispatch(hw.copy, &pc, (w + 7) / 8, (h + 7) / 8)
+	dst := rect_pages(dpsm, dbp, dbw, dx, dy, w, h)
+	op: Op
+	pages_mark(&op.src, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
+	pages_mark(&op.dst, dst)
+	pages_write(dst)
+	hw_dispatch(hw.copy, &pc, (w + 7) / 8, (h + 7) / 8, &op)
 }
 
 @(private)
@@ -1593,9 +1655,9 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 // the read takes that one of them writes (dirty_blk), or one they read from
 // hw.snap (snap_rd) or in place (dread). Their own blocks of a page keep
 // its written bits and blocks, as the copy holds them from before the pass.
-// Hoisted uploads share its barrier, as with each other (hw_flush_upload):
-// its pages go to up_pages, so a later one writing a page it reads, or a
-// later copy rewriting one, waits for it.
+// It shares a barrier with the ops before it that it does not meet
+// (hw_op_waits), hoisted or not; its pages go to ops as read, so a later
+// hoisted upload writing a page it reads waits for it.
 @(private)
 hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
@@ -1605,9 +1667,8 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 		for &b in hw.snap_wbits {b = 0xffffffff}
 		for &b in hw.snap_wblk {b = ~u32(0)}
 	}
-	// Whether the copy can be hoisted, and whether a page it copies was
-	// written by a hoisted upload or copy since the last barrier.
-	hoist, up_hit := snap_mut != -1, false
+	// Whether the copy can be hoisted.
+	hoist := snap_mut != -1
 	for span in spans {
 		for i in 0 ..< span[1] {
 			p := (span[0] + i) % PAGES
@@ -1617,7 +1678,6 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 			if snap_mut != 1 && hw.wblk_on[p / 64] & bit != 0 && hw.dirty_blk[p] & rb != 0 {hoist = false}
 			if snap_mut != 2 && hw.snap_rd[p / 64] & bit != 0 {hoist = false}
 			if hw.dread[p / 64] & bit != 0 {hoist = false}
-			up_hit ||= hw.up_pages[p / 64] & bit != 0
 		}
 	}
 	// Runs of stale pages, first page and count; a run never wraps. A page
@@ -1651,17 +1711,17 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	}
 	if nr == 0 {return}
 	s := &hw.slots[hw.cur]
+	op: Op
+	for run in runs[:nr] {
+		pages_mark(&op.src, run)
+		pages_mark(&op.snap, run)
+	}
 	if hoist {
 		assert(!hw.rendering, "gs: snap copy hoisted into a recording pass")
-		if (hw.barrier_due && !hw.up_due) || hw.drawn || up_hit {
-			// Not hw_barrier: the open pass's draws keep their pages in dirty and tex_read.
-			core.vk_barrier(s.cmd)
-			hw.barriers += 1
-			hw.up_pages, hw.drawn = {}, false
-		}
+		if hw_op_waits(&op) {hw_op_barrier(s.cmd)}
 	} else {
 		hw_close_pass()
-		hw_barrier(s.cmd)
+		if hw_op_waits(&op) {hw_barrier(s.cmd)}
 	}
 	r: [64]vk.BufferCopy
 	n := 0
@@ -1678,13 +1738,9 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 		}
 	}
 	if n > 0 {vk.CmdCopyBuffer(s.cmd, hw.vram.buf, hw.snap.buf, u32(n), &r[0])}
-	if hoist {
-		if snap_mut != 3 {for run in runs[:nr] {pages_mark(&hw.up_pages, run)}}
-		hw.barrier_due, hw.up_due = true, true
-		hw.snap_hoists += 1
-	} else {
-		hw.barrier_due, hw.up_due = true, false
-	}
+	if hoist && snap_mut == 3 {op.src = {}}
+	hw_op_done(&op)
+	if hoist {hw.snap_hoists += 1}
 }
 
 // Whether reading spans in place can save a copy: hw_snap(spans, rbits,
@@ -1824,7 +1880,9 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 		stride = size,
 		tb     = k.tb,
 	}
-	hw_dispatch(hw.decode, &pc, (size + 63) / 64, layers)
+	op := Op{dec = {e.off, e.off + size * layers}}
+	pages_mark(&op.src, tex)
+	hw_dispatch(hw.decode, &pc, (size + 63) / 64, layers, &op)
 	return e.off, e.stride
 }
 
@@ -2503,7 +2561,7 @@ hw_snap_copy :: proc(b: core.Vk_Buf, save: bool) {
 		vk.CmdCopyBuffer(cmd, b.buf, hw.vram.buf, 1, &r[0])
 		vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r[1])
 	}
-	hw.barrier_due, hw.up_due = true, false
+	hw.barrier_due, hw.op_due = true, false
 	hw.clut_ok = false // the slot's ring copy is of the CLUT before
 	if !save {pages_write({0, PAGES})}
 }
@@ -2564,7 +2622,7 @@ hw_state_get :: proc(d: []u8, pos: ^int) {
 	}
 	r := vk.BufferCopy{vk.DeviceSize(vsize), vk.DeviceSize(hw.clut_half * CLUT_SIZE), vk.DeviceSize(csize)}
 	vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r)
-	hw.barrier_due, hw.up_due = true, false
+	hw.barrier_due, hw.op_due = true, false
 	hw.clut_ok = false
 	pages_write({0, PAGES})
 }

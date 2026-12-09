@@ -172,6 +172,7 @@ CASES := [?]Case {
 	{"box blocks again", box_blocks_again},
 	{"snap hoist blocks", snap_hoist_blocks},
 	{"snap hoist upload", snap_hoist_upload},
+	{"lazy op", lazy_op},
 	{"box bilinear", box_bilinear},
 	{"box repeat", box_repeat},
 	{"box region", box_region},
@@ -890,6 +891,39 @@ snap_hoist_upload_pass :: proc(p: u64) {
 	blocks_read(p, 8, 232, 64)
 	picture(28 * 32, 4, 64, 32, salt = u32(p) + 100)
 	blocks_read(p, 8, 232, 80)
+}
+
+// Lazy op: per pass a local copy of rows 160..191 (pages 20..23) to rows
+// 224..255 (pages 28..31), a new picture on rows 128..159 (pages 16..19),
+// a copy of those rows to rows 96..127 (pages 12..15), and a read of row
+// 96 on. The upload meets neither op before it and shares their barrier
+// (gs/gpu.odin hw_op_waits); the second copy reads what the upload wrote
+// and must wait for it, as the read's copy to hw.snap must for the second
+// copy.
+@(private = "file")
+lazy_op :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {lazy_op_pass(p)}
+}
+
+@(private = "file")
+lazy_op_pass :: proc(p: u64) {
+	local_copy(160, 224, W, 32)
+	picture(16 * 32, 4, W, 32, salt = u32(p))
+	local_copy(128, 96, W, 32)
+	blocks_read(p, 8, 96, 0)
+}
+
+// A local copy of w x h PSMCT32 pixels, row sy to row dy, both in the
+// buffer at block 0, width 256.
+@(private = "file")
+local_copy :: proc(sy, dy, w, h: u64) {
+	gs.gs_write(0x50, 4 << 16 | 4 << 48) // BITBLTBUF
+	gs.gs_write(0x51, sy << 16 | dy << 48) // TRXPOS
+	gs.gs_write(0x52, w | h << 32) // TRXREG
+	gs.gs_write(0x53, 2) // TRXDIR: local to local
 }
 
 // Pass p: the sprite over pixels 0..15 x 0..7 in a colour of its pass,
@@ -2452,8 +2486,11 @@ snap_pages :: proc(scale: u32) {
 // the passes after the first. Snap hoist blocks hoists the copy for its
 // first read, not its second. Snap hoist upload hoists the copy for its
 // first read, then the upload, which must wait for it: the copy's page
-// goes to up_pages, so the upload records a barrier of its own: 6 a pass,
-// 5 with the copy's page left out (snap_mut 3).
+// goes to the ops' reads, so the upload records a barrier of its own: 6 a
+// pass, 5 with the copy's page left out (snap_mut 3). Lazy op records 4: one
+// after the draws, none for its upload, one for the copy reading it, one for
+// the copy to hw.snap reading that copy's pages, and one before the draws; 2
+// when an op may read what an op wrote with no barrier between (snap_mut 4).
 @(private = "file")
 snap_hoists :: proc(scale: u32) {
 	Hoist :: struct {
@@ -2465,6 +2502,7 @@ snap_hoists :: proc(scale: u32) {
 	cases := [?]Hoist {
 		{"snap hoist blocks", snap_hoist_blocks_pass, N, 5 * N},
 		{"snap hoist upload", snap_hoist_upload_pass, N, 6 * N},
+		{"lazy op", lazy_op_pass, N, 4 * N},
 	}
 	was := gs.probe_hw_direct_mut(-1)
 	defer gs.probe_hw_direct_mut(was)
