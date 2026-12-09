@@ -12,6 +12,33 @@
 
 layout(pixel_interlock_ordered) in;
 
+// Local memory again, without `coherent`, for the reads ahead of the
+// interlock that need no coherent load: ZPRE's depth read and the in-place
+// texel reads. A coherent load skips the compute unit's first cache; these
+// hit it. Every word they read was last written before the barrier ahead of
+// the pass (hw_state reads in place only pages no write in the pass
+// touches), or is ZPRE's depth, which may be stale only on the safe side.
+// Reads inside the interlock stay on Words.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VramPlain {
+	uint w[];
+};
+#ifdef VRAM_DESCRIPTOR
+layout(set = 0, binding = 0, std430) readonly buffer VramPlainWords {
+	uint vram_p[];
+};
+#endif
+VramPlain VP;
+
+uint word_plain(uint i) {
+#ifdef VRAM_DESCRIPTOR
+	return vram_p[LB + i];
+#else
+	return VP.w[LB + i];
+#endif
+}
+
+uint load_plain(Pixel p) { return (word_plain(p.i) >> p.sh) & p.m; }
+
 layout(location = 0) noperspective in vec4 i_col;
 layout(location = 1) noperspective in vec3 i_stq;
 layout(location = 2) noperspective in float i_fog;
@@ -61,7 +88,7 @@ uint texel_of(uint raw) {
 uint fetch(uint x, uint y) {
 	if (DEC != 0u) return PACK && (S.flags & F_PACK) != 0u ? pc.pack.w[DEC + y * DW + x] : pc.dec.w[DEC + y * DW + x];
 	Pixel p = pixel(S.tpsm, TBP, TBW, x, y);
-	return texel_of((S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load(p));
+	return texel_of((S.flags & F_SNAP) != 0u ? (pc.snap.w[LB + p.i] >> p.sh) & p.m : load_plain(p));
 }
 
 // pixel() of the four texels of a bilinear footprint under one format branch,
@@ -135,7 +162,7 @@ uvec4 fetch4(uint x0, uint x1, uint y0, uint y1) {
 	if ((S.flags & F_SNAP) != 0u) {
 		wd = uvec4(pc.snap.w[LB + i.x], pc.snap.w[LB + i.y], pc.snap.w[LB + i.z], pc.snap.w[LB + i.w]);
 	} else {
-		wd = uvec4(word(i.x), word(i.y), word(i.z), word(i.w));
+		wd = uvec4(word_plain(i.x), word_plain(i.y), word_plain(i.z), word_plain(i.w));
 	}
 	return texel4((wd >> sh) & m);
 }
@@ -280,6 +307,7 @@ void shade(ivec4 t, bool tex, uint fl, inout ivec4 src, inout bool alive, out bo
 
 void main() {
 	VR = pc.vram;
+	VP = VramPlain(pc.vram);
 	uint sc = pc.scale;
 	uvec2 hp = uvec2(gl_FragCoord.xy);
 	LB = ((hp.y % sc) * sc + hp.x % sc) * VRAM_WORDS;
@@ -318,7 +346,7 @@ void main() {
 		if (alive && (i_state & 0x40000000u) != 0u) {
 			uint zmax = S.zpsm == PSMZ24 ? 0xffffffu : (S.zpsm == PSMZ16 || S.zpsm == PSMZ16S) ? 0xffffu : 0xffffffffu;
 			uint zz = min(z, zmax);
-			uint dz = read_raw(S.zpsm, S.zbp, S.fbw, px, py);
+			uint dz = load_plain(pixel(S.zpsm, S.zbp, S.fbw, px, py));
 			if ((S.ztst == 2u && zz < dz) || (S.ztst == 3u && zz <= dz)) alive = false;
 		}
 

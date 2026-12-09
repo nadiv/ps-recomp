@@ -76,7 +76,9 @@
 // a frame drawn over the depth pages between them, PSMZ24 and PSMZ16 on the
 // same pages, PSMZ32 raising words whose low 24 bits a PSMZ24 test reads,
 // and GEQUAL and GREATER sprites alone (tested before the interlock), each
-// with the count of primitives drawn so checked.
+// with the count of primitives drawn so checked. One stacks 64 alpha-blended
+// sprites in one pass, each blending onto the one before: a frame read inside
+// the interlock that skips the coherent load keeps a stale colour.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -169,6 +171,7 @@ CASES := [?]Case {
 	{"box region repeat", box_region_rep},
 	{"box region fix", box_region_fix},
 	{"box region low", box_region_low},
+	{"blend stack", blend_stack},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -488,6 +491,28 @@ rows_pass :: proc(p, rgba: u64) {
 	gs.gs_write(0x05, (64 << 4) << 16 | p << 32) // XYZ2 (0, 64)
 	gs.gs_write(0x03, W << 4 + 8 | (32 << 4 + 8) << 16)
 	gs.gs_write(0x05, W << 4 | (96 << 4) << 16 | p << 32) // XYZ2 (W, 96)
+}
+
+// BLEND_SPRITES alpha-blended sprites over the same pixels in one pass, each
+// blending onto what the one before wrote. Fragments of one pixel in
+// successive sprites may run on different compute units: a frame read
+// inside the interlock that hits a line one unit cached before another
+// unit's write keeps an older colour.
+@(private = "file")
+BLEND_SPRITES :: 64
+
+@(private = "file")
+blend_stack :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, 0)
+	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
+	for p in 1 ..= u64(BLEND_SPRITES) {
+		gs.gs_write(0x00, 6 | 1 << 6) // PRIM: SPRITE, ABE
+		gs.gs_write(0x01, 0x40 << 24 | p * 0x050709 & 0xffffff)
+		gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
+	}
+	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
 }
 
 // Each pass's copy must see the colour the sprite before it just wrote:
