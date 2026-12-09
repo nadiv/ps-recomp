@@ -289,6 +289,8 @@ void main() {
 	uint z = (i_state & 0x80000000u) != 0u ? i_zi : uint(clamp(i_z, 0.0, 4294967040.0));
 	uint fl;
 	bool alive, write_fb, write_z, write_alpha;
+	uint fpsm, zpsm, ztst, blend, fix, fbmsk;
+	Pixel fp, zp;
 	ivec4 src;
 #ifdef LANE_LOCAL_STATE
 	{
@@ -299,8 +301,9 @@ void main() {
 	// A wave can hold pixels of several primitives. Each pass of this loop
 	// runs the phase before the interlock for the lanes of one State index,
 	// so S is wave-uniform there and its fields load into scalar registers.
-	// The interlock cannot sit inside control flow, so it follows the loop
-	// and reloads S per lane.
+	// The interlock cannot sit inside control flow, so it follows the loop.
+	// The fields and addresses it needs leave the loop in registers, so the
+	// interlocked section starts with its two loads and no State reload.
 	for (;;) {
 		uint first = subgroupBroadcastFirst(key);
 		if (first != key) continue;
@@ -341,12 +344,15 @@ void main() {
 			t = sample_tex(u, v, lod);
 		}
 		if (!own) shade(t, tex, fl, src, alive, write_fb, write_z, write_alpha);
+		fpsm = S.fpsm; zpsm = S.zpsm; ztst = S.ztst; blend = S.blend; fix = S.fix; fbmsk = S.fbmsk;
+		fp = pixel(S.fpsm, S.fbp, S.fbw, px, py);
+		zp = pixel(S.zpsm, S.zbp, S.fbw, px, py);
 #ifndef LANE_LOCAL_STATE
 		break;
 #endif
 	}
-	S = pc.states.s[key];
-	fl = S.flags;
+	// Only an OWN fragment reads more of State inside the interlock.
+	if ((fl & F_OWN) != 0u) S = pc.states.s[key];
 	if (!alive && (i_state & 0x40000000u) != 0u) discard;
 
 	beginInvocationInterlockARB();
@@ -359,26 +365,28 @@ void main() {
 		if (alive) t = unpack(texel_of(read_raw(S.tpsm, S.tbp, S.tbw, px, py)));
 		shade(t, alive, fl, src, alive, write_fb, write_z, write_alpha);
 	}
-	uint fpsm = S.fpsm;
+	// Both raw reads issue together: the depth word is read whenever the
+	// fragment is alive before DATE, a read only, so a DATE failure costs
+	// nothing but the load. The tests then run on the two values.
 	bool fb32 = fpsm == PSMCT32 || fpsm == PSMCT24 || fpsm == PSMZ32 || fpsm == PSMZ24;
-	uint dst_raw = 0u;
+	bool zte = (fl & F_ZTE) != 0u;
+	uint dst_raw = 0u, dz = 0u;
 	if (alive) {
-		dst_raw = read_raw(fpsm, S.fbp, S.fbw, px, py);
+		dst_raw = load(fp);
+		if (zte) dz = load(zp);
 		if ((fl & F_DATE) != 0u) {
 			bool bit = fb32 ? (dst_raw & 0x80000000u) != 0u : (dst_raw & 0x8000u) != 0u;
 			if (bit != ((fl & F_DATM) != 0u)) alive = false;
 		}
 	}
-	bool zte = (fl & F_ZTE) != 0u;
 	if (alive && zte) {
 		uint zmax = 0xffffffffu;
-		if (S.zpsm == PSMZ24) zmax = 0xffffffu;
-		else if (S.zpsm == PSMZ16 || S.zpsm == PSMZ16S) zmax = 0xffffu;
+		if (zpsm == PSMZ24) zmax = 0xffffffu;
+		else if (zpsm == PSMZ16 || zpsm == PSMZ16S) zmax = 0xffffu;
 		z = min(z, zmax);
-		uint dz = read_raw(S.zpsm, S.zbp, S.fbw, px, py);
-		if ((S.ztst == 2u && z < dz) || (S.ztst == 3u && z <= dz)) alive = false;
+		if ((ztst == 2u && z < dz) || (ztst == 3u && z <= dz)) alive = false;
 	}
-	if (alive && write_z && zte) write_raw(S.zpsm, S.zbp, S.fbw, px, py, z);
+	if (alive && write_z && zte) store(zp, z);
 	if (alive && write_fb) {
 		ivec4 dst;
 		if (fb32) {
@@ -389,19 +397,19 @@ void main() {
 				int((dst_raw >> 10) & 0x1fu) << 3, (dst_raw & 0x8000u) != 0u ? 0x80 : 0);
 		}
 		if ((fl & F_ABE) != 0u && !((fl & F_PABE) != 0u && src.a < 0x80)) {
-			uint bl = S.blend;
+			uint bl = blend;
 			ivec3 ca = blend_sel(bl & 3u, src, dst);
 			ivec3 cb = blend_sel((bl >> 2) & 3u, src, dst);
 			ivec3 cd = blend_sel((bl >> 6) & 3u, src, dst);
 			uint cs = (bl >> 4) & 3u;
-			int alpha = cs == 0u ? src.a : cs == 1u ? dst.a : int(S.fix);
+			int alpha = cs == 0u ? src.a : cs == 1u ? dst.a : int(fix);
 			src.rgb = (((ca - cb) * alpha) >> 7) + cd;
 		}
 		src.rgb = (fl & F_COLCLAMP) != 0u ? clamp(src.rgb, 0, 255) : (src.rgb & 0xff);
 		if ((fl & F_FBA) != 0u) src.a |= 0x80;
 		if (!write_alpha) src.a = dst.a;
 
-		uint o, msk = S.fbmsk;
+		uint o, msk = fbmsk;
 		if (fb32) {
 			o = uint(src.r) | uint(src.g) << 8 | uint(src.b) << 16 | uint(src.a & 0xff) << 24;
 		} else {
@@ -409,7 +417,7 @@ void main() {
 			dst_raw &= 0xffffu;
 			msk = (msk >> 3) & 0x1fu | (msk >> 6) & 0x3e0u | (msk >> 9) & 0x7c00u | (msk >> 16) & 0x8000u;
 		}
-		write_raw(fpsm, S.fbp, S.fbw, px, py, (o & ~msk) | (dst_raw & msk));
+		store(fp, (o & ~msk) | (dst_raw & msk));
 	}
 	endInvocationInterlockARB();
 }
