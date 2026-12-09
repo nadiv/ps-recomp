@@ -7,10 +7,6 @@
 #ifndef LANE_LOCAL_STATE
 #extension GL_KHR_shader_subgroup_ballot : require
 #endif
-// The swizzle tables as private globals rather than const: the copies NIR
-// makes then sit at the top of main, outside the State loop, and still
-// become constant data.
-#define TABLE
 #include "common.glsl"
 #include "draw.glsl"
 
