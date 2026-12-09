@@ -121,7 +121,7 @@ col4 := [16][32]u32 {
 	{401, 409, 433, 441, 465, 473, 497, 505, 403, 411, 435, 443, 467, 475, 499, 507, 405, 413, 437, 445, 469, 477, 501, 509, 407, 415, 439, 447, 471, 479, 503, 511},
 }
 
-is_z :: #force_inline proc(psm: u32) -> bool {return psm & 0x30 == 0x30}
+is_z :: #force_inline proc "contextless" (psm: u32) -> bool {return psm & 0x30 == 0x30}
 
 // Word index of a 32-bit pixel; `bp` in 256-byte blocks, `bw` in 64 pixels.
 // addr32, addr16, addr8 and addr4 are unchecked: every table index is
@@ -339,7 +339,7 @@ write_raw :: #force_inline proc(psm, bp, bw, x, y, v: u32) #no_bounds_check {
 }
 
 // Bits per pixel of a transfer format.
-psm_bits :: proc(psm: u32) -> u32 {
+psm_bits :: proc "contextless" (psm: u32) -> u32 {
 	switch psm {
 	case PSMCT32, PSMZ32: return 32
 	case PSMCT24, PSMZ24: return 24

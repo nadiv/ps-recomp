@@ -1128,7 +1128,7 @@ hw_clut_covers :: proc(t: ^Tex) -> bool {
 
 // A page's width and height in pixels of format psm.
 @(private)
-page_dims :: proc(psm: u32) -> (pw, ph: u32) {
+page_dims :: proc "contextless" (psm: u32) -> (pw, ph: u32) {
 	pw, ph = 64, 32
 	switch psm_bits(psm) {
 	case 16: ph = 64
@@ -1423,8 +1423,9 @@ spans_union :: proc(spans: [][2]u32) -> [2]u32 {
 // of on when given.
 @(private)
 box_visit :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32, test: ^[PAGES]u32 = nil, on: ^Page_Set = nil) -> bool {
-	pw, ph := page_dims(psm)
-	per_row := bw * 64 / pw
+	g := page_geo[psm & 63]
+	pw, ph := u32(1) << g.pws, u32(1) << g.phs
+	per_row := bw * 64 >> g.pws
 	if x1 >= bw * 64 || per_row == 0 {
 		s := page_span(psm, bp, bw, y0, y1)
 		for i in 0 ..< s[1] {
@@ -1432,15 +1433,15 @@ box_visit :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32, test: ^[PAGES]u32 = ni
 		}
 		return false
 	}
-	n := x1 / pw - x0 / pw + 1 + (bp % 32 != 0 ? 1 : 0)
-	for py in y0 / ph ..= y1 / ph {
-		first := bp / 32 + py * per_row + x0 / pw
+	n := x1 >> g.pws - x0 >> g.pws + 1 + (bp % 32 != 0 ? 1 : 0)
+	for py in y0 >> g.phs ..= y1 >> g.phs {
+		first := bp / 32 + py * per_row + x0 >> g.pws
 		for i in 0 ..< n {
 			// Off a page's start a buffer's blocks straddle two pages.
 			blk := ~u32(0)
 			if bp % 32 == 0 {
-				px := x0 / pw + i
-				blk = page_blocks(psm, max(x0, px * pw) - px * pw, max(y0, py * ph) - py * ph, min(x1 - px * pw, pw - 1), min(y1 - py * ph, ph - 1))
+				px := x0 >> g.pws + i
+				blk = geo_blocks(g, max(x0, px * pw) - px * pw, max(y0, py * ph) - py * ph, min(x1 - px * pw, pw - 1), min(y1 - py * ph, ph - 1))
 			}
 			if box_page((first + i) % PAGES, blk, bits, test, on) {return true}
 		}
@@ -1472,20 +1473,61 @@ box_page :: #force_inline proc(p, blk, bits: u32, test: ^[PAGES]u32, on: ^Page_S
 // lie 8 across and 4 down (block32, as addr32 and addr8 place them) or 4
 // across and 8 down (block16 or block16s, as addr16 and addr4 do).
 @(private)
-page_blocks :: proc(psm, x0, y0, x1, y1: u32) -> (m: u32) {
-	pw, ph := page_dims(psm)
-	if x0 == 0 && y0 == 0 && x1 >= pw - 1 && y1 >= ph - 1 {return ~u32(0)}
-	cols := ph * 2 == pw ? u32(8) : 4
-	cw, ch := pw / cols, ph / (32 / cols)
-	zx := is_z(psm) ? u32(24) : 0
-	s16 := psm == PSMCT16S || psm == PSMZ16S
-	for r in y0 / ch ..= y1 / ch {
-		for k in x0 / cw ..= x1 / cw {
-			b := cols == 8 ? block32[r & 3][k & 7] : s16 ? block16s[r & 7][k & 3] : block16[r & 7][k & 3]
-			m |= 1 << (b ~ zx)
+page_blocks :: proc(psm, x0, y0, x1, y1: u32) -> u32 {
+	return geo_blocks(page_geo[psm & 63], x0, y0, x1, y1)
+}
+
+// A format's page and block shape, as page_dims and page_blocks give it:
+// pages 1 << pws by 1 << phs pixels, blocks 1 << cws by 1 << chs, laid out
+// as layout (0 block32, 1 block16, 2 block16s), the block numbers xor 24
+// for a depth format (z).
+@(private)
+Page_Geo :: struct {
+	pws, phs, cws, chs, layout: u8,
+	z:                          bool,
+}
+
+// page_geo by PSM (a 6-bit field). page_rows[l][r0][r1] holds the blocks
+// of layout l in block rows r0..r1, page_cols[l][k0][k1] those in block
+// columns k0..k1: a box's blocks are the blocks in both.
+@(private)
+page_geo: [64]Page_Geo
+@(private)
+page_rows, page_cols: [3][8][8]u32
+
+@(private, init)
+page_geo_init :: proc "contextless" () {
+	for psm in u32(0) ..< 64 {
+		pw, ph := page_dims(psm)
+		cols := ph * 2 == pw ? u32(8) : 4
+		cw, ch := pw / cols, ph / (32 / cols)
+		layout := u8(cols == 8 ? 0 : psm == PSMCT16S || psm == PSMZ16S ? 2 : 1)
+		page_geo[psm] = {u8(intrinsics.count_trailing_zeros(pw)), u8(intrinsics.count_trailing_zeros(ph)), u8(intrinsics.count_trailing_zeros(cw)), u8(intrinsics.count_trailing_zeros(ch)), layout, is_z(psm)}
+	}
+	for l in 0 ..< 3 {
+		cols := l == 0 ? 8 : 4
+		for r in 0 ..< 32 / cols {
+			for k in 0 ..< cols {
+				b := l == 0 ? block32[r][k] : l == 2 ? block16s[r][k] : block16[r][k]
+				for a in 0 ..< 8 {
+					for e in 0 ..< 8 {
+						if a <= r && r <= e {page_rows[l][a][e] |= 1 << b}
+						if a <= k && k <= e {page_cols[l][a][e] |= 1 << b}
+					}
+				}
+			}
 		}
 	}
-	return
+}
+
+// page_blocks for a format of shape g.
+@(private)
+geo_blocks :: #force_inline proc "contextless" (g: Page_Geo, x0, y0, x1, y1: u32) -> u32 {
+	if x0 == 0 && y0 == 0 && x1 >= (u32(1) << g.pws) - 1 && y1 >= (u32(1) << g.phs) - 1 {return ~u32(0)}
+	m := page_rows[g.layout][(y0 >> g.chs) & 7][(y1 >> g.chs) & 7] & page_cols[g.layout][(x0 >> g.cws) & 7][(x1 >> g.cws) & 7]
+	// A depth format's block numbers are block32's or block16's xor 24:
+	// bytes 0 and 3 of the mask change places, and 1 and 2.
+	return g.z ? intrinsics.byte_swap(m) : m
 }
 
 // The bits of local memory's words a draw can change in a frame of format
