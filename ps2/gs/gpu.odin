@@ -329,8 +329,16 @@ hw: struct {
 	// page's words written since its last copy (all of them until the first
 	// copy): a page's copy is current for a read of none of them, as a
 	// PSMT4HL texture's read of the top byte of a PSMZ24 buffer drawn since.
+	// snap_wblk holds, the same way, the page's blocks (a bit by block
+	// number) written since its last copy: a copy is current too for a read
+	// of none of them, as a sprite's read of the half of a page an earlier
+	// sprite of a downscale did not draw. snap_rblk holds the blocks the
+	// primitive hw_snap is called for reads, set by tex_box_spans and
+	// cleared by hw_snap for each page it visits.
 	snap:                core.Vk_Buf,
 	snap_wbits:          [PAGES]u32,
+	snap_wblk:           [PAGES]u32,
+	snap_rblk:           [PAGES]u32,
 	// The transfer being gathered into one dispatch.
 	up:                  struct {
 		active:                                bool,
@@ -1124,15 +1132,33 @@ box_axis :: proc(a0, a1: i32, wm, size, lo, hi: u32) -> (r: [2][2]i32, n: int) {
 	return {{i32(hi), i32(m & lo | hi)}, {}}, 1
 }
 
-// The pages of level 0 a primitive of kind samples, for hw_snap: the box of
-// its vertices' texture coordinates, one texel wider each way (bilinear's
-// second tap, the interpolation's rounding), under the texture's wrap, as
-// one span per row of pages and range of columns. Perspective interpolation
-// with every Q above 0 keeps each sample's coordinates inside that box; a
-// sprite divides both corners by its second vertex's Q (hw_draw). ok is
-// false where the box bounds nothing: points and lines, a Q of 0 or below
-// (or NaN), levels past 0 in use, a base off a page's start, a texture not
-// a power of two a side or wider than its buffer.
+// The level every pixel of a primitive samples, as prim.frag's tex_lod and
+// sample_tex pick it: level 0 without mipmapping; with it, where the LOD is
+// K alone (UV, so Q is 1, or LCM), the level K rounds or truncates to under
+// MXL. one is false where the level can differ by pixel (the LOD takes Q)
+// or two levels blend.
+@(private)
+tex_one_level :: proc(c: ^Ctx) -> (lv: u32, one: bool) {
+	t := &c.tex
+	if t.mmin < 2 || t.mmin > 5 || t.mxl == 0 {return 0, true}
+	if !c.fst && !t.lcm {return 0, false}
+	lod := t.k << 19 // 1/16ths to 1/2^23ths
+	if lod <= 0 {return 0, true}
+	if t.mmin == 2 || t.mmin == 4 {return min(u32(lod + 1 << 22) >> 23, t.mxl), true}
+	lv = min(u32(lod) >> 23, t.mxl)
+	return lv, lv == t.mxl || (lod >> 15) & 0xff == 0
+}
+
+// The pages of the level a primitive of kind samples (tex_one_level), for
+// hw_snap: the box of its vertices' texture coordinates at that level, one
+// texel wider each way (bilinear's second tap, the interpolation's
+// rounding), under the texture's wrap, as one span per row of pages and
+// range of columns. Perspective interpolation with every Q above 0 keeps
+// each sample's coordinates inside that box; a sprite divides both corners
+// by its second vertex's Q (hw_draw). ok is false where the box bounds
+// nothing: points and lines, a Q of 0 or below (or NaN), a level that
+// differs by pixel, a base off a page's start, a texture not a power of two
+// a side or wider than its buffer.
 @(private)
 tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: bool) {
 	t := &c.tex
@@ -1142,8 +1168,14 @@ tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: b
 	case 6: nv = 2
 	case: return
 	}
-	if t.mmin >= 2 && t.mxl > 0 || t.tbp % 32 != 0 {return}
-	if t.w & (t.w - 1) != 0 || t.h & (t.h - 1) != 0 {return}
+	lv, one := tex_one_level(c)
+	if !one {return}
+	bp, bw := t.mtbp[lv], t.mtbw[lv]
+	w, h := max(t.w >> lv, 1), max(t.h >> lv, 1)
+	minu, maxu, minv, maxv := t.minu, t.maxu, t.minv, t.maxv
+	if t.wms == 2 {minu, maxu = minu >> lv, maxu >> lv}
+	if t.wmt == 2 {minv, maxv = minv >> lv, maxv >> lv}
+	if bp % 32 != 0 || w & (w - 1) != 0 || h & (h - 1) != 0 {return}
 	lo, hi := [2]f32{max(f32), max(f32)}, [2]f32{-max(f32), -max(f32)}
 	for &v in queue[:nv] {
 		uv := [2]f32{v.u, v.v}
@@ -1154,12 +1186,13 @@ tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: b
 		}
 		lo, hi = linalg.min(lo, uv), linalg.max(hi, uv)
 	}
+	lo, hi = lo / f32(u32(1) << lv), hi / f32(u32(1) << lv)
 	BIG :: f32(1 << 20)
 	if !(lo.x > -BIG && lo.y > -BIG && hi.x < BIG && hi.y < BIG) {return}
-	xs, nx := box_axis(i32(math.floor(lo.x)) - 1, i32(math.floor(hi.x)) + 1, t.wms, t.w, t.minu, t.maxu)
-	ys, ny := box_axis(i32(math.floor(lo.y)) - 1, i32(math.floor(hi.y)) + 1, t.wmt, t.h, t.minv, t.maxv)
+	xs, nx := box_axis(i32(math.floor(lo.x)) - 1, i32(math.floor(hi.x)) + 1, t.wms, w, minu, maxu)
+	ys, ny := box_axis(i32(math.floor(lo.y)) - 1, i32(math.floor(hi.y)) + 1, t.wmt, h, minv, maxv)
 	pw, ph := page_dims(t.psm)
-	per_row := t.tbw
+	per_row := bw
 	if t.psm == PSMT8 || t.psm == PSMT4 {per_row >>= 1}
 	for x in xs[:nx] {
 		if per_row == 0 || u32(x[1]) / pw >= per_row {return}
@@ -1169,8 +1202,20 @@ tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: b
 			for x in xs[:nx] {
 				if n == len(spans) {return 0, false}
 				px := u32(x[0]) / pw
-				spans[n] = {t.tbp / 32 + py * per_row + px, u32(x[1]) / pw - px + 1}
+				spans[n] = {bp / 32 + py * per_row + px, u32(x[1]) / pw - px + 1}
 				n += 1
+			}
+		}
+	}
+	// The blocks the box reaches in each page, for hw_snap.
+	for y in ys[:ny] {
+		for py in u32(y[0]) / ph ..= u32(y[1]) / ph {
+			ly0, ly1 := max(u32(y[0]), py * ph) - py * ph, min(u32(y[1]) - py * ph, ph - 1)
+			for x in xs[:nx] {
+				for px in u32(x[0]) / pw ..= u32(x[1]) / pw {
+					lx0, lx1 := max(u32(x[0]), px * pw) - px * pw, min(u32(x[1]) - px * pw, pw - 1)
+					hw.snap_rblk[(bp / 32 + py * per_row + px) % PAGES] |= page_blocks(t.psm, lx0, ly0, lx1, ly1)
+				}
 			}
 		}
 	}
@@ -1200,6 +1245,7 @@ box_write :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32) {
 			p := (s[0] + i) % PAGES
 			hw.page_seq[p] = hw.seq
 			hw.snap_wbits[p] |= bits
+			hw.snap_wblk[p] = ~u32(0)
 		}
 		return
 	}
@@ -1210,8 +1256,36 @@ box_write :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32) {
 			p := (first + i) % PAGES
 			hw.page_seq[p] = hw.seq
 			hw.snap_wbits[p] |= bits
+			// Off a page's start a buffer's blocks straddle two pages.
+			blk := ~u32(0)
+			if bp % 32 == 0 {
+				px := x0 / pw + i
+				blk = page_blocks(psm, max(x0, px * pw) - px * pw, max(y0, py * ph) - py * ph, min(x1 - px * pw, pw - 1), min(y1 - py * ph, ph - 1))
+			}
+			hw.snap_wblk[p] |= blk
 		}
 	}
+}
+
+// The blocks of a page, a bit by block number, holding its pixels
+// (x0, y0)..(x1, y1), page-relative, in format psm: the page's 32 blocks
+// lie 8 across and 4 down (block32, as addr32 and addr8 place them) or 4
+// across and 8 down (block16 or block16s, as addr16 and addr4 do).
+@(private)
+page_blocks :: proc(psm, x0, y0, x1, y1: u32) -> (m: u32) {
+	pw, ph := page_dims(psm)
+	if x0 == 0 && y0 == 0 && x1 >= pw - 1 && y1 >= ph - 1 {return ~u32(0)}
+	cols := ph * 2 == pw ? u32(8) : 4
+	cw, ch := pw / cols, ph / (32 / cols)
+	zx := is_z(psm) ? u32(24) : 0
+	s16 := psm == PSMCT16S || psm == PSMZ16S
+	for r in y0 / ch ..= y1 / ch {
+		for k in x0 / cw ..= x1 / cw {
+			b := cols == 8 ? block32[r & 3][k & 7] : s16 ? block16s[r & 7][k & 3] : block16[r & 7][k & 3]
+			m |= 1 << (b ~ zx)
+		}
+	}
+	return
 }
 
 // The bits of local memory's words a draw can change in a frame of format
@@ -1278,6 +1352,7 @@ pages_write :: proc(span: [2]u32) {
 		p := (span[0] + i) % PAGES
 		hw.page_seq[p] = hw.seq
 		hw.snap_wbits[p] = 0xffffffff
+		hw.snap_wblk[p] = ~u32(0)
 	}
 }
 
@@ -1340,15 +1415,17 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 // Copy the pages of span, in every layer, to the same addresses in hw.snap,
 // after every command before and ahead of every command after. Only pages
 // with bits of rbits (the bits the texture reads, tex_rbits) written since
-// their last copy are copied; a page skipped keeps its written bits for a
-// later read. None to copy records nothing.
+// their last copy are copied, and with blk only those with a block of
+// hw.snap_rblk among them; a page skipped keeps its written bits and blocks
+// for a later read. None to copy records nothing.
 @(private)
-hw_snap :: proc(spans: [][2]u32, rbits: u32) {
+hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
 	layers := hw.scale * hw.scale
 	if hw.snap.buf == 0 {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 		for &b in hw.snap_wbits {b = 0xffffffff}
+		for &b in hw.snap_wblk {b = ~u32(0)}
 	}
 	// Runs of stale pages, first page and count; a run never wraps. A page
 	// in two spans is copied once: the first marks it current. Only
@@ -1359,8 +1436,10 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32) {
 	for span in spans {
 		for i in 0 ..< span[1] {
 			p := (span[0] + i) % PAGES
-			if hw.snap_wbits[p] & rbits == 0 {continue}
-			hw.snap_wbits[p] = 0
+			rb := blk ? hw.snap_rblk[p] : ~u32(0)
+			hw.snap_rblk[p] = 0
+			if hw.snap_wbits[p] & rbits == 0 || hw.snap_wblk[p] & rb == 0 {continue}
+			hw.snap_wbits[p], hw.snap_wblk[p] = 0, 0
 			hw.snap_pages += 1
 			if nr > 0 && runs[nr - 1][0] + runs[nr - 1][1] == p {
 				runs[nr - 1][1] += 1
@@ -1648,9 +1727,9 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 				// dec_seq behind when the texture meets the frame).
 				box: [128][2]u32 = ---
 				if nb, ok := tex_box_spans(c, kind, &box); ok {
-					hw_snap(box[:nb], tex_rbits(t.psm))
+					hw_snap(box[:nb], tex_rbits(t.psm), true)
 				} else {
-					hw_snap(levels[:nl], tex_rbits(t.psm))
+					hw_snap(levels[:nl], tex_rbits(t.psm), false)
 				}
 				f += {.SNAP}
 				st.flags = transmute(u32)f

@@ -127,6 +127,11 @@ CASES := [?]Case {
 	{"mask ct32", mask_ct32},
 	{"mask fbmsk", mask_fbmsk},
 	{"box far", box_far},
+	{"box far lod 0", box_far_lod0},
+	{"box far lod 1", box_far_lod1},
+	{"box region repeat lod 1", box_region_rep_lod1},
+	{"box blocks", box_blocks},
+	{"box blocks near", box_blocks_near},
 	{"box bilinear", box_bilinear},
 	{"box repeat", box_repeat},
 	{"box region", box_region},
@@ -597,6 +602,76 @@ box_far :: proc() {
 	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
 }
 
+// Box far under nearest mipmap nearest, MXL 1, level 1 on the frame: with
+// K 0 and UV (no Q) every pixel samples level 0, so the copies are box
+// far's, the UV box's pages alone.
+@(private = "file")
+box_far_lod0 :: proc() {
+	box_far_lod0_setup()
+	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
+}
+
+@(private = "file")
+box_far_lod0_setup :: proc() {
+	box_far_setup()
+	gs.gs_write(0x34, 4 << 14) // MIPTBP1_1: level 1 at page 0
+	gs.gs_write(0x14, 1 << 2 | 2 << 6) // TEX1_1: MXL 1, nearest mipmap nearest, K 0
+}
+
+// Box far under LCM with K 1.0: every pixel samples level 1, at page 0, so
+// the sprites read texels 0..W/2 x 0..16 and 64..80 there, not the UV box.
+@(private = "file")
+box_far_lod1 :: proc() {
+	box_far_lod1_setup()
+	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
+}
+
+@(private = "file")
+box_far_lod1_setup :: proc() {
+	box_far_setup()
+	gs.gs_write(0x34, 4 << 14) // MIPTBP1_1: level 1 at page 0
+	gs.gs_write(0x14, 1 | 1 << 2 | 2 << 6 | 16 << 32) // TEX1_1: LCM, MXL 1, nearest mipmap nearest, K 1.0
+}
+
+// Clamp. A sprite over frame pixels 0..15 x 0..7, then texels 40..55 x
+// 16..23 of the same page to frame rows 64..71: with a pixel's and a
+// texel's margin the 8 x 8 blocks read miss those written, so after the
+// first pass no page is copied. Near reads texels 8..23 x 0..7, blocks the
+// sprite writes: page 0 every pass.
+@(private = "file")
+box_blocks :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_pass(p)}
+}
+
+@(private = "file")
+box_blocks_near :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_near_pass(p)}
+}
+
+@(private = "file")
+box_blocks_pass :: proc(p: u64) {blocks_pass(p, 40, 16)}
+
+@(private = "file")
+box_blocks_near_pass :: proc(p: u64) {blocks_pass(p, 8, 0)}
+
+// Pass p: the sprite over pixels 0..15 x 0..7 in a colour of its pass,
+// then texels u..u + 15 x v..v + 7 to frame pixels 0..15 x 64..71.
+@(private = "file")
+blocks_pass :: proc(p, u, v: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, box_rgba(p, 5))
+	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x05, 16 << 4 | (8 << 4) << 16 | p << 32) // XYZ2 (16, 8)
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, u << 4 + 8 | (v << 4 + 8) << 16) // UV
+	gs.gs_write(0x05, (64 << 4) << 16 | p << 32) // XYZ2 (0, 64)
+	gs.gs_write(0x03, (u + 16) << 4 + 8 | ((v + 8) << 4 + 8) << 16)
+	gs.gs_write(0x05, 16 << 4 | (72 << 4) << 16 | p << 32) // XYZ2 (16, 72)
+}
+
 @(private = "file")
 box_far_setup :: proc() {
 	picture(0, 4, W, 256)
@@ -674,6 +749,31 @@ box_region_rep_pass :: proc(p: u64) {
 	tex_rows(128, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
 	gs.gs_write(0x08, 3 | 3 << 2 | 63 << 4 | 64 << 14 | 31 << 24 | 32 << 34) // CLAMP_1: fix u 64, v 32
 	tex_rows(192, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
+}
+
+// Region repeat at level 1 (LCM, K 1.0, level 1 at page 0): the GS masks
+// a level's texel coordinates with MSK and FIX unshifted, unlike region
+// clamp's MIN and MAX (sample_level in prim.frag). V 100.5..132.5 is 50..66
+// at level 1, masked by 31: rows 0..31 of page 0, of which the fill writes
+// rows 24..31 just before (blocks 16..31 with its pixel's margin). A mask
+// shifted to 15 would read rows 0..15 alone, blocks the fill misses.
+@(private = "file")
+box_region_rep_lod1 :: proc() {
+	box_region_rep_lod1_setup()
+	for p in 1 ..= u64(PASSES) {box_region_rep_lod1_pass(p)}
+}
+
+@(private = "file")
+box_region_rep_lod1_setup :: proc() {
+	box_region_rep_setup()
+	gs.gs_write(0x34, 4 << 14) // MIPTBP1_1: level 1 at page 0
+	gs.gs_write(0x14, 1 | 1 << 2 | 2 << 6 | 16 << 32) // TEX1_1: LCM, MXL 1, nearest mipmap nearest, K 1.0
+}
+
+@(private = "file")
+box_region_rep_lod1_pass :: proc(p: u64) {
+	fill_rows(24, 8, box_rgba(p, 8), p)
+	tex_rows(128, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
 }
 
 // Region repeat on v, mask 63 and fix 128: v 100.5..132.5 reaches rows
@@ -1839,8 +1939,12 @@ dec_fresh :: proc(scale: u32) {
 // frame is copied each pass; levels apart from the frame not at all. Box
 // far copies only the pages of each sprite's UV box, a texel wider: rows
 // 0..33 (pages 0..7) and 127..161 (pages 12..23), 20 a pass; copying every
-// written page took 36. Box region repeat copies page 0, then page 5, 2 a
-// pass; copying the whole texture's written pages took more.
+// written page took 36. Box far lod 0 copies as box far. Box far lod 1
+// copies the written pages of the level 1 box, rows 0..17 and 63..81 at
+// half width: pages 0..2 and 8..10, 6 a pass. Box blocks copies nothing
+// after the first pass: the blocks it reads miss those written; box blocks
+// near copies page 0 a pass. Box region repeat copies page 0, then page 5,
+// 2 a pass; copying the whole texture's written pages took more.
 @(private = "file")
 snap_pages :: proc(scale: u32) {
 	Snap :: struct {
@@ -1861,7 +1965,12 @@ snap_pages :: proc(scale: u32) {
 		{"mask ct32", mask_ct32_setup, alpha_rows, true, 4 * N, 8 * N},
 		{"mask fbmsk", mask_fbmsk_setup, alpha_rows, true, 0, 0},
 		{"box far", box_far_setup, box_far_pass, true, 20 * N, 20 * N},
+		{"box far lod 0", box_far_lod0_setup, box_far_pass, true, 20 * N, 20 * N},
+		{"box far lod 1", box_far_lod1_setup, box_far_pass, true, 6 * N, 6 * N},
+		{"box blocks", box_far_setup, box_blocks_pass, true, 0, 0},
+		{"box blocks near", box_far_setup, box_blocks_near_pass, true, N, N},
 		{"box region repeat", box_region_rep_setup, box_region_rep_pass, true, 2 * N, 2 * N},
+		{"box region repeat lod 1", box_region_rep_lod1_setup, box_region_rep_lod1_pass, true, N, N},
 	}
 	for c in cases {
 		c.setup()
