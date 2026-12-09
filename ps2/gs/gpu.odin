@@ -257,6 +257,10 @@ hw: struct {
 	out_mem:             vk.DeviceMemory,
 	rendering:           bool, // inside vkCmdBeginRendering
 	barrier_due:         bool, // a memory barrier must precede the next command
+	up_due:              bool, // barrier_due is set by hoisted uploads only (hw_flush_upload)
+	drawn:               bool, // draws recorded since the last barrier, their pages perhaps not in dirty/tex_read
+	up_pages:            Page_Set, // pages hoisted uploads wrote since the last barrier
+	clut_src:            Page_Set, // pages the CLUT loads queued since the last run read
 	batch:               int, // first vertex not yet drawn
 	// The union of the GS scissors of the vertices since batch, in GS
 	// pixels (x0, y0, x1, y1 inclusive); empty while x1 < x0.
@@ -302,10 +306,15 @@ hw: struct {
 	// order, so a primitive writing one of them could land before an earlier
 	// primitive's read: the write waits for the barrier.
 	tex_read:            Page_Set,
+	// The depth pages the draws since the last barrier test without writing
+	// them (ZTE with ZMSK): in no other set, which an upload ahead of the
+	// open pass must miss as it misses tex_read.
+	z_read:              Page_Set,
 	tex_reads:           [7][2]u32, // the current state's levels read from local memory
 	tex_nreads:          int,
 	tex_ok:              bool, // the current state's levels read from local memory miss dirty
 	fb_pages, z_pages:   [2]u32, // first page, count
+	zr_pages:            [2]u32, // the current state's depth pages tested and not written (ZTE, ZMSK)
 	tex_meet:            bool, // a level of the current state's texture shares a page with its frame or depth buffer
 	snap_pages:          u64, // pages hw_snap has copied, one layer each (tests/gs_hw)
 	// Primitives whose texture shares a page with their frame or depth
@@ -483,8 +492,9 @@ hw_prim_create :: proc(pack: bool) {
 @(private)
 hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	core.vk_barrier(cmd)
-	hw.dirty, hw.tex_read = {}, {}
+	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
+	hw.up_pages, hw.up_due, hw.drawn = {}, false, false
 }
 
 @(private)
@@ -499,7 +509,7 @@ hw_begin_slot :: proc() {
 	assert(hw.clut_npend == 0, "gs: CLUT loads left pending past a slot")
 	clear(&hw_cluts) // their copies are in the other slot's ring
 	hw.rendering = false
-	hw.barrier_due = true // orders this slot after the previous one
+	hw.barrier_due, hw.up_due = true, false // orders this slot after the previous one
 }
 
 @(private)
@@ -551,6 +561,7 @@ hw_flush_draws :: proc() {
 			r := vk.Rect2D{{i32(x0), i32(y0)}, {u32(x1 - x0), u32(y1 - y0)}}
 			vk.CmdSetScissor(s.cmd, 0, 1, &r)
 			vk.CmdDraw(s.cmd, u32(n), 1, u32(hw.batch), 0)
+			hw.drawn = true
 		}
 	}
 	hw.batch = s.nverts
@@ -601,7 +612,7 @@ hw_clut_run :: proc() {
 		vk.CmdDispatch(s.cmd, 512 / 64, 1, 1)
 	}
 	hw.clut_half ~= 1
-	hw.barrier_due = true
+	hw.barrier_due, hw.up_due = true, false
 	hw_clut_open()
 }
 
@@ -613,6 +624,7 @@ hw_clut_open :: proc() {
 	hw.clut_run, hw.clut_copy0 = s.njobs, s.ncluts
 	hw.clut_now = clut_one(CLUT_CUR)
 	hw.clut_nouts, hw.clut_serial = 0, false
+	hw.clut_src = {}
 }
 
 // Write the run's tables at word nlists of the slot's lists, as
@@ -712,8 +724,8 @@ clut_iv_add :: proc(t: ^Clut_List, e: u32) {
 @(private)
 hw_split :: proc() {
 	hw_close_pass()
-	hw.barrier_due = true
-	hw.dirty, hw.tex_read = {}, {}
+	hw.barrier_due, hw.up_due = true, false
+	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
 
@@ -725,7 +737,7 @@ hw_dispatch :: proc(p: vk.Pipeline, pc: ^$T, gx, gy: u32) where size_of(T) <= 12
 	vk.CmdBindPipeline(cmd, .COMPUTE, p)
 	vk.CmdPushConstants(cmd, hw.comp_layout, {.COMPUTE}, 0, size_of(T), pc)
 	vk.CmdDispatch(cmd, gx, gy, 1)
-	hw.barrier_due = true
+	hw.barrier_due, hw.up_due = true, false
 }
 
 @(private)
@@ -750,7 +762,28 @@ hw_flush_upload :: proc() {
 	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
 	pages_write(span)
 	if tex_hook_on {tdump_flushed(span)}
-	hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1)
+	// An upload no queued work touches runs now, ahead of the open pass's
+	// draws and CLUT loads (recorded at hw_close_pass), and the pass goes on.
+	// The draws and loads before it in GS order do not see its pages: none
+	// writes them (dirty) or reads them (tex_read, z_read, clut_src). Those after it
+	// are recorded behind the barrier barrier_due puts before the next draw
+	// or load, so they see the new data. Back-to-back uploads share one
+	// barrier unless their pages meet (up_pages: their writes may overlap).
+	if pages_hit(&hw.dirty, span) || pages_hit(&hw.tex_read, span) || pages_hit(&hw.z_read, span) || pages_hit(&hw.clut_src, span) {
+		hw_dispatch(hw.upload, &pc, (u.count + 63) / 64, 1)
+		return
+	}
+	assert(!hw.rendering, "gs: upload hoisted into a recording pass")
+	if (hw.barrier_due && !hw.up_due) || hw.drawn || pages_hit(&hw.up_pages, span) {
+		// Not hw_barrier: the open pass's draws keep their pages in dirty and tex_read.
+		core.vk_barrier(s.cmd)
+		hw.up_pages, hw.drawn = {}, false
+	}
+	vk.CmdBindPipeline(s.cmd, .COMPUTE, hw.upload)
+	vk.CmdPushConstants(s.cmd, hw.comp_layout, {.COMPUTE}, 0, size_of(pc), &pc)
+	vk.CmdDispatch(s.cmd, (u.count + 63) / 64, 1, 1)
+	pages_mark(&hw.up_pages, span)
+	hw.barrier_due, hw.up_due = true, true
 }
 
 @(private)
@@ -887,6 +920,7 @@ hw_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
 	// pass first if one of them drew into its source.
 	if n != 0 && pages_hit(&hw.dirty, src) {hw_split()}
 	hw_clut_dispatch(cpsm, cbp, cbw, cou, cov, csm2, n, base, true)
+	if n != 0 {pages_mark(&hw.clut_src, src)} // after: an overflow in the dispatch opens a new run
 	hw.clut_key, hw.clut_seq = key, hw.seq
 	if n != 0 {hw_cluts[key] = {hw.seq, hw.clut_off}}
 }
@@ -1468,7 +1502,7 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 		}
 	}
 	if n > 0 {vk.CmdCopyBuffer(s.cmd, hw.vram.buf, hw.snap.buf, u32(n), &r[0])}
-	hw.barrier_due = true
+	hw.barrier_due, hw.up_due = true, false
 }
 
 // The decoded copy of a state's texture, decoding it now when there is no
@@ -1689,6 +1723,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 	if hw.state_ok && st == hw.state && (!c.tme || hw.dec_seq == hw.seq) {return hw.state_idx}
 	fb := page_span(c.fpsm, c.fbp, c.fbw, st.sy0, st.sy1)
 	z := c.zte && !c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
+	zr := c.zte && c.zmsk ? page_span(c.zpsm, c.zbp, c.fbw, st.sy0, st.sy1) : {}
 	levels: [7][2]u32
 	nl := 0
 	if c.tme {levels, nl = tex_spans(t)}
@@ -1744,7 +1779,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 	hw.state_idx = u32(s.nstates)
 	([^]Hw_State)(s.states.ptr)[s.nstates] = st
 	s.nstates += 1
-	hw.fb_pages, hw.z_pages, hw.tex_meet = fb, z, meet
+	hw.fb_pages, hw.z_pages, hw.zr_pages, hw.tex_meet = fb, z, zr, meet
 	// A decoded texture reads hw.dec, a snapped one hw.snap: neither reads
 	// the pages a later primitive writes.
 	hw.tex_reads, hw.tex_nreads = levels, c.tme && st.dec == 0 && !meet ? nl : 0
@@ -1871,6 +1906,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		pages_mark_owner(hw.fb_pages, hw.fb_key)
 		pages_mark_owner(hw.z_pages, hw.z_key)
 		for l in hw.tex_reads[:hw.tex_nreads] {pages_mark(&hw.tex_read, l)}
+		pages_mark(&hw.z_read, hw.zr_pages)
 		hw.fb_marked, hw.tex_ok = true, false
 	}
 
@@ -2161,7 +2197,7 @@ hw_snap_copy :: proc(b: core.Vk_Buf, save: bool) {
 		vk.CmdCopyBuffer(cmd, b.buf, hw.vram.buf, 1, &r[0])
 		vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r[1])
 	}
-	hw.barrier_due = true
+	hw.barrier_due, hw.up_due = true, false
 	hw.clut_ok = false // the slot's ring copy is of the CLUT before
 	if !save {pages_write({0, PAGES})}
 }
@@ -2222,7 +2258,7 @@ hw_state_get :: proc(d: []u8, pos: ^int) {
 	}
 	r := vk.BufferCopy{vk.DeviceSize(vsize), vk.DeviceSize(hw.clut_half * CLUT_SIZE), vk.DeviceSize(csize)}
 	vk.CmdCopyBuffer(cmd, b.buf, hw.clut_cur.buf, 1, &r)
-	hw.barrier_due = true
+	hw.barrier_due, hw.up_due = true, false
 	hw.clut_ok = false
 	pages_write({0, PAGES})
 }

@@ -12,7 +12,12 @@
 // its frame and then writes over the texture with another draw in the same
 // pass; two draw over a texture and then sample it with another state, one
 // read from local memory and one decoded (earlier draw below is the same
-// for a texture on its frame, read from a copy). The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
+// for a texture on its frame, read from a copy). Two upload between the
+// draws of one pass, which the GPU GS runs ahead of the pass's queued draws
+// when none of them touches its pages: over a texture a queued draw
+// samples (it must wait), beside a queued draw then over its frame (the
+// first goes ahead, the second must wait), and over a depth buffer a queued
+// draw tests and does not write (it must wait). The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
 // nothing, an upload, a draw, a depth-only draw,
 // or a partial load of another key between (the GPU GS skips a repeat
 // whose source pages nobody wrote), and draw with no load after a save
@@ -118,6 +123,9 @@ CASES := [?]Case {
 	{"read then write", read_then_write},
 	{"raw local", raw_local},
 	{"raw decoded", raw_decoded},
+	{"upload read", upload_read},
+	{"upload apart", upload_apart},
+	{"upload z read", upload_z_read},
 	{"earlier draw", earlier_draw},
 	{"earlier draw repeat", earlier_repeat},
 	{"untouched", untouched},
@@ -253,6 +261,8 @@ ZMSK :: 1 << 32
 PSMCT16 :: 0x02
 @(private = "file")
 PSMT8 :: 0x13
+@(private = "file")
+PSMZ32 :: 0x30
 @(private = "file")
 PSMT4 :: 0x14
 
@@ -875,6 +885,89 @@ raw_local :: proc() {
 		gs.gs_write(0x03, W << 4 + 8 | 8 << 16)
 		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
 	}
+}
+
+// UPLOAD_PASSES passes, each two frames of its own (28 pages each, from
+// page 64): upload_read, upload_apart and upload_z_read.
+@(private = "file")
+UPLOAD_PASSES :: 7
+
+// Per pass a sprite samples the picture at pages 0..31 (region clamp, read
+// from local memory) into one frame, the picture is uploaded again (another
+// salt), and a second sprite samples it into the other frame: the first
+// must see the old picture and the second the new. The GPU GS runs an
+// upload no queued draw touches ahead of the open pass's draws: this one
+// meets the first sprite's texture pages, so it must wait for the sprite.
+@(private = "file")
+upload_read :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(UPLOAD_PASSES) {
+		f := 64 + 56 * p
+		setup(f | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		upload_sample()
+		picture(0, 4, W, 256, salt = u32(p) + 1)
+		gs.gs_write(0x4c, f + 28 | 4 << 16) // FRAME_1
+		upload_sample()
+	}
+}
+
+// Per pass an untextured sprite into one frame, then two uploads: the
+// picture at pages 0..31 again (no queued draw touches it: the GPU GS runs
+// it ahead of the sprite) and 64 rows over the sprite's frame (which the
+// sprite wrote: it must land after it), then a second sprite samples the
+// picture into the other frame and must see the new one.
+@(private = "file")
+upload_apart :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(UPLOAD_PASSES) {
+		f := 64 + 56 * p
+		setup(f | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x302010 + p * 0x030507)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+		picture(0, 4, W, 256, salt = u32(p) + 1)
+		picture(f * 32, 4, W, 64, salt = u32(p) + 100)
+		gs.gs_write(0x4c, f + 28 | 4 << 16) // FRAME_1
+		upload_sample()
+	}
+}
+
+// Per pass a depth buffer at pages 0..31 (PSMZ32) is uploaded, an
+// untextured sprite tests against it (ZTST GEQUAL, ZMSK: no depth write)
+// into one frame, the depth buffer is uploaded again (another salt), and a
+// second sprite tests against it into the other frame: the first must test
+// the old depths and the second the new. The upload meets no page a queued
+// draw writes or samples, only the depth pages the first sprite reads.
+@(private = "file")
+upload_z_read :: proc() {
+	ZTE_GEQUAL :: 1 << 16 | 2 << 17
+	for p in 0 ..< u64(UPLOAD_PASSES) {
+		f := 64 + 56 * p
+		picture(0, 4, W, H, PSMZ32, salt = u32(p) + 200)
+		setup(f | 4 << 16, ZMSK, ZTE_GEQUAL, 0, 0)
+		for k in u64(0) ..< 2 {
+			gs.gs_write(0x00, 6) // PRIM: SPRITE
+			gs.gs_write(0x01, 0x80000000 | 0x103020 + (2 * p + k) * 0x050307)
+			gs.gs_write(0x05, 0x80000000 << 32) // XYZ2 (0, 0), z 2^31
+			gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 0x80000000 << 32) // XYZ2 (W, H)
+			if k == 0 {
+				picture(0, 4, W, H, PSMZ32, salt = u32(p) + 300)
+				gs.gs_write(0x4c, f + 28 | 4 << 16) // FRAME_1
+			}
+		}
+	}
+}
+
+// A sprite over the frame, (0, 0) to (W, H), sampling texels (0, 0) to (W, H).
+@(private = "file")
+upload_sample :: proc() {
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, 8 | 8 << 16) // UV
+	gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x03, W << 4 + 8 | (H << 4 + 8) << 16)
+	gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
 }
 
 // As raw_local, on a decoded CT32 texture (128 x 64 at page 200, repeat):
