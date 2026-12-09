@@ -78,7 +78,10 @@
 // and GEQUAL and GREATER sprites alone (tested before the interlock), each
 // with the count of primitives drawn so checked. One stacks 64 alpha-blended
 // sprites in one pass, each blending onto the one before: a frame read inside
-// the interlock that skips the coherent load keeps a stale colour.
+// the interlock that skips the coherent load keeps a stale colour. Another
+// stacks them on a PSMCT16 frame, each a pixel right of the one before, so
+// the two pixels sharing a word differ at each sprite's left edge: a
+// pixel's store must leave its neighbour's half as it stands.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -172,6 +175,7 @@ CASES := [?]Case {
 	{"box region fix", box_region_fix},
 	{"box region low", box_region_low},
 	{"blend stack", blend_stack},
+	{"blend stack 16", blend_stack16},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -510,6 +514,25 @@ blend_stack :: proc() {
 		gs.gs_write(0x00, 6 | 1 << 6) // PRIM: SPRITE, ABE
 		gs.gs_write(0x01, 0x40 << 24 | p * 0x050709 & 0xffffff)
 		gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
+	}
+	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
+}
+
+// blend_stack on a PSMCT16 frame, each sprite starting a pixel right of the
+// one before. Two neighbouring pixels share a word, and the sprites that
+// cover the two differ at each sprite's left edge: a pixel's store must keep
+// its neighbour's half as the earlier sprite left it, and change its own
+// half by what it blends onto.
+@(private = "file")
+blend_stack16 :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16 | PSMCT16 << 24, 0x100 | ZMSK, 0, 0, 0)
+	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
+	for p in 1 ..= u64(BLEND_SPRITES) {
+		gs.gs_write(0x00, 6 | 1 << 6) // PRIM: SPRITE, ABE
+		gs.gs_write(0x01, 0x40 << 24 | p * 0x050709 & 0xffffff)
+		gs.gs_write(0x05, (p << 4) | p << 32) // XYZ2 (p, 0)
 		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
 	}
 	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
