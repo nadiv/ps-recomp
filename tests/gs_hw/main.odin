@@ -52,7 +52,10 @@
 // FBMSK of the top byte (no copy: the draws keep the bits read), and of a
 // PSMCT32 frame (copied). One reads the frame's pages as a PSMT8 copy
 // filtered bilinear, through a CLUT at CSA 1 (four taps, four CLUT reads),
-// compared at scale 1 only.
+// compared at scale 1 only. Three more sample frame blocks with a sprite:
+// blocks apart from those it writes on the same page (read in place, no
+// copy), blocks it writes (copied), and blocks apart that a later sprite of
+// the pass writes (read in place, and the pass split before that sprite).
 // One draws triangle strips on the frame, each pixel sampling its own
 // position, which the GPU GS reads in place with no copy; it is drawn
 // again through the copies and every layer compared (own_vs_snap); two
@@ -155,6 +158,11 @@ CASES := [?]Case {
 	{"box region repeat lod 1", box_region_rep_lod1},
 	{"box blocks", box_blocks},
 	{"box blocks near", box_blocks_near},
+	{"box blocks page", box_blocks_page},
+	{"box blocks self", box_blocks_self},
+	{"box blocks split", box_blocks_split},
+	{"box blocks held", box_blocks_held},
+	{"box blocks again", box_blocks_again},
 	{"box bilinear", box_bilinear},
 	{"box repeat", box_repeat},
 	{"box region", box_region},
@@ -695,24 +703,104 @@ box_blocks_pass :: proc(p: u64) {blocks_pass(p, 40, 16)}
 @(private = "file")
 box_blocks_near_pass :: proc(p: u64) {blocks_pass(p, 8, 0)}
 
-// Pass p: the sprite over pixels 0..15 x 0..7 in a colour of its pass,
-// then texels u..u + 15 x v..v + 7 to frame pixels 0..15 x 64..71.
+// Box blocks with the texels drawn to frame pixels 0..15 x 0..7: blocks
+// apart on the page they read. Self reads texels 8..23 x 0..7 there,
+// blocks the primitive writes (each pixel the texel 8 right, which the
+// software GS draws after it). Split draws a sprite over texels 40..55 x
+// 16..23 after the read, in the same pass.
 @(private = "file")
-blocks_pass :: proc(p, u, v: u64) {
+box_blocks_page :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_page_pass(p)}
+}
+
+@(private = "file")
+box_blocks_self :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_self_pass(p)}
+}
+
+@(private = "file")
+box_blocks_split :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_split_pass(p)}
+}
+
+@(private = "file")
+box_blocks_held :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_held_pass(p)}
+}
+
+@(private = "file")
+box_blocks_page_pass :: proc(p: u64) {blocks_pass(p, 40, 16, 0)}
+
+@(private = "file")
+box_blocks_self_pass :: proc(p: u64) {blocks_pass(p, 8, 0, 0)}
+
+@(private = "file")
+box_blocks_split_pass :: proc(p: u64) {
+	blocks_pass(p, 40, 16, 0)
+	blocks_cover(p)
+}
+
+// The sprite over texels 40..55 x 16..23 in a colour of pass p.
+@(private = "file")
+blocks_cover :: proc(p: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, box_rgba(p, 6))
+	gs.gs_write(0x05, 40 << 4 | (16 << 4) << 16 | p << 32) // XYZ2 (40, 16)
+	gs.gs_write(0x05, 56 << 4 | (24 << 4) << 16 | p << 32) // XYZ2 (56, 24)
+}
+
+@(private = "file")
+box_blocks_again :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_again_pass(p)}
+}
+
+@(private = "file")
+box_blocks_held_pass :: proc(p: u64) {
+	box_blocks_self_pass(p)
+	blocks_read(p, 40, 16, 64)
+}
+
+// Box blocks, box blocks self's read, then the sprite over the blocks box
+// blocks reads, which keeps them written for the next pass's read: self's
+// copy takes the page box blocks read in place, so that read takes hw.snap
+// in later passes, and copies the page there in place of self.
+@(private = "file")
+box_blocks_again_pass :: proc(p: u64) {
+	box_blocks_pass(p)
+	blocks_read(p, 8, 0, 0)
+	blocks_cover(p)
+}
+
+// Pass p: the sprite over pixels 0..15 x 0..7 in a colour of its pass,
+// then texels u..u + 15 x v..v + 7 to frame pixels 0..15 x y..y + 7.
+@(private = "file")
+blocks_pass :: proc(p, u, v: u64, y: u64 = 64) {
 	gs.gs_write(0x00, 6) // PRIM: SPRITE
 	gs.gs_write(0x01, box_rgba(p, 5))
 	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
 	gs.gs_write(0x05, 16 << 4 | (8 << 4) << 16 | p << 32) // XYZ2 (16, 8)
+	blocks_read(p, u, v, y)
+}
+
+// Texels u..u + 15 x v..v + 7 to frame pixels 0..15 x y..y + 7.
+@(private = "file")
+blocks_read :: proc(p, u, v, y: u64) {
 	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
 	gs.gs_write(0x01, 0x80808080)
 	gs.gs_write(0x03, u << 4 + 8 | (v << 4 + 8) << 16) // UV
-	gs.gs_write(0x05, (64 << 4) << 16 | p << 32) // XYZ2 (0, 64)
+	gs.gs_write(0x05, (y << 4) << 16 | p << 32) // XYZ2 (0, y)
 	gs.gs_write(0x03, (u + 16) << 4 + 8 | ((v + 8) << 4 + 8) << 16)
-	gs.gs_write(0x05, 16 << 4 | (72 << 4) << 16 | p << 32) // XYZ2 (16, 72)
+	gs.gs_write(0x05, 16 << 4 | ((y + 8) << 4) << 16 | p << 32) // XYZ2 (16, y + 8)
 }
 
 @(private = "file")
 box_far_setup :: proc() {
+	gs.probe_hw_direct_forget() // pages an earlier case sent to hw.snap
 	picture(0, 4, W, 256)
 	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 1 << 2, tex0(0, 4, 8, 8))
 }
@@ -1327,6 +1415,8 @@ own_square :: proc(q_odd: f32 = 1, sprite := false, tdim: f32 = 256, half0 := fa
 
 // own_pixel drawn in place and then from copies (the path every primitive
 // on its frame took before own_pixel), every layer of the square compared.
+// Neither here nor in own_copied does a primitive read in place of a copy
+// (gs/gpu.odin snap_direct), so the copies counted are every one refused.
 // In place, every layer holds what layer 0 holds (the square's edges are
 // on whole pixels, so every sample point of a pixel is drawn, and layer 0
 // is the software GS's, the case above). From copies at scale 1, the same.
@@ -1337,9 +1427,11 @@ own_square :: proc(q_odd: f32 = 1, sprite := false, tdim: f32 = 256, half0 := fa
 own_vs_snap :: proc(scale: u32, name: string, draw: proc(), prims: u64 = OWN_PRIMS) {
 	layers :: proc(scale: u32, off: bool, draw: proc()) -> (out: [][]u32, own, snap: u64) {
 		gs.probe_hw_own_off(off)
+		was := gs.probe_hw_direct_mut(-1)
 		o0, s0 := gs.probe_hw_own()
 		draw()
 		o1, s1 := gs.probe_hw_own()
+		gs.probe_hw_direct_mut(was)
 		gs.probe_hw_own_off(false)
 		out = make([][]u32, scale * scale, context.temp_allocator)
 		for &l, i in out {
@@ -1379,9 +1471,11 @@ own_vs_snap :: proc(scale: u32, name: string, draw: proc(), prims: u64 = OWN_PRI
 // read from a copy, the rest in place.
 @(private = "file")
 own_copied :: proc(scale: u32, name: string, draw: proc(), copied: u64, prims: u64 = OWN_PRIMS) {
+	was := gs.probe_hw_direct_mut(-1)
 	o0, s0 := gs.probe_hw_own()
 	draw()
 	o1, s1 := gs.probe_hw_own()
+	gs.probe_hw_direct_mut(was)
 	if o1 - o0 != prims - copied || s1 - s0 != copied {
 		fail("FAIL gs_hw scale %d, %s: in place %d, copied %d of %d primitives, want %d copied", scale, name, o1 - o0, s1 - s0, prims, copied)
 	}
@@ -1477,6 +1571,7 @@ child :: proc(scale: u32) -> ! {
 	screen_overflow(scale)
 	dec_fresh(scale)
 	snap_pages(scale)
+	direct_reads(scale)
 	zpre_count(scale, "zpre always", zpre_always, 0)
 	zpre_count(scale, "zpre frame", zpre_frame, ZPRE_PAIRS)
 	zpre_count(scale, "zpre z16", zpre_z16, 2 * ZPRE_PAIRS)
@@ -2181,7 +2276,8 @@ dec_fresh :: proc(scale: u32) {
 }
 
 // Whether a state reads its texture from hw_snap's copy, and how many pages
-// the passes after the first copy: those an earlier primitive wrote, and
+// the passes after the first copy, with no primitive reading in place
+// (gs/gpu.odin snap_direct): those an earlier primitive wrote, and
 // no others. A sprite writing rows 0..32 (a pixel either side) marks pages
 // 0..7, and the copy writing rows 63..96 pages 4..15: 8 to 16 a pass. Pages
 // no primitive writes are copied in the first pass only. Mip level 1 on the
@@ -2221,6 +2317,8 @@ snap_pages :: proc(scale: u32) {
 		{"box region repeat", box_region_rep_setup, box_region_rep_pass, true, 2 * N, 2 * N},
 		{"box region repeat lod 1", box_region_rep_lod1_setup, box_region_rep_lod1_pass, true, N, N},
 	}
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
 	for c in cases {
 		c.setup()
 		c.pass(1)
@@ -2229,6 +2327,51 @@ snap_pages :: proc(scale: u32) {
 		snapped, p1 := gs.probe_hw_snapped()
 		if snapped != c.snapped || p1 - p0 < c.lo || p1 - p0 > c.hi {
 			fail("FAIL gs_hw scale %d, snap %s: snapped %v pages %d, want %v and %d..%d", scale, c.name, snapped, p1 - p0, c.snapped, c.lo, c.hi)
+		}
+	}
+}
+
+// Which primitives read their texture in place of hw.snap (gs/gpu.odin
+// snap_direct), and the passes split after one, in the passes after the
+// first: those whose blocks read miss every block the primitive writes,
+// and no others. Box blocks and box blocks near read pages the reading
+// sprite does not write (near after a barrier: the first sprite wrote its
+// blocks, and the next pass's first sprite writes them again, a split a
+// pass). Box blocks page reads blocks apart on the page it writes, which
+// a test of pages alone copies. Box blocks self reads blocks it writes:
+// copied. Box blocks split writes blocks read in place later in the pass,
+// a split a pass. Box blocks held reads, after box blocks self's copy,
+// blocks no primitive has written since: hw.snap holds them, so the read
+// takes it and copies nothing. Box blocks again reads in place in the first
+// pass only: self's copy then takes the page read in place, so its later
+// reads take hw.snap (snap_only).
+@(private = "file")
+direct_reads :: proc(scale: u32) {
+	Direct :: struct {
+		name:          string,
+		pass:          proc(p: u64),
+		snapped:       bool,
+		direct, split: u64,
+	}
+	N :: u64(PASSES - 1)
+	cases := [?]Direct {
+		{"box blocks", box_blocks_pass, false, N, 0},
+		{"box blocks near", box_blocks_near_pass, false, N, N},
+		{"box blocks page", box_blocks_page_pass, false, N, 0},
+		{"box blocks self", box_blocks_self_pass, true, 0, 0},
+		{"box blocks split", box_blocks_split_pass, false, N, N},
+		{"box blocks held", box_blocks_held_pass, true, 0, 0},
+		{"box blocks again", box_blocks_again_pass, false, 0, 0},
+	}
+	for c in cases {
+		box_far_setup()
+		c.pass(1)
+		d0, s0 := gs.probe_hw_direct()
+		for p in 2 ..= u64(PASSES) {c.pass(p)}
+		d1, s1 := gs.probe_hw_direct()
+		snapped, _ := gs.probe_hw_snapped()
+		if snapped != c.snapped || d1 - d0 != c.direct || s1 - s0 != c.split {
+			fail("FAIL gs_hw scale %d, direct %s: snapped %v, in place %d, splits %d, want %v, %d and %d", scale, c.name, snapped, d1 - d0, s1 - s0, c.snapped, c.direct, c.split)
 		}
 	}
 }
