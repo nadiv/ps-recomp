@@ -170,6 +170,8 @@ CASES := [?]Case {
 	{"box blocks split", box_blocks_split},
 	{"box blocks held", box_blocks_held},
 	{"box blocks again", box_blocks_again},
+	{"snap hoist blocks", snap_hoist_blocks},
+	{"snap hoist upload", snap_hoist_upload},
 	{"box bilinear", box_bilinear},
 	{"box repeat", box_repeat},
 	{"box region", box_region},
@@ -843,6 +845,51 @@ box_blocks_again_pass :: proc(p: u64) {
 	box_blocks_pass(p)
 	blocks_read(p, 8, 0, 0)
 	blocks_cover(p)
+}
+
+// The snap hoist cases (gs/gpu.odin hw_snap), every read through hw.snap
+// (no read in place). Snap hoist blocks: per pass a new picture on pages
+// 0..3, so every block of page 0 is written before the pass, then box
+// blocks' pass, whose read of blocks apart from the sprite's takes a copy
+// ahead of the pass (the picture), then a read of the sprite's blocks,
+// which the copy holds from before the sprite: they must be copied again.
+@(private = "file")
+snap_hoist_blocks :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {snap_hoist_blocks_pass(p)}
+}
+
+@(private = "file")
+snap_hoist_blocks_pass :: proc(p: u64) {
+	picture(0, 4, W, 32, salt = u32(p))
+	box_blocks_pass(p)
+	blocks_read(p, 0, 0, 80)
+}
+
+// Snap hoist upload: per pass a new picture on pages 24..31 (rows
+// 192..255, half under the scissor: an upload behind a barrier, the pass
+// closed), a read of page 28 (below the scissor: no draw writes it)
+// through hw.snap (a copy ahead of the pass), another picture on page 28
+// (an upload ahead of the pass, after the copy has read the page), and the
+// same read again: the
+// first must see the first picture and the second the second, so the
+// second's copy must not go ahead of the first's read.
+@(private = "file")
+snap_hoist_upload :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {snap_hoist_upload_pass(p)}
+}
+
+@(private = "file")
+snap_hoist_upload_pass :: proc(p: u64) {
+	picture(24 * 32, 4, W, 64, salt = u32(p))
+	blocks_read(p, 8, 232, 64)
+	picture(28 * 32, 4, 64, 32, salt = u32(p) + 100)
+	blocks_read(p, 8, 232, 80)
 }
 
 // Pass p: the sprite over pixels 0..15 x 0..7 in a colour of its pass,
@@ -1641,6 +1688,7 @@ child :: proc(scale: u32) -> ! {
 	dec_fresh(scale)
 	snap_pages(scale)
 	direct_reads(scale)
+	snap_hoists(scale)
 	zpre_count(scale, "zpre always", zpre_always, 0)
 	zpre_count(scale, "zpre frame", zpre_frame, ZPRE_PAIRS)
 	zpre_count(scale, "zpre z16", zpre_z16, 2 * ZPRE_PAIRS)
@@ -2396,6 +2444,38 @@ snap_pages :: proc(scale: u32) {
 		snapped, p1 := gs.probe_hw_snapped()
 		if snapped != c.snapped || p1 - p0 < c.lo || p1 - p0 > c.hi {
 			fail("FAIL gs_hw scale %d, snap %s: snapped %v pages %d, want %v and %d..%d", scale, c.name, snapped, p1 - p0, c.snapped, c.lo, c.hi)
+		}
+	}
+}
+
+// The copies hw_snap hoists ahead of the open pass, and the barriers, in
+// the passes after the first. Snap hoist blocks hoists the copy for its
+// first read, not its second. Snap hoist upload hoists the copy for its
+// first read, then the upload, which must wait for it: the copy's page
+// goes to up_pages, so the upload records a barrier of its own: 6 a pass,
+// 5 with the copy's page left out (snap_mut 3).
+@(private = "file")
+snap_hoists :: proc(scale: u32) {
+	Hoist :: struct {
+		name:              string,
+		pass:              proc(p: u64),
+		hoists, barriers:  u64,
+	}
+	N :: u64(PASSES - 1)
+	cases := [?]Hoist {
+		{"snap hoist blocks", snap_hoist_blocks_pass, N, 5 * N},
+		{"snap hoist upload", snap_hoist_upload_pass, N, 6 * N},
+	}
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	for c in cases {
+		box_far_setup()
+		c.pass(1)
+		h0, b0 := gs.probe_hw_snap_hoists()
+		for p in 2 ..= u64(PASSES) {c.pass(p)}
+		h1, b1 := gs.probe_hw_snap_hoists()
+		if h1 - h0 != c.hoists || b1 - b0 != c.barriers {
+			fail("FAIL gs_hw scale %d, hoist %s: hoisted %d, barriers %d, want %d and %d", scale, c.name, h1 - h0, b1 - b0, c.hoists, c.barriers)
 		}
 	}
 }

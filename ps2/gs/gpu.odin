@@ -133,6 +133,11 @@ own_off: bool
 // hw.snap (tests/gs_hw counts the pages copied).
 @(private)
 direct_mut: int
+// Mutants of hw_snap's hoist for tests/gs_hw, which must fail under each:
+// 1 hoists past blocks of the open pass, 2 past pages its draws read from
+// hw.snap, 3 without marking the copied pages in up_pages. -1 never hoists.
+@(private)
+snap_mut: int = #config(SNAP_MUT, 0)
 @(private)
 PACK_MASK :: 7 << PACK_SHIFT
 
@@ -392,6 +397,11 @@ hw: struct {
 	// take hw.snap from then on.
 	dsince:              Page_Set,
 	snap_only:           Page_Set,
+	// The pages of hw.snap a draw of the open pass reads, cleared with
+	// dirty: a copy hoisted ahead of the pass (hw_snap) must not rewrite one.
+	snap_rd:             Page_Set,
+	snap_hoists:         u64, // copies hw_snap hoisted ahead of the open pass
+	barriers:            u64, // memory barriers recorded
 	direct_draws:        u64,
 	direct_splits:       u64,
 	// The transfer being gathered into one dispatch.
@@ -538,8 +548,9 @@ hw_prim_create :: proc(pack: bool) {
 @(private)
 hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	core.vk_barrier(cmd)
+	hw.barriers += 1
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
-	hw.wblk_on, hw.dread = {}, {}
+	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
 	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 	hw.up_pages, hw.up_due, hw.drawn = {}, false, false
@@ -774,7 +785,7 @@ hw_split :: proc() {
 	hw_close_pass()
 	hw.barrier_due, hw.up_due = true, false
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
-	hw.wblk_on, hw.dread = {}, {}
+	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
 	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
@@ -828,6 +839,7 @@ hw_flush_upload :: proc() {
 	if (hw.barrier_due && !hw.up_due) || hw.drawn || pages_hit(&hw.up_pages, span) {
 		// Not hw_barrier: the open pass's draws keep their pages in dirty and tex_read.
 		core.vk_barrier(s.cmd)
+		hw.barriers += 1
 		hw.up_pages, hw.drawn = {}, false
 	}
 	vk.CmdBindPipeline(s.cmd, .COMPUTE, hw.upload)
@@ -1173,6 +1185,15 @@ probe_hw_direct_mut :: proc(m: int) -> (was: int) {
 	return
 }
 probe_hw_direct_forget :: proc() {hw.dsince, hw.snap_only = {}, {}}
+
+// Test hooks for tests/gs_hw: copies hw_snap hoisted ahead of the open pass
+// and memory barriers recorded so far, and the mutant of the hoist to run
+// (snap_mut).
+probe_hw_snap_hoists :: proc() -> (hoists, barriers: u64) {return hw.snap_hoists, hw.barriers}
+probe_hw_snap_mut :: proc(m: int) -> (was: int) {
+	was, snap_mut = snap_mut, m
+	return
+}
 
 // Test hook for tests/gs_hw: sample layer `layer` of local memory.
 probe_hw_layer :: proc(layer: u32, out: []u32) {
@@ -1566,6 +1587,15 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 // their last copy are copied, and with blk only those with a block of
 // hw.snap_rblk among them; a page skipped keeps its written bits and blocks
 // for a later read. None to copy records nothing.
+//
+// The copy goes ahead of the open pass's draws (recorded at hw_close_pass),
+// and the pass goes on, when they cannot tell: no page copied has a block
+// the read takes that one of them writes (dirty_blk), or one they read from
+// hw.snap (snap_rd) or in place (dread). Their own blocks of a page keep
+// its written bits and blocks, as the copy holds them from before the pass.
+// Hoisted uploads share its barrier, as with each other (hw_flush_upload):
+// its pages go to up_pages, so a later one writing a page it reads, or a
+// later copy rewriting one, waits for it.
 @(private)
 hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
@@ -1574,6 +1604,21 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 		for &b in hw.snap_wbits {b = 0xffffffff}
 		for &b in hw.snap_wblk {b = ~u32(0)}
+	}
+	// Whether the copy can be hoisted, and whether a page it copies was
+	// written by a hoisted upload or copy since the last barrier.
+	hoist, up_hit := snap_mut != -1, false
+	for span in spans {
+		for i in 0 ..< span[1] {
+			p := (span[0] + i) % PAGES
+			rb := blk ? hw.snap_rblk[p] : ~u32(0)
+			if hw.snap_wbits[p] & rbits == 0 || hw.snap_wblk[p] & rb == 0 {continue}
+			bit := u64(1) << (p % 64)
+			if snap_mut != 1 && hw.wblk_on[p / 64] & bit != 0 && hw.dirty_blk[p] & rb != 0 {hoist = false}
+			if snap_mut != 2 && hw.snap_rd[p / 64] & bit != 0 {hoist = false}
+			if hw.dread[p / 64] & bit != 0 {hoist = false}
+			up_hit ||= hw.up_pages[p / 64] & bit != 0
+		}
 	}
 	// Runs of stale pages, first page and count; a run never wraps. A page
 	// in two spans is copied once: the first marks it current. Only
@@ -1587,8 +1632,11 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 			rb := blk ? hw.snap_rblk[p] : ~u32(0)
 			hw.snap_rblk[p] = 0
 			if hw.snap_wbits[p] & rbits == 0 || hw.snap_wblk[p] & rb == 0 {continue}
-			hw.snap_wbits[p], hw.snap_wblk[p] = 0, 0
-			if bit := u64(1) << (p % 64); hw.dsince[p / 64] & bit != 0 {
+			bit := u64(1) << (p % 64)
+			open := hoist && hw.wblk_on[p / 64] & bit != 0 ? hw.snap_wblk[p] & hw.dirty_blk[p] : 0
+			if open == 0 {hw.snap_wbits[p] = 0}
+			hw.snap_wblk[p] = open
+			if hw.dsince[p / 64] & bit != 0 {
 				hw.dsince[p / 64] &~= bit
 				if direct_mut != 5 {hw.snap_only[p / 64] |= bit}
 			}
@@ -1603,8 +1651,18 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	}
 	if nr == 0 {return}
 	s := &hw.slots[hw.cur]
-	hw_close_pass()
-	hw_barrier(s.cmd)
+	if hoist {
+		assert(!hw.rendering, "gs: snap copy hoisted into a recording pass")
+		if (hw.barrier_due && !hw.up_due) || hw.drawn || up_hit {
+			// Not hw_barrier: the open pass's draws keep their pages in dirty and tex_read.
+			core.vk_barrier(s.cmd)
+			hw.barriers += 1
+			hw.up_pages, hw.drawn = {}, false
+		}
+	} else {
+		hw_close_pass()
+		hw_barrier(s.cmd)
+	}
 	r: [64]vk.BufferCopy
 	n := 0
 	for l in 0 ..< layers {
@@ -1620,7 +1678,13 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 		}
 	}
 	if n > 0 {vk.CmdCopyBuffer(s.cmd, hw.vram.buf, hw.snap.buf, u32(n), &r[0])}
-	hw.barrier_due, hw.up_due = true, false
+	if hoist {
+		if snap_mut != 3 {for run in runs[:nr] {pages_mark(&hw.up_pages, run)}}
+		hw.barrier_due, hw.up_due = true, true
+		hw.snap_hoists += 1
+	} else {
+		hw.barrier_due, hw.up_due = true, false
+	}
 }
 
 // Whether reading spans in place can save a copy: hw_snap(spans, rbits,
@@ -1965,8 +2029,10 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 				} else {
 					if ok {
 						hw_snap(box[:nb], tex_rbits(t.psm), true)
+						for sp in box[:nb] {pages_mark(&hw.snap_rd, sp)}
 					} else {
 						hw_snap(levels[:nl], tex_rbits(t.psm), false)
+						for sp in levels[:nl] {pages_mark(&hw.snap_rd, sp)}
 					}
 					f += {.SNAP}
 					st.flags = transmute(u32)f
