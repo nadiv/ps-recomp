@@ -1176,6 +1176,9 @@ main :: proc() {
 		{kind = .Psx, entry = 0x80100044, off = u32(main_at), ranges = {{pc = 0x80100040, words = w1[:]}}},
 	}
 	blob := native.make_blob(&a, {{addr = 0x80010000, off = u32(main_at)}}, {ovl}, spans[:])
+	// finish shortens jumps (x86-64): the blob has the offsets it moved to.
+	main_at, early_at = native.code_offset(&a, main_at), native.code_offset(&a, early_at)
+	ovl.off = u32(early_at)
 
 	p :: proc(v: rawptr) -> u64 {return u64(uintptr(v))}
 	imports: map[string]u64

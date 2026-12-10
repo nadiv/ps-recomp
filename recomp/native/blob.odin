@@ -39,7 +39,8 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // before r (ps2/cpu Cpu). 9: x86-64 SysV EE functions have a near entry
 // their calls between them take; a host entry is a call of one shared
 // trampoline.
-BLOB_VERSION :: 9
+// 10: x86-64 label jumps in rel8 reach are short (x64_relax).
+BLOB_VERSION :: 10
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {
@@ -86,7 +87,8 @@ write_blob :: proc(path: string, a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, 
 	return code_size, os.write_entire_file(path, b) == nil
 }
 
-// The file's bytes, in context.allocator; finishes a.
+// The file's bytes, in context.allocator; finishes a. The code offsets in
+// funcs, ovls and spans are as emitted: finish's moves apply here.
 make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_Span = nil, interp: []Blob_Interp = nil) -> []u8 {
 	code, imports_at := finish(a)
 	// The pool, each distinct range's words once, keyed by their bytes.
@@ -117,14 +119,14 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 	}
 	for f in funcs {
 		put(&b, f.addr)
-		put(&b, f.off)
+		put(&b, u32(code_offset(a, int(f.off))))
 	}
 	for o in ovls {
 		put(&b, o.addr)
 		put(&b, o.slot)
 		put(&b, o.id)
 		for w in o.sig {put(&b, w)}
-		put(&b, o.off)
+		put(&b, u32(code_offset(a, int(o.off))))
 	}
 	for v in interp {
 		put(&b, v.entry)
@@ -135,7 +137,7 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 	for s in spans {
 		put(&b, u32(s.kind))
 		put(&b, s.entry)
-		put(&b, s.off)
+		put(&b, u32(code_offset(a, int(s.off))))
 		put(&b, u32(first))
 		put(&b, u32(len(s.ranges)))
 		first += len(s.ranges)

@@ -186,9 +186,30 @@ Fixup :: struct {
 	kind:   Fixup_Kind,
 }
 
+// Code at or past `at` (an offset before x64_relax) moved back `delta`
+// bytes in all; Asm.moves is in order of at.
+@(private)
+Move :: struct {
+	at, delta: int,
+}
+
+// Where an offset taken while emitting is in finish's code: x64_relax
+// moved the code after it back.
+code_offset :: proc(a: ^Asm, off: int) -> int {
+	lo, hi := 0, len(a.moves)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if a.moves[mid].at <= off {lo = mid + 1} else {hi = mid}
+	}
+	return off if lo == 0 else off - a.moves[lo - 1].delta
+}
+
 @(private)
 Fixup_Kind :: enum u8 {
 	Rel32, // x86-64: 32-bit displacement from the end of the field
+	X64_Jmp, // x86-64: a jmp rel32's field (e9), Rel32 unless x64_relax shortens it
+	X64_Jcc, // x86-64: a jcc rel32's field (0f 8x), likewise
+	Rel8, // x86-64: 8-bit displacement from the end of the field (x64_relax)
 	A64_B26, // arm64 b/bl
 	A64_B19, // arm64 b.cond/cbz
 	A64_Adrp, // arm64 adrp + ldr pair at `at`
@@ -274,6 +295,10 @@ Asm :: struct {
 	has_tramp:  bool,
 	near_fn:    bool,
 	near_at:    int,
+	// x86-64: where align_code's padding starts, in order; and after
+	// finish, how its jump shortening moved the code (code_offset).
+	aligns:     [dynamic]int,
+	moves:      [dynamic]Move,
 	wa:        Wasm, // wasm32 only
 }
 
@@ -637,6 +662,7 @@ func_entry :: proc(a: ^Asm, state: string) -> int {
 @(private = "file")
 align_code :: proc(a: ^Asm) {
 	a.dx = 0
+	if a.arch == .X64_SysV || a.arch == .X64_Win {append(&a.aligns, len(a.code))}
 	for len(a.code) % 16 != 0 {
 		if a.arch == .Arm64 {
 			emit32(a, 0xd503201f) // nop
@@ -1895,7 +1921,8 @@ search :: proc(a: ^Asm, pcs: []u32, labels: map[u32]Label, miss: Label) {
 // ---------------------------------------------------------------- output
 
 // Resolve the jumps, place the import table after the code and return the
-// code; the import slots start at the returned offset.
+// code; the import slots start at the returned offset. On x86-64 the code
+// moves (x64_relax): offsets taken while emitting go through code_offset.
 finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 	if a.arch == .Wasm32 {return wasm_finish(a), 0}
 	for s, i in a.slow {
@@ -1905,6 +1932,7 @@ finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 			emit_slow_entries(a, i)
 		}
 	}
+	if a.arch != .Arm64 {x64_relax(a)}
 	for len(a.code) % 16 != 0 {
 		emit8(a, 0)
 	}
@@ -1930,8 +1958,12 @@ finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 @(private)
 patch :: proc(a: ^Asm, f: Fixup, to: int) {
 	switch f.kind {
-	case .Rel32:
+	case .Rel32, .X64_Jmp, .X64_Jcc:
 		put32(a, f.at, u32(i32(to - (f.at + 4))))
+	case .Rel8:
+		d := to - (f.at + 1)
+		assert(d >= -128 && d <= 127, "native: short jump out of range")
+		a.code[f.at] = u8(i8(d))
 	case .A64_B26:
 		d := (to - f.at) / 4
 		if d < -(1 << 25) || d >= 1 << 25 {

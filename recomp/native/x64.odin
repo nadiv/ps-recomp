@@ -119,7 +119,8 @@ op_imm :: proc(a: ^Asm, d, rm: u8, v: u32) {
 	}
 }
 
-// jcc to l, or jmp when cc < 0.
+// jcc to l, or jmp when cc < 0: the rel32 form, which finish shortens to
+// rel8 where the target is in its reach (x64_relax).
 @(private = "file")
 jump :: proc(a: ^Asm, cc: int, l: Label) {
 	if cc < 0 {
@@ -127,7 +128,7 @@ jump :: proc(a: ^Asm, cc: int, l: Label) {
 	} else {
 		emit8(a, 0x0f, 0x80 | u8(cc))
 	}
-	append(&a.jumps, Fixup{at = len(a.code), target = int(l), kind = .Rel32})
+	append(&a.jumps, Fixup{at = len(a.code), target = int(l), kind = .X64_Jmp if cc < 0 else .X64_Jcc})
 	emit32(a, 0)
 }
 
@@ -1268,4 +1269,112 @@ x64_push_imm :: proc(a: ^Asm, v: u32) {
 x64_stack_charge :: proc(a: ^Asm, off: u32, sub: bool) {
 	emit8(a, 0x8b, 0x0c, 0x24) // mov ecx, [rsp]
 	op_state(a, true, 0x29 if sub else 0x01, RCX, off) // sub/add [rbx + off], rcx
+}
+
+// Shortens each label jump whose target is in rel8 reach (jmp e9 rel32 to
+// eb rel8, jcc 0f 8x rel32 to 7x rel8) and moves the code after it back,
+// keeping align_code's 16-byte alignment. Every jump starts short; one out
+// of reach goes long, and that repeats until none is out of reach: jumps
+// only ever go long, so it ends. Labels, imports and the jumps left long
+// move with the code; Asm.moves keeps the shift for code_offset.
+@(private)
+x64_relax :: proc(a: ^Asm) {
+	n := len(a.jumps)
+	short := make([]bool, n)
+	defer delete(short)
+	for f, i in a.jumps {
+		short[i] = f.kind == .X64_Jmp || f.kind == .X64_Jcc
+		assert(i == 0 || a.jumps[i - 1].at < f.at, "native: jumps out of order")
+	}
+	for p, i in a.aligns {
+		assert(i == 0 || a.aligns[i - 1] <= p, "native: aligns out of order")
+	}
+	// A jump's instruction: it starts before its field (e9, or 0f 8x) and
+	// ends with it.
+	start :: proc(f: Fixup) -> int {return f.at - (1 if f.kind == .X64_Jmp else 2)}
+	// The moves for the current short set, merging jumps and aligns by
+	// position: a short jump saves 3 (jmp) or 4 (jcc) bytes from its end;
+	// an align's pad is what the new start needs, from its old end.
+	layout :: proc(a: ^Asm, short: []bool) {
+		clear(&a.moves)
+		d, j, k := 0, 0, 0
+		for j < len(a.jumps) || k < len(a.aligns) {
+			if k == len(a.aligns) || j < len(a.jumps) && start(a.jumps[j]) < a.aligns[k] {
+				f := a.jumps[j]
+				if short[j] {
+					d += 3 if f.kind == .X64_Jmp else 4
+					x64_move(a, f.at + 4, d)
+				}
+				j += 1
+			} else {
+				p := a.aligns[k]
+				old := (16 - p % 16) % 16
+				new := (16 - (p - d) % 16) % 16
+				d += old - new
+				x64_move(a, p + old, d)
+				k += 1
+			}
+		}
+	}
+	for {
+		layout(a, short)
+		changed := false
+		for f, i in a.jumps {
+			if !short[i] {continue}
+			to := code_offset(a, a.labels[f.target])
+			d := to - code_offset(a, f.at + 4)
+			if a.labels[f.target] < 0 || d < -128 || d > 127 {
+				short[i] = false
+				changed = true
+			}
+		}
+		if !changed {break}
+	}
+	// The code again, with the short jumps and the new pads.
+	code := make([dynamic]u8, 0, len(a.code))
+	at := 0 // in the old code
+	j, k := 0, 0
+	for j < len(a.jumps) || k < len(a.aligns) {
+		if k == len(a.aligns) || j < len(a.jumps) && start(a.jumps[j]) < a.aligns[k] {
+			f := &a.jumps[j]
+			if short[j] {
+				s := start(f^)
+				append(&code, ..a.code[at:s])
+				op := u8(0xeb) if f.kind == .X64_Jmp else 0x70 | a.code[s + 1] & 0xf
+				append(&code, op, 0)
+				f.at = len(code) - 1
+				f.kind = .Rel8
+				at = s + (5 if op == 0xeb else 6)
+			} else {
+				f.at = code_offset(a, f.at)
+			}
+			j += 1
+		} else {
+			p := a.aligns[k]
+			append(&code, ..a.code[at:p])
+			for len(code) % 16 != 0 {append(&code, 0xcc)}
+			at = p + (16 - p % 16) % 16
+			k += 1
+		}
+	}
+	append(&code, ..a.code[at:])
+	assert(len(a.moves) == 0 || len(code) == len(a.code) - a.moves[len(a.moves) - 1].delta, "native: relaxed code size")
+	for &l in a.labels {
+		if l >= 0 {l = code_offset(a, l)}
+	}
+	for &f in a.imp_refs {f.at = code_offset(a, f.at)}
+	delete(a.code)
+	a.code = code
+}
+
+// Appends a move at `at`, replacing one already there: the later delta
+// counts both.
+@(private = "file")
+x64_move :: proc(a: ^Asm, at, delta: int) {
+	if n := len(a.moves); n > 0 && a.moves[n - 1].at == at {
+		a.moves[n - 1].delta = delta
+		return
+	}
+	assert(len(a.moves) == 0 || a.moves[len(a.moves) - 1].at < at, "native: moves out of order")
+	append(&a.moves, Move{at, delta})
 }
