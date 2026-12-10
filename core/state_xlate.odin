@@ -379,6 +379,12 @@ xlate_plain :: proc(x: ^Xlate, src: []u8, fi: u32, dst: rawptr, ti: ^runtime.Typ
 		if dst != nil {mem.copy(dst, raw_data(src), len(src))}
 		return true
 	}
+	for c in state_converts {
+		if c.to == ti && xlate_same(x, fi, c.from) {
+			if dst != nil {c.convert(dst, raw_data(src))}
+			return true
+		}
+	}
 	b := runtime.type_info_base(ti)
 	if int(fd.kind) != layout_kind(b) {return xlate_fail(x, path, "its type changed")}
 	x.depth += 1
@@ -404,6 +410,25 @@ xlate_plain :: proc(x: ^Xlate, src: []u8, fi: u32, dst: rawptr, ti: ^runtime.Typ
 	if int(fd.size) != b.size {return xlate_fail(x, path, "its type changed")}
 	if dst != nil {mem.copy(dst, raw_data(src), len(src))}
 	return true
+}
+
+// A plain value whose type changed in a way matching names cannot follow
+// (state_convert).
+@(private = "file")
+State_Convert :: struct {
+	to, from: ^runtime.Type_Info,
+	convert:  proc(dst, src: rawptr),
+}
+@(private = "file")
+state_converts: [dynamic]State_Convert
+
+// Load a value of type To that a state file holds as type From (the file's
+// layout of it the same as this build's From) through convert: for a type
+// that changed in a way the rules above refuse, such as the same registers
+// in another order. Both types plain; registered before any load.
+state_convert :: proc($To, $From: typeid, convert: proc(dst: ^To, src: ^From)) {
+	assert(type_plain(type_info_of(To)) && type_plain(type_info_of(From)), "state_convert: a type is not plain")
+	append(&state_converts, State_Convert{to = type_info_of(To), from = type_info_of(From), convert = transmute(proc(dst, src: rawptr))convert})
 }
 
 @(private = "file")

@@ -93,7 +93,8 @@ main :: proc() {
 // registers its own version of the same regions (snap_add names them by the
 // expression given). "save" writes a file with version 1 of each; "load"
 // reads it with a field added, one dropped and one moved in lay_a (encoded,
-// and in its dynamic array's elements) and lay_c (plain); "retyped" also
+// and in its dynamic array's elements) and lay_c (plain), and lay_e.v
+// retyped through a converter; "retyped" also
 // has lay_b.x grown from u32 to u64, which refuses the file.
 Item_1 :: struct {
 	a:    u32,
@@ -149,8 +150,23 @@ Lay_D_2 :: struct {
 	subs:  []Ent,
 	n:     int,
 }
+// lay_e.v: an array in version 1, its elements swapped into a struct in
+// version 2, which loads through core.state_convert.
+Lay_E_1 :: struct {
+	k: u32,
+	v: [2]u32,
+}
+Swapped :: struct {
+	b, a: u32,
+}
+Lay_E_2 :: struct {
+	k: u32,
+	v: Swapped,
+}
 a1: Lay_A_1
 a2: Lay_A_2
+e1: Lay_E_1
+e2: Lay_E_2
 d1: [dynamic]^Lay_D_1
 d2: [dynamic]^Lay_D_2
 b1: Lay_B_1
@@ -168,6 +184,8 @@ xlate_child :: proc(stage: string) {
 		core.snap_add(&b1, "&lay_b")
 		core.snap_add(&c1, "&lay_c")
 		core.snap_add_own(&d1, "&lay_d")
+		core.snap_add(&e1, "&lay_e")
+		e1 = {8, {1, 2}}
 		context.allocator = core.emu_allocator()
 		a1 = {"held", 5, 9, nil}
 		append(&a1.items, Item_1{1, 7}, Item_1{2, 8})
@@ -187,19 +205,21 @@ xlate_child :: proc(stage: string) {
 		core.snap_add(&b1, "&lay_b")
 		core.snap_add(&c2, "&lay_c")
 		core.snap_add_own(&d2, "&lay_d")
+		core.snap_add(&e2, "&lay_e")
+		core.state_convert(Swapped, [2]u32, proc(dst: ^Swapped, src: ^[2]u32) {dst^ = {b = src[1], a = src[0]}})
 		a2.added = 77
 		c2.r = 9
 		core.snap_op, core.state_path = .State_Load, XPATH
 		core.snap_yield()
 		ok := a2.added == 0 && a2.n == 5 && a2.name == "held" && len(a2.items) == 2
 		ok = ok && a2.items[0] == {0, 1} && a2.items[1] == {0, 2}
-		ok &&= b1 == {3, 4} && c2 == {12, 0, 11}
+		ok &&= b1 == {3, 4} && c2 == {12, 0, 11} && e2 == {8, {b = 2, a = 1}}
 		ok = ok && len(d2) == 3 && d2[0] != nil && d2[0] == d2[1] && d2[2] == nil
 		ok = ok && d2[0].ee == 3 && d2[0].probe == 0 && d2[0].name == "d" && d2[0].n == 4 && len(d2[0].subs) == 2
 		ok = ok && d2[0].subs[0].obj != nil && d2[0].subs[0].obj == d2[0].subs[1].obj && d2[0].subs[0].obj^ == {6, "o"}
 		ok = ok && d2[0].subs[0].off == 1 && d2[0].subs[1].off == 2
 		if !ok {
-			fmt.eprintln("FAIL load across a layout change:", a2, b1, c2, d2)
+			fmt.eprintln("FAIL load across a layout change:", a2, b1, c2, d2, e2)
 			os.exit(1)
 		}
 		os.exit(0)
@@ -208,6 +228,7 @@ xlate_child :: proc(stage: string) {
 		core.snap_add(&b2, "&lay_b")
 		core.snap_add(&c2, "&lay_c")
 		core.snap_add_own(&d2, "&lay_d")
+		core.snap_add(&e1, "&lay_e")
 		a2.added, b2, c2 = 77, {1, 2}, {5, 6, 7}
 		core.snap_op, core.state_path = .State_Load, XPATH
 		core.snap_yield()
@@ -256,6 +277,7 @@ test_xlate :: proc() {
 		}
 	}
 	fmt.println("ok a field added loads zeroed, one dropped is ignored, both listed")
+	fmt.println("ok a field retyped with a state_convert loads through it")
 	errs = xlate_run("retyped")
 	if !strings.contains(errs, "not loaded: state_flat/main.odin:&lay_b.x: its type changed") || strings.contains(errs, ": added") {
 		fmt.eprintfln("FAIL across builds: lay_b.x retyped did not refuse, naming it:\n%s", errs)
