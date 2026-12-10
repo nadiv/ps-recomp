@@ -139,6 +139,9 @@ direct_mut: int
 // hoists. 4: an op waits for no op that wrote a page it reads (hw_op_waits).
 @(private)
 snap_mut: int = #config(SNAP_MUT, 0)
+// The mutant of prim_write's skip to run: 1 skips with pw_live ended.
+@(private)
+pw_mut: int = #config(PW_MUT, 0)
 @(private)
 PACK_MASK :: 7 << PACK_SHIFT
 
@@ -357,6 +360,20 @@ hw: struct {
 	// page of its span has been written since it was decoded.
 	seq:                 u64,
 	page_seq:            [PAGES]u64,
+	// prim_write's last marks, while pw_live: the buffers, word bits and
+	// box_visit path (pw_key) and the box in blocks of the frame and depth
+	// buffer (pw_lo, pw_hi) it last visited. A primitive of the same key
+	// whose blocks lie inside those marks no page, block or word bit that
+	// visit did not, so it skips the visit: its pages keep that visit's seq
+	// L where they would take a later one. Every page_seq comparison is
+	// against a seq taken before L (a dec_map entry, a CLUT load, an
+	// upload), and a page at L or later compares the same with one: so
+	// pw_live ends wherever a seq is taken, page_seq read (pages_seq), a page
+	// marked otherwise (pages_write) or a mark cleared (hw_split, hw_barrier,
+	// hw_snap).
+	pw_live:             bool,
+	pw_key:              [7]u32,
+	pw_lo, pw_hi:        [4]u32,
 	// Decoded textures, allocated upward from DEC_FIRST in dec and all
 	// dropped when it fills. Writes to them are ordered by the same barriers
 	// as local memory, so an entry is rewritten in place.
@@ -551,6 +568,7 @@ hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	hw_op_barrier(cmd)
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
+	hw.pw_live = false
 	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 	hw.op_due = false
@@ -842,6 +860,7 @@ hw_split :: proc() {
 	hw.barrier_due, hw.op_due = true, false
 	hw.dirty, hw.tex_read, hw.z_read = {}, {}, {}
 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
+	hw.pw_live = false
 	hw.z_low, hw.z_w32 = {}, {}
 	hw.fb_marked, hw.tex_ok = false, false
 }
@@ -1047,6 +1066,7 @@ hw_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
 	hw_clut_dispatch(cpsm, cbp, cbw, cou, cov, csm2, n, base, true)
 	if n != 0 {pages_mark(&hw.clut_src, src)} // after: an overflow in the dispatch opens a new run
 	hw.clut_key, hw.clut_seq = key, hw.seq
+	hw.pw_live = false
 	if n != 0 {hw_cluts[key] = {hw.seq, hw.clut_off}}
 }
 
@@ -1570,8 +1590,24 @@ prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
 	hw.seq += 1
 	b, ok := clip_box(c, lo, hi, 1)
 	if !ok {return}
+	zw := hw.z_pages[1] != 0
+	full := b[2] >= c.fbw * 64
+	key := [7]u32{c.fpsm, c.fbp, c.fbw, frame_wbits(c.fpsm, c.fbmsk), zw ? c.zpsm : ~u32(0), zw ? c.zbp : 0, u32(full)}
+	// The box in blocks of the frame and of the depth buffer: box_visit
+	// marks whole blocks, so only these bound what it marks.
+	f, z := page_geo[c.fpsm & 63], page_geo[c.zpsm & 63]
+	blo := [4]u32{b[0] >> f.cws, b[1] >> f.chs, b[0] >> z.cws, b[1] >> z.chs}
+	bhi := [4]u32{b[2] >> f.cws, b[3] >> f.chs, b[2] >> z.cws, b[3] >> z.chs}
+	if (hw.pw_live || pw_mut == 1) && key == hw.pw_key && box_inside(blo, bhi, hw.pw_lo, hw.pw_hi) {return}
+	hw.pw_live, hw.pw_key, hw.pw_lo, hw.pw_hi = true, key, blo, bhi
 	box_visit(c.fpsm, c.fbp, c.fbw, b[0], b[1], b[2], b[3], frame_wbits(c.fpsm, c.fbmsk))
-	if hw.z_pages[1] != 0 {box_visit(c.zpsm, c.zbp, c.fbw, b[0], b[1], b[2], b[3], depth_wbits(c.zpsm))}
+	if zw {box_visit(c.zpsm, c.zbp, c.fbw, b[0], b[1], b[2], b[3], depth_wbits(c.zpsm))}
+}
+
+// Whether the box lo..hi lies inside the box llo..lhi, lane by lane.
+@(private)
+box_inside :: #force_inline proc "contextless" (lo, hi, llo, lhi: [4]u32) -> bool {
+	return lo[0] >= llo[0] && lo[1] >= llo[1] && lo[2] >= llo[2] && lo[3] >= llo[3] && hi[0] <= lhi[0] && hi[1] <= lhi[1] && hi[2] <= lhi[2] && hi[3] <= lhi[3]
 }
 
 // The box lo - 1 to hi + far, out to whole pixels, inside the scissor, as
@@ -1621,6 +1657,7 @@ rect_pages :: proc(psm, bp, bw, x0, y0, w, h: u32) -> [2]u32 {
 @(private)
 pages_write :: proc(span: [2]u32) {
 	hw.seq += 1
+	hw.pw_live = false
 	for i in 0 ..< span[1] {
 		p := (span[0] + i) % PAGES
 		hw.page_seq[p] = hw.seq
@@ -1632,6 +1669,7 @@ pages_write :: proc(span: [2]u32) {
 // The last write to a page of span.
 @(private)
 pages_seq :: proc(span: [2]u32) -> (seq: u64) {
+	hw.pw_live = false
 	for i in 0 ..< span[1] {seq = max(seq, hw.page_seq[(span[0] + i) % PAGES])}
 	return
 }
@@ -1704,6 +1742,7 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	PAGE_BYTES :: VRAM_WORDS * 4 / PAGES
 	layers := hw.scale * hw.scale
+	hw.pw_live = false
 	if hw.snap.buf == 0 {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 		for &b in hw.snap_wbits {b = 0xffffffff}
@@ -1908,6 +1947,7 @@ hw_dec :: proc(t: ^Tex, st: ^Hw_State, tex: [2]u32) -> (off, stride: u32) {
 	}
 	e.seq = hw.seq
 	hw.dec_map[k] = e
+	hw.pw_live = false
 	pc := Decode_PC {
 		vram   = hw.vram.addr,
 		outp   = hw.dec.addr + vk.DeviceAddress(e.off * 4),
