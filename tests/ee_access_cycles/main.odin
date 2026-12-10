@@ -96,6 +96,41 @@ H_CODE := [?]u32 {
 	0x00000000, // nop
 }
 
+// C: functions of C_LENS addiu each and a Count read, CS apart: their
+// charges before the read run 126 to 129 cycles, either side of the imm8
+// form native code charges below 128 with (x86-64).
+@(private = "file")
+C :: u32(0x00100400)
+
+@(private = "file")
+CS :: u32(0x400)
+
+@(rodata, private = "file")
+C_LENS := [?]u32{125, 126, 127, 128}
+
+// C's function k: its addiu, mfc0 v0, Count, jr ra and nop. Heap, not
+// temp: the runs keep it past vblanks, which free the temp arena.
+@(private = "file")
+c_code :: proc(k: int) -> []u32 {
+	code := make([]u32, C_LENS[k] + 3)
+	for &w, n in code[:C_LENS[k]] {w = 0x24080000 | u32(n)} // addiu t0, zero, n
+	code[C_LENS[k]], code[C_LENS[k] + 1], code[C_LENS[k] + 2] = 0x40024800, 0x03e00008, 0
+	return code
+}
+
+// Call C's function k from the host: the cycles its read saw from the
+// call, the cycles the call took, and whether learned code ran.
+@(private = "file")
+run_charge :: proc(k: int) -> (got: u32, took: u64, ran: bool) {
+	cpu.state.r = {}
+	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
+	cpu.state.cop0[9] = 0
+	calls := cpu.learned_calls
+	at := cpu.state.cycles
+	cpu.call(C + CS * u32(k))
+	return u32(cpu.state.r[2].d[0]) - u32(at), cpu.state.cycles - at, cpu.learned_calls != calls
+}
+
 // F: interpreted, no native code holds it.
 @(private = "file")
 F :: u32(0x00100100)
@@ -215,8 +250,21 @@ game :: proc(_: rawptr) {
 	ticks, ticks_ran := run_timer()
 	check(!ticks_ran, "a learned H ran before any was loaded")
 	check(ticks == 5, fmt.tprintf("interpreted timer read %d, want 5", ticks))
+	c_got, c_took: [len(C_LENS)]u64
+	runs: [3 + len(C_LENS)]r5900.Learned
+	runs[0], runs[1], runs[2] = {T, T, code[:]}, {W, W, w_code[:]}, {H, H, h_code[:]}
+	for k in 0 ..< len(C_LENS) {
+		at := C + CS * u32(k)
+		cc := c_code(k)
+		for w, n in cc {mem.wr32(at + 4 * u32(n), w)}
+		got, took, ran := run_charge(k)
+		check(!ran, "a learned C ran before any was loaded")
+		check(got == C_LENS[k] + 1, fmt.tprintf("interpreted C %d read %d, want %d", k, got, C_LENS[k] + 1))
+		c_got[k], c_took[k] = u64(got), took
+		runs[3 + k] = {at, at, cc}
+	}
 
-	blob, skipped := r5900.learned_blob({{T, T, code[:]}, {W, W, w_code[:]}, {H, H, h_code[:]}}, native.Arch(core.NATIVE_ARCH))
+	blob, skipped := r5900.learned_blob(runs[:], native.Arch(core.NATIVE_ARCH))
 	check(skipped == 0, fmt.tprintf("%d runs not lowered", skipped))
 	check(ps2.load_learned_blob(blob, "learned"), "load the blob")
 	learned, learned_took, learned_ran := run()
@@ -229,6 +277,11 @@ game :: proc(_: rawptr) {
 	ticks, ticks_ran = run_timer()
 	check(ticks_ran, "the learned H did not run")
 	check(ticks == 5, fmt.tprintf("learned timer read %d, want 5", ticks))
+	for k in 0 ..< len(C_LENS) {
+		got, took, ran := run_charge(k)
+		check(ran, fmt.tprintf("the learned C %d did not run", k))
+		check(u64(got) == c_got[k] && took == c_took[k], fmt.tprintf("learned C %d read %d in a call of %d cycles, interpreted %d in %d", k, got, took, c_got[k], c_took[k]))
+	}
 	if failed != 0 {
 		os.exit(1)
 	}

@@ -533,8 +533,15 @@ x64_state_store_imm :: proc(a: ^Asm, off: u32, v: u32) {
 	emit32(a, v)
 }
 
+// A wide Asm's (the EE's) v under 128 takes the sign-extended imm8 form;
+// the others keep imm32, so their code stays as it was.
 x64_state_add64 :: proc(a: ^Asm, off: u32, v: u32, sub: bool) {
 	assert(v < 1 << 31, "native: add64 immediate")
+	if a.wide && v < 128 {
+		op_state(a, true, 0x83, 5 if sub else 0, off) // sub or add qword [rbx + off], imm8
+		emit8(a, u8(v))
+		return
+	}
 	op_state(a, true, 0x81, 5 if sub else 0, off) // sub or add qword [rbx + off], imm32
 	emit32(a, v)
 }
