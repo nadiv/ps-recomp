@@ -99,7 +99,9 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // 6: EE code takes cop0[9] as the base of Count (ps2/cpu count_read).
 // 7: a PS1 `jr $ra` in a function that calls a routine in its own code goes
 // on at that call's link (recomp/r3000 local_links).
-NATIVE_VERSION :: 7
+// 8: an EE state's header (cycles, next_event, unwinding) is before r
+// (ps2/cpu Cpu).
+NATIVE_VERSION :: 8
 // Bytes of the header: magic, version, arch, then the counts and sizes.
 NATIVE_HEADER :: 48
 

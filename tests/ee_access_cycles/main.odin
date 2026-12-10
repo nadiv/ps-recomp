@@ -242,11 +242,11 @@ main :: proc() {
 		os.exit(2)
 	} else when ODIN_ARCH == .wasm32 {
 		ps2.init()
-		cpu.next_event = max(u64)
+		cpu.state.next_event = max(u64)
 		game(nil)
 	} else {
 		ps2.init()
-		cpu.next_event = max(u64)
+		cpu.state.next_event = max(u64)
 		cpu.interp_hook = ps2.interp_call
 		context.allocator = core.emu_allocator()
 		core.co_allocator = context.allocator

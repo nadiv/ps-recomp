@@ -1064,7 +1064,7 @@ main :: proc() {
 		fmt.eprintln("native_load:", err)
 		os.exit(1)
 	}
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	cpu.trap_hook = trap_hook
 	defer cpu.trap_hook = nil
 	failed, checks := 0, 0
@@ -1087,7 +1087,7 @@ main :: proc() {
 		}
 		for x in VALS {
 			for y in VALS {
-				start: cpu.Cpu
+				start := cpu.Cpu{next_event = max(u64)}
 				start.r[1].d = {x, ~x ~ y}
 				start.r[2].d = {y, x * 0x9e3779b9}
 				start.r[3].d = {0xdead_beef_0bad_f00d, x ~ (y << 1)}
@@ -1497,7 +1497,7 @@ check_mem :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 				vf:    [32]u128,
 				q:     u128,
 			}
-			start: cpu.Cpu
+			start := cpu.Cpu{next_event = max(u64)}
 			start.r[1].d = {u64(at + MEM_BACK), 0x0123_4567_89ab_cdef}
 			start.r[2].d = {u64(at), ~u64(at)}
 			got: [2]Got
@@ -1548,7 +1548,7 @@ check_unaligned :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) ->
 			q0 := base &~ 15
 			for watch in ([?]u8{0, 1}) {
 				for v in ([?]u64{0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210}) {
-					start: cpu.Cpu
+					start := cpu.Cpu{next_event = max(u64)}
 					start.r[1].d = {0x5a5a_5a5a_0000_0000 | u64(at - u32(i32(i16(c.w)))), ~v}
 					start.r[2].d = {v, v ~ 0x5555}
 					for &f, n in start.f {f.u = 0x5a5a0000 | u32(n)}
@@ -1597,7 +1597,7 @@ check_fpu :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 		for y in F_VALS {
 			for acc in ACC_VALS {
 				for cond in ([?]u32{0, cpu.FCR31_C}) {
-					start: cpu.Cpu
+					start := cpu.Cpu{next_event = max(u64)}
 					for &f, n in start.f {f.u = 0x5a5a0000 | u32(n)}
 					start.f[1].u, start.f[2].u = x, y
 					start.acc.u = acc
@@ -1634,6 +1634,9 @@ check_fpu :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 // The fields where native and interp differ.
 @(private = "file")
 diff :: proc(n, i: cpu.Cpu) {
+	if n.cycles != i.cycles || n.next_event != i.next_event || n.unwinding != i.unwinding {
+		fmt.eprintfln("  cycles, next_event, unwinding native %d %d %v interp %d %d %v", n.cycles, n.next_event, n.unwinding, i.cycles, i.next_event, i.unwinding)
+	}
 	for r in 0 ..< 32 {
 		if n.r[r].q != i.r[r].q {fmt.eprintfln("  r%d native %032x interp %032x", r, n.r[r].q, i.r[r].q)}
 	}

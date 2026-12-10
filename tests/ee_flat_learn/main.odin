@@ -335,7 +335,7 @@ main :: proc() {
 		os.exit(2)
 	}
 	ps2.init()
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	put(A1, {PUSH_1, PUSH_2, jal(B), NOP, LOAD_RA, addiu_v0(2, 1), JR_RA, POP})
 	put(A2, {PUSH_1, PUSH_2, jal(L), NOP, LOAD_RA, JR_RA, POP})
 	put(A3, {PUSH_1, PUSH_2, jal(N), NOP, LOAD_RA, JR_RA, POP})

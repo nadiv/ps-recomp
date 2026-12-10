@@ -2720,11 +2720,11 @@ test_cmd_deliver :: proc() {
 	mem.dmac_stat &~= 1 << mem.DMA_SIF0
 	cpu.state.cycles = 0
 	VBLANK :: 1 << 40
-	cpu.next_event = VBLANK
+	cpu.state.next_event = VBLANK
 	send_cmd(0)
 	t = iop.th_find(iop.iop_u32(b + th)^)
 	check(t.status == .Delay && t.wake_at == r3000.state.cycles + 3686, "deliver: the signalled thread delays 100 us, 3686 cycles")
-	check(iop.iop_wake_ee == t.wake_at * 8 && cpu.next_event == iop.iop_wake_ee, "deliver: the EE's next event is the wake, not the vblank")
+	check(iop.iop_wake_ee == t.wake_at * 8 && cpu.state.next_event == iop.iop_wake_ee, "deliver: the EE's next event is the wake, not the vblank")
 	check(coroutines() == base + 2 && len(iop.sif.replies) == 0, "deliver: a handler coroutine, nothing sent yet")
 
 	kernel.k.vblank_start, kernel.k.vblank_end = VBLANK, VBLANK
@@ -2733,13 +2733,13 @@ test_cmd_deliver :: proc() {
 	cpu.state.cycles = iop.iop_wake_ee
 	kernel.run_events()
 	due := iop.sif_next_ee()
-	check(len(iop.sif.replies) == 1 && due > cpu.state.cycles && due <= r3000.state.cycles * 8 && cpu.next_event == due, "tick: the thread's command waits for the IOP clock it was sent at")
+	check(len(iop.sif.replies) == 1 && due > cpu.state.cycles && due <= r3000.state.cycles * 8 && cpu.state.next_event == due, "tick: the thread's command waits for the IOP clock it was sent at")
 	cpu.state.cycles = due
 	kernel.run_events()
 	cpu.state.cop0[12] = sr
 	t = iop.th_find(iop.iop_u32(b + th)^)
 	check(mem.rd32(EE_BUF) == 16 && mem.rd32(EE_BUF + 8) == 0x10 && len(iop.sif.replies) == 0, "tick: then the thread's command is in EE RAM")
-	check(t.status == .Wait && iop.iop_wake_ee == max(u64) && cpu.next_event == VBLANK, "tick: the thread waits again, no wake")
+	check(t.status == .Wait && iop.iop_wake_ee == max(u64) && cpu.state.next_event == VBLANK, "tick: the thread waits again, no wake")
 	mem.dmac_stat &~= 1 << mem.DMA_SIF0
 
 	iop.iop_u32(b + dl)^ = 0xffffffff
@@ -2780,14 +2780,14 @@ test_reply_due :: proc() {
 
 	cpu.state.cycles = 1000
 	r3000.state.cycles = 500
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	send(&pkt, 0x11)
-	check(iop.sif_next_ee() == 4000 && cpu.next_event == 4000, "reply due: the IOP ahead, due at its clock, the EE's next event")
+	check(iop.sif_next_ee() == 4000 && cpu.state.next_event == 4000, "reply due: the IOP ahead, due at its clock, the EE's next event")
 	cpu.state.cycles = 3999
 	iop.sif_pump()
 	check(len(iop.sif.replies) == 1 && !pumped(0x11), "reply due: not pumped before its due")
 	kernel.update_next_event()
-	check(cpu.next_event == 4000, "reply due: the next event stays the due")
+	check(cpu.state.next_event == 4000, "reply due: the next event stays the due")
 	cpu.state.cycles = 4000
 	iop.sif_pump()
 	check(len(iop.sif.replies) == 0 && pumped(0x11) && iop.sif_next_ee() == max(u64), "reply due: pumped at its due")
@@ -2822,9 +2822,9 @@ test_reply_due :: proc() {
 
 	// A reply the EE side builds is due at EE now, whatever the IOP clock:
 	// r3000 idles up to a slice past it.
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	send_pkt(iop.SIF_CMD_INIT_CMD)
-	check(len(iop.sif.replies) == 2 && iop.sif.replies[0].due == 1000 && iop.sif.replies[1].due == 1000 && cpu.next_event == 1000, "reply due: an EE-side reply is due at EE now, the IOP ahead")
+	check(len(iop.sif.replies) == 2 && iop.sif.replies[0].due == 1000 && iop.sif.replies[1].due == 1000 && cpu.state.next_event == 1000, "reply due: an EE-side reply is due at EE now, the IOP ahead")
 	// And it goes ahead of an IOP reply due later, which retail had not sent
 	// yet; the send costs the IOP thread SIF_SEND_CYCLES.
 	drop_replies()
@@ -2845,18 +2845,18 @@ test_reply_due :: proc() {
 	send(&pkt, 0x18)
 	mem.dmac_stat |= 1 << mem.DMA_SIF0
 	kernel.update_next_event()
-	check(cpu.next_event == 1 << 40, "reply due: a due reply held by SIF0 busy is no next event")
+	check(cpu.state.next_event == 1 << 40, "reply due: a due reply held by SIF0 busy is no next event")
 	mem.dmac_stat &~= 1 << mem.DMA_SIF0
 	iop.sif_wake()
-	check(cpu.next_event == 4000, "reply due: clearing SIF0's D_STAT bit wakes the EE")
+	check(cpu.state.next_event == 4000, "reply due: clearing SIF0's D_STAT bit wakes the EE")
 	iop.sif_pump()
 	check(pumped(0x18), "reply due: then it is pumped")
 	send(&pkt, 0x19)
 	iop.sif.ee_buf = 0
 	kernel.update_next_event()
-	check(cpu.next_event == 1 << 40, "reply due: a due reply with no receive buffer is no next event")
+	check(cpu.state.next_event == 1 << 40, "reply due: a due reply with no receive buffer is no next event")
 	send_pkt(iop.SIF_CMD_CHANGE_SADDR, EE_BUF)
-	check(iop.sif.ee_buf == EE_BUF && cpu.next_event == 4000, "reply due: CHANGE_SADDR wakes the EE")
+	check(iop.sif.ee_buf == EE_BUF && cpu.state.next_event == 4000, "reply due: CHANGE_SADDR wakes the EE")
 	iop.sif_pump()
 	check(pumped(0x19), "reply due: then it is pumped")
 
@@ -2865,9 +2865,9 @@ test_reply_due :: proc() {
 	cpu.state.cop0[12] = (sr | 1) &~ 0x10000
 	send(&pkt, 0x1a)
 	kernel.run_events()
-	check(len(iop.sif.replies) == 1 && cpu.next_event == 1 << 40, "reply due: held under DI, no next event")
+	check(len(iop.sif.replies) == 1 && cpu.state.next_event == 1 << 40, "reply due: held under DI, no next event")
 	kernel.ei()
-	check(cpu.next_event == 4000, "reply due: EI sets the next event to now")
+	check(cpu.state.next_event == 4000, "reply due: EI sets the next event to now")
 	kernel.run_events()
 	cpu.state.cop0[12] = sr
 	check(pumped(0x1a) && len(iop.sif.replies) == 0, "reply due: then it is pumped")
@@ -2876,13 +2876,13 @@ test_reply_due :: proc() {
 	// the FIFO: a reply sent after it is not kept behind it.
 	cpu.state.cycles = 1000
 	r3000.state.cycles = 0
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	iop.sif_reply(0x21, 0, nil, hold = 5000)
-	check(len(iop.sif.replies) == 0 && len(iop.sif.held) == 1 && iop.sif_next_ee() == 6000 && cpu.next_event == 6000, "reply held: out of the FIFO, due after its hold, the EE's next event")
+	check(len(iop.sif.replies) == 0 && len(iop.sif.held) == 1 && iop.sif_next_ee() == 6000 && cpu.state.next_event == 6000, "reply held: out of the FIFO, due after its hold, the EE's next event")
 	cpu.state.cycles = 5999
 	iop.sif_pump()
 	kernel.update_next_event()
-	check(!pumped(0x21) && len(iop.sif.held) == 1 && cpu.next_event == 6000, "reply held: not pumped before its due")
+	check(!pumped(0x21) && len(iop.sif.held) == 1 && cpu.state.next_event == 6000, "reply held: not pumped before its due")
 	send(&pkt, 0x22)
 	iop.sif_pump()
 	check(pumped(0x22) && len(iop.sif.held) == 1, "reply held: a reply sent after it goes first")
@@ -2990,7 +2990,7 @@ test_rpc_own_loop :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	a: Asm
 	tb := imports(&a, "thbase", 4, 6, 20, 24)
 	sc := imports(&a, "sifcmd", 14, 17, 19, 20, 21)
@@ -3121,7 +3121,7 @@ test_rpc :: proc() {
 	defer drop_replies()
 	iop.sif_bind_retries = {}
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	// "modr": thread R serves RPC_SID with func, which logs fno and size;
 	// fno 2 waits on sem, fno 3 calls what sifcmd lacks; it returns buf,
 	// or 0 for fno 0.
@@ -3504,7 +3504,7 @@ test_rpc_self_remove :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	// "modv": thread V serves RPC_SID3 with func, which removes V's queue
 	// and returns 0.
 	a: Asm
@@ -3571,7 +3571,7 @@ test_rpc_client :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	EE_SRV :: 0x00100800
 	EE_DATA :: 0x00100c00
 	SID :: 0x200
@@ -6415,7 +6415,7 @@ test_sdr_thread :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	EE_RECV :: 0x00100400
 	// The EE client every call is made from, which the rows name.
 	EE_CLIENT :: 0x00100600

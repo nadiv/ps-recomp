@@ -49,7 +49,7 @@ fail :: proc(format: string, args: ..any) -> ! {
 
 main :: proc() {
 	mem.mem_init()
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	cpu.text_range(BASE, BASE + 0x400)
 	cpu.register(FN_B, fn_b)
 	cpu.interp_hook = ps2.interp_call

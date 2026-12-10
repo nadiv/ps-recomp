@@ -333,14 +333,14 @@ hooks_keep_cop0 :: proc() {
 	ran := 0
 	for h in hooks {
 		if h.kind == .Replace {continue}
-		cop0, sp, next := cpu.state.cop0, cpu.state.r[29], cpu.next_event
+		cop0, sp, next := cpu.state.cop0, cpu.state.r[29], cpu.state.next_event
 		cpu.state.r[29].q = u128(mem.mod_sp)
-		cpu.next_event = max(u64)
+		cpu.state.next_event = max(u64)
 		cpu.mod_depth += 1
 		cpu.call(h.fn)
 		cpu.mod_depth -= 1
 		check(cpu.state.cop0 == cop0, fmt.tprintf("the hook at %08x changed cop0", h.fn))
-		cpu.state.r[29], cpu.next_event = sp, next
+		cpu.state.r[29], cpu.state.next_event = sp, next
 		ran += 1
 	}
 	check(ran == 3, fmt.tprintf("%d before and after hooks run on their own", ran))

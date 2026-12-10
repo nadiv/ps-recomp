@@ -214,7 +214,7 @@ Asm :: struct {
 	entry_index: map[[2]u32]Label,
 	slow_pop:  bool, // x86-64: the routine being emitted has a charge on the stack
 	cached:    []u32, // state field offsets, at most CACHE_MAX
-	cached64:  u32, // wasm32: a 64-bit state field's offset, 0 none
+	cached64:  u32, // wasm32: a 64-bit state field's offset, NO_CACHE64 none
 	state:     string, // import: the state of the function being emitted
 	// import: one whose address the function being emitted keeps in a
 	// host register, x86-64's RAM register, for vec_load, vec_store,
@@ -423,15 +423,18 @@ CACHE_MAX :: 4
 
 // cached64 is kept on wasm32 only (it has a local for it; the hosts have
 // no register to spare), so the other archs' code does not depend on it.
-make_asm :: proc(arch: Arch, ram := Ram{}, cached: []u32 = nil, cached64: u32 = 0) -> Asm {
+// None is NO_CACHE64, not 0: the field may lead the state (the EE's cycles).
+make_asm :: proc(arch: Arch, ram := Ram{}, cached: []u32 = nil, cached64: u32 = NO_CACHE64) -> Asm {
 	assert(len(cached) <= CACHE_MAX, "native: too many cached fields")
-	return {arch = arch, ram = ram, cached = cached, cached64 = cached64 if arch == .Wasm32 else 0}
+	return {arch = arch, ram = ram, cached = cached, cached64 = cached64 if arch == .Wasm32 else NO_CACHE64}
 }
+
+NO_CACHE64 :: max(u32)
 
 // Whether the 32-bit field at off is a half of the cached 64-bit one.
 @(private)
 in_cached64 :: proc(a: ^Asm, off: u32) -> bool {
-	return a.cached64 != 0 && (off == a.cached64 || off == a.cached64 + 4)
+	return a.cached64 != NO_CACHE64 && (off == a.cached64 || off == a.cached64 + 4)
 }
 
 // Index of the cached field at state offset off, or -1.
@@ -456,7 +459,7 @@ cache_sync :: proc(a: ^Asm, store: bool) {
 			wasm_cache_sync(a, k, off, store)
 		}
 	}
-	if a.cached64 != 0 {wasm_cache64_sync(a, store)}
+	if a.cached64 != NO_CACHE64 {wasm_cache64_sync(a, store)}
 }
 
 // Index of an import slot, added on first use.

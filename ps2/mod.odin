@@ -470,25 +470,25 @@ mod_after :: proc(s: ^Mod_Site, entry: Mod_Args) {
 	mod_args_set(done)
 }
 
-// The bytes of a Cpu a hook's return puts back: every register but cop0
-// (cycles, after it, apart). A hook's own C code cannot write cop0; game
+// The bytes of a Cpu a hook's return puts back, from r: every register but
+// cop0 (the header, before r, apart). A hook's own C code cannot write cop0; game
 // code the hook calls can (EI, DI, Status), and that is real execution,
 // so it stays, Count's base moved to the cycles put back (mod_call). One
 // copy costs about 30% less than the whole Cpu.
 @(private = "file")
-MOD_REGS :: int(offset_of(cpu.Cpu, cop0))
-#assert(offset_of(cpu.Cpu, fcr31) < offset_of(cpu.Cpu, cop0) && offset_of(cpu.Cpu, cop0) < offset_of(cpu.Cpu, cycles))
+MOD_REGS :: int(offset_of(cpu.Cpu, cop0) - offset_of(cpu.Cpu, r))
+#assert(offset_of(cpu.Cpu, unwinding) < offset_of(cpu.Cpu, r) && offset_of(cpu.Cpu, fcr31) < offset_of(cpu.Cpu, cop0))
 
 // Call the before or after hook at fn (native code p, nil none) on the
 // mod stack, in frozen time, and put every register but cop0 back after.
 // Under FLAT, cpu.call runs it nested.
 @(private = "file")
 mod_call :: proc(fn: u32, p: cpu.Func_Proc) {
-	regs := (^[MOD_REGS]u8)(&cpu.state)^
-	cycles, next, held := cpu.state.cycles, cpu.next_event, cpu.mod_held
+	regs := (^[MOD_REGS]u8)(&cpu.state.r)^
+	cycles, next, held := cpu.state.cycles, cpu.state.next_event, cpu.mod_held
 	base := cpu.state.cop0[9]
 	if cpu.mod_depth == 0 {cpu.state.r[29].q = u128(mem.mod_sp)}
-	cpu.next_event, cpu.mod_held = max(u64), false
+	cpu.state.next_event, cpu.mod_held = max(u64), false
 	cpu.mod_depth += 1
 	mod_run(fn, p)
 	cpu.mod_depth -= 1
@@ -496,12 +496,12 @@ mod_call :: proc(fn: u32, p: cpu.Func_Proc) {
 	// An event the hook scheduled or an interrupt it raised lowered
 	// next_event, or came due and was held: run_events then runs as the game
 	// goes on, and handles what is due.
-	due := cpu.next_event != max(u64) || cpu.mod_held
-	(^[MOD_REGS]u8)(&cpu.state)^ = regs
+	due := cpu.state.next_event != max(u64) || cpu.mod_held
+	(^[MOD_REGS]u8)(&cpu.state.r)^ = regs
 	// A Count the hook wrote goes on from what it read at the hook's end.
 	if cpu.state.cop0[9] != base {cpu.state.cop0[9] += u32(cycles - cpu.state.cycles)}
 	cpu.state.cycles, cpu.mod_held = cycles, held
-	cpu.next_event = due ? min(next, cycles) : next
+	cpu.state.next_event = due ? min(next, cycles) : next
 }
 
 // ---------------------------------------------------------------- FLAT

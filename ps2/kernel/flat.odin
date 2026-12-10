@@ -311,7 +311,7 @@ events_in_place :: proc(back: u32) -> u32 {
 			return 0
 		}
 		flat_commit()
-		if back == 0 || cpu.state.cycles < cpu.next_event {return 1}
+		if back == 0 || cpu.state.cycles < cpu.state.next_event {return 1}
 		back = 0
 	}
 }

@@ -369,7 +369,7 @@ game :: proc(_: rawptr) {
 main :: proc() {
 	core.snap_init(64 << 20)
 	mem.mem_init()
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	cpu.interp_hook = ps2.interp_call
 	context.allocator = core.emu_allocator()
 	core.co_allocator = context.allocator

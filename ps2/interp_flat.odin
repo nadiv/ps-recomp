@@ -217,7 +217,7 @@ flat_steps :: proc($L, $N: bool, x_: ^kernel.Flat_Ctx, pc_: u32, lf_: ^core.Lear
 			// into a hooked function owes its entry instead (x.enter).
 			x.pc = t
 			tail := flat_mod_tail(x, L, t)
-			if c.cycles >= cpu.next_event {
+			if c.cycles >= cpu.state.next_event {
 				x.back = t <= pc && !tail
 				kernel.flat_sync()
 				kernel.run_events()
@@ -469,7 +469,7 @@ flat_reload :: proc($L: bool) -> (^kernel.Flat_Ctx, u32, bool) {
 			x.back = false
 			check = true
 		}
-		if check && cpu.state.cycles >= cpu.next_event {
+		if check && cpu.state.cycles >= cpu.state.next_event {
 			kernel.flat_sync()
 			kernel.run_events()
 			kernel.flat_commit()
@@ -509,7 +509,7 @@ flat_mod_tail :: #force_inline proc(x: ^kernel.Flat_Ctx, $L: bool, t: u32) -> bo
 // them; the run goes on at x.pc.
 @(private = "file")
 flat_goto :: #force_inline proc(x: ^kernel.Flat_Ctx, pc, t: u32) -> bool {
-	if t > pc || cpu.state.cycles < cpu.next_event {
+	if t > pc || cpu.state.cycles < cpu.state.next_event {
 		spin_step(pc, t)
 		return false
 	}

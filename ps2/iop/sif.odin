@@ -267,7 +267,7 @@ sif_reply :: proc(cid: u32, opt: u32, payload: []u32, from_iop := false, hold: u
 	i := len(sif.held)
 	for i > 0 && sif.held[i - 1].due > due {i -= 1}
 	inject_at(&sif.held, i, Sif_Reply{due, p})
-	if !cpu.in_interrupt {cpu.next_event = min(cpu.next_event, due)}
+	if !cpu.in_interrupt {cpu.state.next_event = min(cpu.state.next_event, due)}
 }
 
 // The due of the last RPC_END held back (sif_reply's hold) that answers a
@@ -311,13 +311,13 @@ sif_queue :: proc(p: []u8, from_iop: bool) {
 		for i > 0 && sif.replies[i - 1].due > due {i -= 1}
 	}
 	inject_at(&sif.replies, i, Sif_Reply{due, p})
-	if !cpu.in_interrupt {cpu.next_event = min(cpu.next_event, due)}
+	if !cpu.in_interrupt {cpu.state.next_event = min(cpu.state.next_event, due)}
 }
 
 // The EE freed what held a due reply (SIF0's D_STAT bit, the receive
 // buffer): deliver it now, not at the next event.
 sif_wake :: proc() {
-	if !cpu.in_interrupt && sif_next_ee() <= cpu.state.cycles {cpu.next_event = cpu.state.cycles}
+	if !cpu.in_interrupt && sif_next_ee() <= cpu.state.cycles {cpu.state.next_event = cpu.state.cycles}
 }
 
 // The EE cycle the next queued or held reply may arrive at, max(u64) with

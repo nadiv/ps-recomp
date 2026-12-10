@@ -882,10 +882,10 @@ idle :: proc() {
 // Skip to the next event.
 @(private)
 idle_skip :: proc() {
-	if cpu.next_event == max(u64) {cpu.fatal("deadlock: every thread waits and no event is pending")}
-	if cpu.state.cycles < cpu.next_event {
-		idle_cycles += cpu.next_event - cpu.state.cycles
-		cpu.state.cycles = cpu.next_event
+	if cpu.state.next_event == max(u64) {cpu.fatal("deadlock: every thread waits and no event is pending")}
+	if cpu.state.cycles < cpu.state.next_event {
+		idle_cycles += cpu.state.next_event - cpu.state.cycles
+		cpu.state.cycles = cpu.state.next_event
 	}
 }
 
@@ -1062,7 +1062,7 @@ update_next_event :: proc() {
 	// A reply still in flight from the IOP. One already due but held (the
 	// EE buffer busy or unset, interrupts masked) waits on what frees it.
 	if d := iop.sif_next_ee(); d > cpu.state.cycles {n = min(n, d)}
-	cpu.next_event = n
+	cpu.state.next_event = n
 }
 
 // The host's vblank hook, on host memory.
@@ -1083,14 +1083,14 @@ vblank_hook_host :: proc() {
 run_events :: proc() {
 	if cpu.mod_depth > 0 {
 		cpu.mod_held = true
-		cpu.next_event = max(u64)
+		cpu.state.next_event = max(u64)
 		return
 	}
 	if cpu.in_interrupt {return}
 	cpu.in_interrupt = true
 	inner := cpu.mod_inner
 	cpu.mod_inner = nil
-	cpu.next_event = max(u64) // handlers run without re-entering
+	cpu.state.next_event = max(u64) // handlers run without re-entering
 	// What the handlers do is the event's doing: the spin probe sees one
 	// flag for all of it (ps2/spin.odin).
 	dirty := cpu.spin_dirty
@@ -1167,7 +1167,7 @@ ei :: proc() {
 	cpu.spin_dirty |= cpu.SPIN_SIDE
 	cpu.state.cop0[12] |= 0x10000
 	if mem.intc_pending & mem.intc_mask != 0 || mem.dmac_stat & (mem.dmac_stat >> 16) & 0x3ff != 0 || iop.sif_next_ee() <= cpu.state.cycles {
-		cpu.next_event = cpu.state.cycles
+		cpu.state.next_event = cpu.state.cycles
 	}
 }
 

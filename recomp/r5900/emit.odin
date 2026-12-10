@@ -5,7 +5,7 @@
 // whose cases are basic-block labels; straight-line code falls through.
 // `jal` to a function in the same package is a direct host call, otherwise
 // `cpu.call(addr)` dispatches through the runtime's table; after either, a
-// set cpu.unwinding returns at once. `jr $ra` is a host return. Instructions are inline, or call the runtime procedure that
+// set cpu.state.unwinding returns at once. `jr $ra` is a host return. Instructions are inline, or call the runtime procedure that
 // owns them: `kernel.syscall`, `cpu.brk`, the MMI multiplies (PMULTW,
 // PMULTUW, PMADDW, PMADDUW, PMSUBW, PMULTH, PMADDH, PMSUBH, PHMSBH),
 // `cpu.pdivbw`, `cpu.pmfhl`, and `cpu.fpu_slow` for FPU arithmetic on
@@ -579,13 +579,13 @@ emit_func :: proc(e: ^Emitter, f: ^Func) {
 		fmt.sbprintfln(sb, "f_%08x_at :: proc(start: u32) {{", f.entry)
 		fmt.sbprintln(sb, "\tc := &cpu.state")
 		fmt.sbprintfln(sb, "\tif kernel.trace_on {{kernel.trace_call(start)}}")
-		fmt.sbprintln(sb, "\tif c.cycles >= cpu.next_event {kernel.run_events()}")
+		fmt.sbprintln(sb, "\tif c.cycles >= cpu.state.next_event {kernel.run_events()}")
 		fmt.sbprintln(sb, "\tpc := start")
 	} else {
 		fmt.sbprintfln(sb, "f_%08x :: proc() {{", f.entry)
 		fmt.sbprintln(sb, "\tc := &cpu.state")
 		fmt.sbprintfln(sb, "\tif kernel.trace_on {{kernel.trace_call(%s)}}", hexu(f.entry))
-		fmt.sbprintln(sb, "\tif c.cycles >= cpu.next_event {kernel.run_events()}")
+		fmt.sbprintln(sb, "\tif c.cycles >= cpu.state.next_event {kernel.run_events()}")
 		fmt.sbprintfln(sb, "\tpc: u32 = %s", hexu(f.entry))
 	}
 	fmt.sbprintln(sb, "\tfor {")
@@ -622,7 +622,7 @@ emit_func :: proc(e: ^Emitter, f: ^Func) {
 			put(&body, tab, "return")
 		case .Goto:
 			put(&body, tab, fmt.tprintf("pc = %s", hexu(s.target)))
-			if s.check {put(&body, tab, "if c.cycles >= cpu.next_event {kernel.run_events()}")}
+			if s.check {put(&body, tab, "if c.cycles >= cpu.state.next_event {kernel.run_events()}")}
 			put(&body, tab, "continue")
 		case .Call:
 			put(&body, tab, call_stmt(e, s.target))
@@ -650,7 +650,7 @@ emit_func :: proc(e: ^Emitter, f: ^Func) {
 			panic("Leave: lower's exact only")
 		case .Goto_Reg:
 			put(&body, tab, "pc = t")
-			put(&body, tab, "if c.cycles >= cpu.next_event {kernel.run_events()}")
+			put(&body, tab, "if c.cycles >= cpu.state.next_event {kernel.run_events()}")
 			put(&body, tab, "continue")
 		case .End:
 			if pop(&open) == .If_Taken {depth -= 1}
@@ -668,10 +668,10 @@ emit_func :: proc(e: ^Emitter, f: ^Func) {
 	fmt.sbprintln(sb, "")
 }
 
-// After each guest call: an unwind past this function (cpu.unwinding, ps2
+// After each guest call: an unwind past this function (cpu.state.unwinding, ps2
 // interp_call) returns from it at once.
 @(private = "file")
-LEAVE :: "if cpu.unwinding {return}"
+LEAVE :: "if cpu.state.unwinding {return}"
 
 call_stmt :: proc(e: ^Emitter, t: u32) -> string {
 	hooked := e.hooked != nil && t in e.hooked^

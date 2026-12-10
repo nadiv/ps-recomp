@@ -218,9 +218,9 @@ timer_test :: proc() {
 	mem.timer_write(0, 0x20, 100)
 	mem.timer_write(0, 0x10, CUE | CMPE)
 	if mem.timer_next[0] != c0 + 200 {fail("fail: timer 0 compare at %d, want %d", mem.timer_next[0], c0 + 200)}
-	if cpu.next_event > c0 + 200 {fail("fail: next_event %d past the timer's compare", cpu.next_event)}
+	if cpu.state.next_event > c0 + 200 {fail("fail: next_event %d past the timer's compare", cpu.state.next_event)}
 	kernel.update_next_event()
-	if cpu.next_event > c0 + 200 {fail("fail: update_next_event %d misses the timer", cpu.next_event)}
+	if cpu.state.next_event > c0 + 200 {fail("fail: update_next_event %d misses the timer", cpu.state.next_event)}
 	at(c0 + 199)
 	if mode(0) & mem.T_EQUF != 0 || mem.intc_stat != 0 {fail("fail: timer 0 compared a cycle early")}
 	at(c0 + 200)
