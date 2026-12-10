@@ -1164,14 +1164,19 @@ x64_call :: proc(a: ^Asm, k: int, args: []Reg) {
 	x64_kreg_load(a)
 }
 
-// MXCSR = v, with no register free: push imm32; ldmxcsr [rsp]; lea rsp,
-// [rsp + 8], which keeps the flags.
+// MXCSR = v (MXCSR_RN or MXCSR_RZ), with no register free and the flags
+// kept: ldmxcsr [rip + rel32] from the word finish puts after the code.
+// 7 bytes and one instruction, where push imm32; ldmxcsr [rsp]; lea rsp,
+// [rsp + 8] took 14 and three.
 x64_mxcsr :: proc(a: ^Asm, v: u32) {
-	assert(v < 0x8000_0000, "native: mxcsr push sign-extends")
-	emit8(a, 0x68)
-	emit32(a, v)
-	emit8(a, 0x0f, 0xae, 0x14, 0x24)
-	emit8(a, 0x48, 0x8d, 0x64, 0x24, 0x08)
+	assert(v == MXCSR_RN || v == MXCSR_RZ, "native: mxcsr value")
+	if !a.has_mxcsr {
+		a.mxcsr = {new_label(a), new_label(a)}
+		a.has_mxcsr = true
+	}
+	emit8(a, 0x0f, 0xae, 0x15)
+	append(&a.jumps, Fixup{at = len(a.code), target = int(a.mxcsr[0 if v == MXCSR_RN else 1]), kind = .Rel32})
+	emit32(a, 0)
 }
 
 // x64_call's sequence with no arguments, to a label in the code.

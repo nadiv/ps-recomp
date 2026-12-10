@@ -277,6 +277,10 @@ Asm :: struct {
 	// back at each exit, around each call out of the function, and inside
 	// each near region (near_begin).
 	round_zero: bool,
+	// x86-64: labels of the MXCSR_RN and MXCSR_RZ words finish puts after
+	// the code, which x64_mxcsr loads MXCSR from (has_mxcsr: made).
+	mxcsr:      [2]Label,
+	has_mxcsr:  bool,
 	// x86-64 SysV: the state fields at these offsets (kregs of them), which
 	// nothing stores while the function runs, held in vector registers no
 	// Vreg names (func_begin's consts): loaded at each entry and after each
@@ -2245,6 +2249,17 @@ finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 	if a.arch != .Arm64 {x64_relax(a)}
 	for len(a.code) % 16 != 0 {
 		emit8(a, 0)
+	}
+	if a.has_mxcsr {
+		// x64_mxcsr's words: after x64_relax, which leaves them unbound and
+		// moves the loads' Rel32 fields with the code.
+		for v, k in ([2]u32{MXCSR_RN, MXCSR_RZ}) {
+			bind(a, a.mxcsr[k])
+			emit32(a, v)
+		}
+		for len(a.code) % 16 != 0 {
+			emit8(a, 0)
+		}
 	}
 	imports_at = len(a.code)
 	for _ in a.imports {

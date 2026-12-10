@@ -1013,12 +1013,11 @@ test_div_rn :: proc(arch: native.Arch) -> (fails: int) {
 	}
 	when ODIN_ARCH == .amd64 {
 		bytes := ([^]u8)(rawptr(code.base))[:code.size]
-		set := RZ_SET
 		for s, k in code.spans {
 			end := k + 1 < len(code.spans) ? int(code.spans[k + 1].off) : code.size
 			has := false
-			for i in int(s.off) ..= end - len(set) {
-				if slice.equal(bytes[i:][:len(set)], set[:]) {has = true; break}
+			for i in int(s.off) ..< end {
+				if sets_rz(bytes, i) {has = true; break}
 			}
 			if !has {
 				fmt.eprintfln("FAIL vu_native DIV_RN: op %x's program does not set round toward zero", ops[k])
@@ -1167,12 +1166,11 @@ test_itof_rz :: proc(arch: native.Arch) -> (fails: int) {
 	}
 	when ODIN_ARCH == .amd64 {
 		bytes := ([^]u8)(rawptr(code.base))[:code.size]
-		set := RZ_SET
 		for s, k in code.spans {
 			end := k + 1 < len(code.spans) ? int(code.spans[k + 1].off) : code.size
 			has := false
-			for i in int(s.off) ..= end - len(set) {
-				if slice.equal(bytes[i:][:len(set)], set[:]) {has = true; break}
+			for i in int(s.off) ..< end {
+				if sets_rz(bytes, i) {has = true; break}
 			}
 			if !has {
 				fmt.eprintfln("FAIL vu_native ITOF_RZ: bc %d's program does not set round toward zero", k)
@@ -1242,9 +1240,19 @@ test_itof_rz :: proc(arch: native.Arch) -> (fails: int) {
 	return fails + bc_fails[0] + bc_fails[1] + bc_fails[2] + bc_fails[3]
 }
 
-// ldmxcsr of round toward zero (recomp/native x64_mxcsr MXCSR_RZ): push
-// 0xffc0 (DAZ on), ldmxcsr [rsp].
-RZ_SET :: [?]u8{0x68, 0xc0, 0xff, 0x00, 0x00, 0x0f, 0xae, 0x14, 0x24}
+// ldmxcsr of round toward zero (recomp/native x64_mxcsr): ldmxcsr
+// [rip + rel32], the word there MXCSR_RZ.
+RZ_LDMXCSR :: [?]u8{0x0f, 0xae, 0x15}
+
+// Whether the code at i is an ldmxcsr of the round toward zero word.
+@(private = "file")
+sets_rz :: proc(bytes: []u8, i: int) -> bool {
+	op := RZ_LDMXCSR
+	if i + len(op) + 4 > len(bytes) || !slice.equal(bytes[i:][:len(op)], op[:]) {return false}
+	rel := (^i32le)(&bytes[i + len(op)])^
+	at := i + len(op) + 4 + int(rel)
+	return at >= 0 && at + 4 <= len(bytes) && (^u32le)(&bytes[at])^ == native.MXCSR_RZ
+}
 
 // On x64 the RZ_MIX and RZ_EDGE programs' functions on each unit must set
 // round toward zero (recomp/vu round_zero_span), and RZ_UNDER's must not;
@@ -1252,14 +1260,13 @@ RZ_SET :: [?]u8{0x68, 0xc0, 0xff, 0x00, 0x00, 0x0f, 0xae, 0x14, 0x24}
 round_zero_spans :: proc(code: core.Native_Code, progs: []vu_programs.Prog) -> (fails: int) {
 	when ODIN_ARCH != .amd64 {return}
 	bytes := ([^]u8)(rawptr(code.base))[:code.size]
-	set := RZ_SET
 	n := 0
 	for p, k in progs {
 		start, end := int(code.spans[k].off), code.size
 		for s in code.spans {if int(s.off) > start && int(s.off) < end {end = int(s.off)}}
 		has := false
-		for i in start ..= end - len(set) {
-			if slice.equal(bytes[i:][:len(set)], set[:]) {has = true; break}
+		for i in start ..< end {
+			if sets_rz(bytes, i) {has = true; break}
 		}
 		if has {n += 1}
 		if (raw_data(p.words) == raw_data(vu_programs.RZ_MIX) || raw_data(p.words) == raw_data(vu_programs.RZ_EDGE)) && !has {
