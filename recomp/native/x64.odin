@@ -340,6 +340,11 @@ wide_store_rcx :: proc(a: ^Asm, k: int, high: bool) {
 	op_rr(a, true, 0x09, RCX, c) // or rk, rcx
 }
 
+// Cached 64-bit field k = src whole.
+x64_wide_take :: proc(a: ^Asm, k: int, src: Reg) {
+	op_rr(a, true, 0x89, X64_REG[src], X64_CACHE[k]) // mov rk, src
+}
+
 // The low (or, high, high) word of cached field k = src, through rcx.
 x64_wide_store :: proc(a: ^Asm, k: int, src: Reg, high: bool) {
 	op_rr(a, false, 0x89, X64_REG[src], RCX) // mov ecx, src
@@ -1310,7 +1315,8 @@ mask_exact :: proc(r: Ram) -> bool {
 	return r.outside | (r.size - 1) == 0xffffffff
 }
 
-// The load from [r15 + rax].
+// The load from [r15 + rax], into rax or, with s.dst, the cached field's
+// register.
 @(private = "file")
 load_at :: proc(a: ^Asm, s: Slow) {
 	OPS :: [Width][2]u32 {
@@ -1322,16 +1328,18 @@ load_at :: proc(a: ^Asm, s: Slow) {
 	}
 	ops := OPS
 	ra := X64_REG[.A]
+	d := X64_CACHE[s.dst - 1] if s.dst > 0 else ra
+	assert(s.dst == 0 || (s.wide && s.w <= .B32), "native: a cached destination of a narrow load")
 	switch s.w {
 	case .B8, .B16:
 		// The 32-bit forms zero the high word: only a wide signed one
 		// needs REX.W (movsx rax).
-		op_ram(a, ops[s.w][1 if s.signed else 0], ra, ra, s.wide && s.signed)
+		op_ram(a, ops[s.w][1 if s.signed else 0], d, ra, s.wide && s.signed)
 	case .B32:
 		if s.wide && s.signed {
-			op_ram(a, 0x63, ra, ra, true) // movsxd rax, [r15 + rax]
+			op_ram(a, 0x63, d, ra, true) // movsxd d, [r15 + rax]
 		} else {
-			op_ram(a, 0x8b, ra, ra)
+			op_ram(a, 0x8b, d, ra)
 		}
 	case .B64:
 		op_ram(a, 0x8b, RCX, ra, true) // mov rcx, [r15 + rax]

@@ -42,7 +42,8 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // 10: x86-64 label jumps in rel8 reach are short (x64_relax).
 // 11: x86-64 SysV EE functions keep up to four GPRs in host registers.
 // 13: ranges that overlap and agree share pool words (blob_pool).
-// 14: x86-64 VU code's vf register points past vf (Asm.pin_bias).
+// 14: x86-64 VU code's vf register points past vf (Asm.pin_bias); a wide
+// load goes straight into a cached field's register (load_field).
 BLOB_VERSION :: 14
 
 // core/native.odin's Native_Kind.

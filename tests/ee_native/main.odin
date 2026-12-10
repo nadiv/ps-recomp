@@ -1536,10 +1536,15 @@ check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
 	OFFS := [6]u32{3, 2, 4, 4, 1, 6} // within the doubleword at r1
 	words: [dynamic]u32
 	defer delete(words)
-	for k in u32(1) ..= 3 {
+	// enough uses that r4-r7, not r1 or r3, are the cached fields
+	for k in u32(1) ..= 16 {
 		for r in u32(4) ..< 8 {append(&words, addiu(r, r, 0x10 * k + r))}
 	}
-	for to in ([2][6]u32{{4, 5, 6, 7, 8, 9}, {8, 9, 4, 5, 6, 7}}) {
+	// LW (index 2) goes to each of r4-r7, so each cached register on
+	// x86-64 SysV (rsi, rdi, r8, r9) takes a movsxd load, in place and from
+	// the slow routine (load_field's destination).
+	ROTATIONS :: [4][6]u32{{4, 5, 6, 7, 8, 9}, {8, 9, 4, 5, 6, 7}, {7, 4, 5, 8, 9, 6}, {9, 8, 7, 6, 5, 4}}
+	for to in ROTATIONS {
 		for op, n in OPS {append(&words, op << 26 | 1 << 21 | to[n] << 16 | OFFS[n])}
 		append(&words, addu(3, 4, 5), addu(3, 3, 6), addu(3, 3, 7))
 	}
@@ -1555,9 +1560,9 @@ check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
 	f := mips.func_make(AT, AT + u32(len(data)))
 	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
 	fs := r5900.native_func(&a, f, {}, 1, &slow)
-	if a.wide && len(a.sets) < 2 {
+	if a.wide && (len(a.sets) < 2 || a.sets[1].offs != {32 + 16 * 4, 32 + 16 * 5, 32 + 16 * 6, 32 + 16 * 7}) {
 		failed += 1
-		fmt.eprintln("FAIL load ext: the function caches no register")
+		fmt.eprintln("FAIL load ext: the function caches not r4-r7:", a.sets)
 	}
 	funcs := [1]native.Blob_Func{fs[0]}
 	free_all(context.temp_allocator)

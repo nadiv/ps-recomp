@@ -431,6 +431,7 @@ Slow :: struct {
 	state:  string, // wasm32: the state import its B64 and B128 fields are in
 	charge: u32, // Asm.charge at the access, for the runtime call
 	bias:   u32, // x86-64: Asm.rbx_bias of the functions that call it
+	dst:    int, // x86-64 wide load (load_field): 1 + the cached field whose register takes the value; 0: A
 }
 
 // x86-64: a call into the shared routine slow[body] that passes charge. One
@@ -1739,6 +1740,28 @@ load :: proc(a: ^Asm, w: Width, signed: bool, slow: string, wide := false) {
 		wasm_load(a, s)
 		return
 	}
+	load_ram(a, s)
+}
+
+// Wide: the 64-bit state field at off = the value at guest address A, as
+// load with wide gives it. A cached field's register takes the value
+// itself, from RAM and from the slow routine (one per register), so no
+// move through A follows. Loses A, B and C.
+load_field :: proc(a: ^Asm, w: Width, signed: bool, slow: string, off: u32) {
+	assert(w <= .B32 && a.wide, "native: load_field")
+	k := cache_index(a, off)
+	if k < 0 || a.ram.base == "" {
+		load(a, w, signed, slow, true)
+		state_store64(a, off, .A)
+		return
+	}
+	pin_check(a)
+	load_ram(a, Slow{slow = slow, w = w, signed = signed, wide = true, charge = a.charge, dst = k + 1})
+}
+
+// load's access of RAM in place, and the cold path into s's slow routine.
+@(private = "file")
+load_ram :: proc(a: ^Asm, s: Slow) {
 	far, done := new_label(a), new_label(a)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
@@ -2131,6 +2154,12 @@ emit_slow :: proc(a: ^Asm, s: Slow, aligned := true) {
 	case .X64_SysV, .X64_Win:
 		x64_slow_frame(a, false)
 		if a.slow_set {x64_slow_set_call(a, false)}
+		// after the cached fields come back, so the loaded value is the
+		// destination's
+		if s.dst > 0 {
+			assert(a.slow_set, "native: a cached destination with no set")
+			x64_wide_take(a, s.dst - 1, .A)
+		}
 		if a.slow_pop {x64_stack_charge(a, a.charge_at, true)}
 		x64_return(a)
 	case .Arm64:

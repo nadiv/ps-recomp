@@ -718,21 +718,26 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rt == 0 {return true} // no access, as emit_op
 		get(a, .A, rs)
 		if simm != 0 {native.alu_imm(a, .Add, .A, simm)}
-		// A wide Asm's load extends to 64 bits itself, so rt takes A whole.
-		// LW's sign counts only there: the narrow slow routines stay as
-		// they were.
+		// A wide Asm's load extends to 64 bits itself, straight into rt
+		// (load_field). LW's sign counts only there: the narrow slow
+		// routines stay as they were.
+		w: native.Width
+		slow: string
 		#partial switch i.op {
-		case .LB:  native.load(a, .B8, true, "ps2.rd8s", a.wide)
-		case .LBU: native.load(a, .B8, false, "ps2.rd8", a.wide)
-		case .LH:  native.load(a, .B16, true, "ps2.rd16s", a.wide)
-		case .LHU: native.load(a, .B16, false, "ps2.rd16", a.wide)
-		case:      native.load(a, .B32, i.op == .LW && a.wide, "ps2.rd32", a.wide)
+		case .LB:  w, slow = .B8, "ps2.rd8s"
+		case .LBU: w, slow = .B8, "ps2.rd8"
+		case .LH:  w, slow = .B16, "ps2.rd16s"
+		case .LHU: w, slow = .B16, "ps2.rd16"
+		case:      w, slow = .B32, "ps2.rd32"
 		}
 		if a.wide {
-			native.state_store64(a, R0 + GPR * u32(rt), .A)
+			signed := i.op == .LB || i.op == .LH || i.op == .LW
+			native.load_field(a, w, signed, slow, R0 + GPR * u32(rt))
 		} else if i.op == .LB || i.op == .LH || i.op == .LW {
+			native.load(a, w, i.op != .LW, slow)
 			put_sx(a, rt, .A)
 		} else {
+			native.load(a, w, false, slow)
 			put_zx(a, rt, .A)
 		}
 	case .LWC1:
