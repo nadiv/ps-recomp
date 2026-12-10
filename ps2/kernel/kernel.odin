@@ -205,7 +205,7 @@ ROM_ONLY_SYSCALLS := [0x83]string {
 
 syscall :: proc(pc: u32) {
 	c := &cpu.state
-	n := i32(i16(c.r[3].d[0]))
+	n := i32(i16(cpu.reg(&c.r, 3).d[0]))
 	// A RotateThreadReadyQueue outside a handler does nothing but the
 	// scheduler's work, which the spin probe compares itself (spin.odin);
 	// what any other syscall does is a side effect to it. A program's own
@@ -216,15 +216,15 @@ syscall :: proc(pc: u32) {
 		cpu.spin_dirty |= cpu.SPIN_SIDE
 	}
 	k.current.syscall_pc = pc
-	a0 := u32(c.r[4].d[0])
-	a1 := u32(c.r[5].d[0])
-	a2 := u32(c.r[6].d[0])
-	a3 := u32(c.r[7].d[0])
-	t0 := u32(c.r[8].d[0])
+	a0 := u32(cpu.reg(&c.r, 4).d[0])
+	a1 := u32(cpu.reg(&c.r, 5).d[0])
+	a2 := u32(cpu.reg(&c.r, 6).d[0])
+	a3 := u32(cpu.reg(&c.r, 7).d[0])
+	t0 := u32(cpu.reg(&c.r, 8).d[0])
 	ret: i64 = 0
 	if trace_sys_on {trace_syscall(n)}
 	if cpu.debug == 2 {
-		fmt.eprintfln("syscall %x(%08x, %08x, %08x, %08x) thread %d pc %08x ra %08x", n, a0, a1, a2, a3, k.current.id, pc, u32(c.r[31].d[0]))
+		fmt.eprintfln("syscall %x(%08x, %08x, %08x, %08x) thread %d pc %08x ra %08x", n, a0, a1, a2, a3, k.current.id, pc, u32(cpu.reg(&c.r, 31).d[0]))
 	}
 	// Retail differs in two ways this HLE does not copy. It neither masks nor
 	// bounds-checks the number, where this dispatcher, SetSyscall and
@@ -289,7 +289,7 @@ syscall :: proc(pc: u32) {
 		if t := thread(i32(a0)); t != nil {ret = i64(t.wakeups); t.wakeups = 0}
 	case 0x37, 0x38: ret = suspend_thread(i32(a0))
 	case 0x39, 0x3a: ret = resume_thread(i32(a0))
-	case 0x3c: ret = i64(setup_thread(a0, a1, a2, a3, u32(c.r[8].d[0])))
+	case 0x3c: ret = i64(setup_thread(a0, a1, a2, a3, u32(cpu.reg(&c.r, 8).d[0])))
 	case 0x3d: // SetupHeap(start, size): a negative size ends it at the stack
 		k.heap_end = i32(a1) < 0 ? k.current.stack : a0 + a1
 		ret = i64(k.heap_end)
@@ -359,16 +359,16 @@ syscall :: proc(pc: u32) {
 		// pc is in the library's stub, a leaf: ra is its caller.
 		m := abs(n)
 		if m >= len(ROM_ONLY_SYSCALLS) || ROM_ONLY_SYSCALLS[m] != "" {
-			stub := core.compat_unknown(.Syscall, u32(n), pc = pc, ra = u32(cpu.state.r[31].d[0]))
+			stub := core.compat_unknown(.Syscall, u32(n), pc = pc, ra = u32(cpu.reg(&cpu.state.r, 31).d[0]))
 			if m < len(ROM_ONLY_SYSCALLS) && !stub {
 				cpu.fatal("unimplemented syscall %d %s (a0 %08x a1 %08x) at %08x", n, ROM_ONLY_SYSCALLS[m], a0, a1, pc)
 			}
 		}
 		fmt.eprintfln("kernel: undefined syscall %d (a0 %08x a1 %08x) at %08x ra %08x",
-			n, a0, a1, pc, u32(c.r[31].d[0]))
+			n, a0, a1, pc, u32(cpu.reg(&c.r, 31).d[0]))
 	}
 	_ = t0
-	c.r[2].d[0] = u64(ret)
+	cpu.reg(&c.r, 2).d[0] = u64(ret)
 }
 
 // The highest ExcCode the kernel's exception table has a slot for: 13, trap.
@@ -479,7 +479,7 @@ print_format :: proc(f: string, first: int) -> string {
 			strings.write_byte(&b, '?')
 			continue
 		}
-		v := cpu.state.r[r].d[0]
+		v := cpu.reg(&cpu.state.r, r).d[0]
 		r += 1
 		// Precision goes into the spec only for integers; strings are cut here.
 		spec_buf: [24]u8
@@ -528,7 +528,7 @@ thread :: proc(id: i32) -> ^Thread {
 // the result).
 setup_thread :: proc(gp, stack, size, args, root: u32) -> u32 {
 	FRAME :: 0x2a0
-	cpu.state.r[28].d[0] = cpu.sx32(gp)
+	cpu.reg(&cpu.state.r, 28).d[0] = cpu.sx32(gp)
 	top := stack == 0xffffffff ? mem.RAM_SIZE - 0x1000 : stack + size
 	t := k.current
 	t.gp, t.stack, t.stack_size = gp, top - size, size
@@ -593,9 +593,9 @@ start_thread :: proc(id: i32, arg: u32) -> i64 {
 	cpu.mod_inners[t.id] = nil
 	cpu.interp_tops[t.id] = nil
 	cpu.learned_tops[t.id] = nil
-	t.regs.r[4].d[0] = cpu.sx32(arg)
-	t.regs.r[28].d[0] = cpu.sx32(t.gp)
-	t.regs.r[29].d[0] = cpu.sx32(t.stack + t.stack_size - 16)
+	cpu.reg(&t.regs.r, 4).d[0] = cpu.sx32(arg)
+	cpu.reg(&t.regs.r, 28).d[0] = cpu.sx32(t.gp)
+	cpu.reg(&t.regs.r, 29).d[0] = cpu.sx32(t.stack + t.stack_size - 16)
 	t.regs.fcr31 = cpu.state.fcr31
 	t.regs.cop0 = cpu.state.cop0
 	t.regs.cop0[12] = STATUS_USER
@@ -988,7 +988,7 @@ refer_sema :: proc(id: i32, info: u32) -> i64 {
 add_handler :: proc(list: ^[dynamic]Handler, cause, fn, arg: u32) -> i64 {
 	id := k.next_handler
 	k.next_handler += 1
-	append(list, Handler{id = id, cause = cause, fn = fn, arg = arg, gp = u32(cpu.state.r[28].d[0]), enabled = true})
+	append(list, Handler{id = id, cause = cause, fn = fn, arg = arg, gp = u32(cpu.reg(&cpu.state.r, 28).d[0]), enabled = true})
 	return i64(id)
 }
 
@@ -1007,7 +1007,7 @@ set_alarm :: proc(time, fn, arg: u32) -> i64 {
 	k.next_alarm += 1
 	append(&k.alarms, Alarm{
 		id = id, deadline = cpu.state.cycles + u64(time) * CYCLES_PER_LINE, time = time,
-		fn = fn, arg = arg, gp = u32(cpu.state.r[28].d[0]),
+		fn = fn, arg = arg, gp = u32(cpu.reg(&cpu.state.r, 28).d[0]),
 	})
 	update_next_event()
 	return i64(id)
@@ -1042,14 +1042,14 @@ osd_config2 :: proc(buf, size, offset: u32, set: bool) {
 // Call a guest interrupt handler with the interrupted state preserved.
 call_handler :: proc(fn, gp, a0, a1, a2: u32) -> u32 {
 	saved := cpu.state
-	cpu.state.r[4].d[0] = cpu.sx32(a0)
-	cpu.state.r[5].d[0] = cpu.sx32(a1)
-	cpu.state.r[6].d[0] = cpu.sx32(a2)
-	cpu.state.r[28].d[0] = cpu.sx32(gp)
-	cpu.state.r[29].d[0] = INTR_STACK_TOP - 16
-	cpu.state.r[31].d[0] = 0
+	cpu.reg(&cpu.state.r, 4).d[0] = cpu.sx32(a0)
+	cpu.reg(&cpu.state.r, 5).d[0] = cpu.sx32(a1)
+	cpu.reg(&cpu.state.r, 6).d[0] = cpu.sx32(a2)
+	cpu.reg(&cpu.state.r, 28).d[0] = cpu.sx32(gp)
+	cpu.reg(&cpu.state.r, 29).d[0] = INTR_STACK_TOP - 16
+	cpu.reg(&cpu.state.r, 31).d[0] = 0
 	cpu.host_call(fn)
-	ret := u32(cpu.state.r[2].d[0])
+	ret := u32(cpu.reg(&cpu.state.r, 2).d[0])
 	cpu.state_restore(&saved)
 	return ret
 }
@@ -1226,9 +1226,9 @@ dump_threads :: proc() {
 		if t == nil {continue}
 		regs := t == k.current ? cpu.state : t.regs
 		fmt.eprintfln("thread %2d prio %3d %v wait %v/%d entry %08x ra %08x sp %08x",
-			t.id, t.prio, t.status, t.wait, t.wait_id, t.entry, u32(regs.r[31].d[0]), u32(regs.r[29].d[0]))
+			t.id, t.prio, t.status, t.wait, t.wait_id, t.entry, u32(cpu.reg(&regs.r, 31).d[0]), u32(cpu.reg(&regs.r, 29).d[0]))
 		// Words on the stack that point into code: likely return addresses.
-		sp := u32(regs.r[29].d[0]) & 0x0fffffff
+		sp := u32(cpu.reg(&regs.r, 29).d[0]) & 0x0fffffff
 		fmt.eprint("    stack:")
 		for o: u32 = 0; o < 0x200 && sp + o + 4 <= mem.RAM_SIZE; o += 4 {
 			w := mem.ram_slice(sp + o, 4)

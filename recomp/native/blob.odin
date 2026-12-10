@@ -44,7 +44,8 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // 13: ranges that overlap and agree share pool words (blob_pool).
 // 14: x86-64 VU code's vf register points past vf (Asm.pin_bias); a wide
 // load goes straight into a cached field's register (load_field).
-BLOB_VERSION :: 14
+// 15: an EE GPR's field is the slot ps2/r5900 GPR_SLOT gives it.
+BLOB_VERSION :: 15
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {

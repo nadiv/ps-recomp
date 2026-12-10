@@ -1019,9 +1019,9 @@ main :: proc() {
 	}
 	for v in fixed {
 		cpu.state = {}
-		cpu.state.r[1].w, cpu.state.r[2].w, cpu.state.lo.w, cpu.state.hi.w = v.r1, v.r2, v.lo, v.hi
+		cpu.reg(&cpu.state.r, 1).w, cpu.reg(&cpu.state.r, 2).w, cpu.state.lo.w, cpu.state.hi.w = v.r1, v.r2, v.lo, v.hi
 		ps2.exec(0, v.w)
-		got := [3][4]u32{cpu.state.r[3].w, cpu.state.lo.w, cpu.state.hi.w}
+		got := [3][4]u32{cpu.reg(&cpu.state.r, 3).w, cpu.state.lo.w, cpu.state.hi.w}
 		want := [3][4]u32{v.want_r3, v.want_lo, v.want_hi}
 		if got != want {
 			fmt.eprintfln("FAIL %08x: r3 lo hi %x, want %x", v.w, got, want)
@@ -1088,9 +1088,9 @@ main :: proc() {
 		for x in VALS {
 			for y in VALS {
 				start := cpu.Cpu{next_event = max(u64)}
-				start.r[1].d = {x, ~x ~ y}
-				start.r[2].d = {y, x * 0x9e3779b9}
-				start.r[3].d = {0xdead_beef_0bad_f00d, x ~ (y << 1)}
+				cpu.reg(&start.r, 1).d = {x, ~x ~ y}
+				cpu.reg(&start.r, 2).d = {y, x * 0x9e3779b9}
+				cpu.reg(&start.r, 3).d = {0xdead_beef_0bad_f00d, x ~ (y << 1)}
 				start.hi.d = {x ~ 0x5555, y}
 				start.lo.d = {y ~ 0xaaaa, x}
 				start.cop0[12] = u32(x) | 0x10000
@@ -1180,9 +1180,9 @@ main :: proc() {
 				// PLZCW writes the low doubleword of rd only, as PCSX2's
 				// MMI.cpp PLZCW does (UL[0] and UL[1]); rd's high one
 				// starts nonzero here. MFSA too, as PCSX2's MFSA writes UD[0].
-				if (c.op == .PLZCW || c.op == .MFSA) && cpu.state.r[3].d[1] != start.r[3].d[1] {
+				if (c.op == .PLZCW || c.op == .MFSA) && cpu.reg(&cpu.state.r, 3).d[1] != cpu.reg(&start.r, 3).d[1] {
 					failed += 1
-					fmt.eprintfln("FAIL %v rd high %016x, want %016x", c.op, cpu.state.r[3].d[1], start.r[3].d[1])
+					fmt.eprintfln("FAIL %v rd high %016x, want %016x", c.op, cpu.reg(&cpu.state.r, 3).d[1], cpu.reg(&start.r, 3).d[1])
 				}
 				interp_vu := vu.vu0
 				vu_same := runtime.memory_equal(&native_vu, &interp_vu, size_of(vu.Vu)) && native_stale == vu.vu0_status_stale
@@ -1229,9 +1229,9 @@ count_check :: proc(c: Case, start, got: ^cpu.Cpu) -> int {
 	now := u32(start.cycles) + cpu.CYCLES_PER_INSN
 	got_v, want: u64
 	if c.op == .MTC0 {
-		got_v, want = u64(got.cop0[9]), u64(now - u32(start.r[2].d[0]))
+		got_v, want = u64(got.cop0[9]), u64(now - u32(cpu.reg(&start.r, 2).d[0]))
 	} else {
-		got_v, want = got.r[3].d[0], cpu.sx32(now - start.cop0[9])
+		got_v, want = cpu.reg(&got.r, 3).d[0], cpu.sx32(now - start.cop0[9])
 	}
 	if got_v == want {return 0}
 	fmt.eprintfln("FAIL Count %v: native %016x, want %016x", c.op, got_v, want)
@@ -1299,11 +1299,11 @@ check_calls :: proc(arch: native.Arch) -> (failed: int) {
 		os.exit(1)
 	}
 	cpu.text_range(IN, CALL_BACK + 0x100)
-	cpu.register(IN, proc() {cpu.state.r[3].d[0] += 0x1000})
-	cpu.register(OUT, proc() {cpu.state.r[3].d[0] += 0x100})
+	cpu.register(IN, proc() {cpu.reg(&cpu.state.r, 3).d[0] += 0x1000})
+	cpu.register(OUT, proc() {cpu.reg(&cpu.state.r, 3).d[0] += 0x100})
 	calls_in = cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
 	cpu.register(BACK, proc() {
-		cpu.state.r[3].d[0] += 0x100
+		cpu.reg(&cpu.state.r, 3).d[0] += 0x100
 		calls_in()
 	})
 	defer calls_in = nil
@@ -1313,7 +1313,7 @@ check_calls :: proc(arch: native.Arch) -> (failed: int) {
 		run()
 		r3 := [?]u64{0, 0x11, 0x110, 0x111}
 		want := [3]u64{r3[k], u64(4 + k), u64(progs[k].at + 8)}
-		got := [3]u64{cpu.state.r[3].d[0], cpu.state.r[2].d[0], cpu.state.r[31].d[0]}
+		got := [3]u64{cpu.reg(&cpu.state.r, 3).d[0], cpu.reg(&cpu.state.r, 2).d[0], cpu.reg(&cpu.state.r, 31).d[0]}
 		if got != want {
 			failed += 1
 			fmt.eprintfln("FAIL jal %08x: r3 r2 ra %x, want %x", progs[k].words[0], got, want)
@@ -1359,7 +1359,7 @@ check_entry :: proc(arch: native.Arch) -> (failed: int) {
 		cpu.state = {}
 		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
 		run()
-		if got := cpu.state.r[3].d[0]; got != want {
+		if got := cpu.reg(&cpu.state.r, 3).d[0]; got != want {
 			failed += 1
 			fmt.eprintfln("FAIL entry %08x: r3 %x, want %x", funcs[k].addr, got, want)
 		}
@@ -1424,15 +1424,15 @@ check_slow_cache :: proc(arch: native.Arch, full := false) -> (failed: int) {
 		os.exit(1)
 	}
 	cpu.state = {next_event = max(u64)}
-	for r in 4 ..< 8 {cpu.state.r[r].d[0] = u64(r) << 12}
-	cpu.state.r[8].d[0] = 0x5a5a
-	cpu.state.r[9].d[0] = u64(ADDR)
+	for r in 4 ..< 8 {cpu.reg(&cpu.state.r, r).d[0] = u64(r) << 12}
+	cpu.reg(&cpu.state.r, 8).d[0] = 0x5a5a
+	cpu.reg(&cpu.state.r, 9).d[0] = u64(ADDR)
 	mem.wr32(ADDR, 0)
 	mem.watch_on = 1
 	run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
 	run()
 	mem.watch_on = 0
-	got := [6]u64{cpu.state.r[3].d[0], cpu.state.r[4].d[0], cpu.state.r[5].d[0], cpu.state.r[6].d[0], cpu.state.r[7].d[0], u64(mem.rd32(ADDR))}
+	got := [6]u64{cpu.reg(&cpu.state.r, 3).d[0], cpu.reg(&cpu.state.r, 4).d[0], cpu.reg(&cpu.state.r, 5).d[0], cpu.reg(&cpu.state.r, 6).d[0], cpu.reg(&cpu.state.r, 7).d[0], u64(mem.rd32(ADDR))}
 	want := [6]u64{0x160aa, 0x4011, 0x5022, 0x6033, 0x7044, 0x5a5a}
 	if got != want {
 		failed += 1
@@ -1490,7 +1490,7 @@ check_fpu_rare :: proc(arch: native.Arch) -> (failed: int) {
 	}
 	for x in ([?]u32{0x00400000, 0x80000001, 0x7f7fffff, 0x3f800000}) {
 		start := cpu.Cpu{next_event = max(u64)}
-		for r in 4 ..< 8 {start.r[r].d[0] = u64(r) << 12 | 0xabcd_0000_0000}
+		for r in 4 ..< 8 {cpu.reg(&start.r, r).d[0] = u64(r) << 12 | 0xabcd_0000_0000}
 		start.f[1].u, start.f[2].u, start.f[8].u = x, 0x3f800000, 0x7f800000
 		start.fcr31 = 0x01000001
 		got: [2]cpu.Cpu
@@ -1505,9 +1505,10 @@ check_fpu_rare :: proc(arch: native.Arch) -> (failed: int) {
 			got[interp] = cpu.state
 		}
 		for r in 3 ..< 8 {
-			if got[0].r[r].d[0] != got[1].r[r].d[0] {
+			n, i := cpu.reg(&got[0].r, r).d[0], cpu.reg(&got[1].r, r).d[0]
+			if n != i {
 				failed += 1
-				fmt.eprintfln("FAIL fpu rare f1 %08x: r%d native %x interp %x", x, r, got[0].r[r].d[0], got[1].r[r].d[0])
+				fmt.eprintfln("FAIL fpu rare f1 %08x: r%d native %x interp %x", x, r, n, i)
 			}
 		}
 		for n in 3 ..< 8 {
@@ -1574,8 +1575,8 @@ check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
 	for at in ([?]u32{0x00180000, 0x70000100, 0x80010008}) {
 		for v in ([?]u64{0x8584_8382_81ff_fe80, 0x7f7e_7d7c_7b7a_797f, 0xff7f_ff7f_807f_8000}) {
 			start := cpu.Cpu{next_event = max(u64)}
-			start.r[1].d[0] = u64(at)
-			for r in 4 ..< 10 {start.r[r].d[0] = u64(r) << 12 | 0xabcd_0000_0000}
+			cpu.reg(&start.r, 1).d[0] = u64(at)
+			for r in 4 ..< 10 {cpu.reg(&start.r, r).d[0] = u64(r) << 12 | 0xabcd_0000_0000}
 			got: [2]cpu.Cpu
 			for interp in 0 ..< 2 {
 				mem.wr64(at, v)
@@ -1589,9 +1590,10 @@ check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
 				got[interp] = cpu.state
 			}
 			for r in 3 ..< 10 {
-				if got[0].r[r].d[0] != got[1].r[r].d[0] {
+				n, i := cpu.reg(&got[0].r, r).d[0], cpu.reg(&got[1].r, r).d[0]
+				if n != i {
 					failed += 1
-					fmt.eprintfln("FAIL load ext at %08x of %016x: r%d native %x interp %x", at, v, r, got[0].r[r].d[0], got[1].r[r].d[0])
+					fmt.eprintfln("FAIL load ext at %08x of %016x: r%d native %x interp %x", at, v, r, n, i)
 				}
 			}
 		}
@@ -1639,10 +1641,10 @@ check_tail :: proc(arch: native.Arch) -> (failed: int) {
 	}
 	cpu.text_range(A, B + 0x100)
 	cpu.state = {}
-	cpu.state.r[3].d[0] = TURNS
+	cpu.reg(&cpu.state.r, 3).d[0] = TURNS
 	run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
 	run()
-	if got := cpu.state.r[3].d[0]; got != max(u64) {
+	if got := cpu.reg(&cpu.state.r, 3).d[0]; got != max(u64) {
 		failed += 1
 		fmt.eprintfln("FAIL tail branch loop: r3 %x, want %x", got, max(u64))
 	}
@@ -1701,11 +1703,11 @@ check_branch :: proc(arch: native.Arch) -> (failed: int) {
 				case 0x07: taken = i64(s) > 0
 				}
 				cpu.state = {}
-				cpu.state.r[1].d = {x, ~x}
-				cpu.state.r[2].d = {y, ~y}
+				cpu.reg(&cpu.state.r, 1).d = {x, ~x}
+				cpu.reg(&cpu.state.r, 2).d = {y, ~y}
 				run()
 				want := u64(0) if taken else 1
-				if got := cpu.state.r[3].d[0]; got != want {
+				if got := cpu.reg(&cpu.state.r, 3).d[0]; got != want {
 					failed += 1
 					if failed > 20 {continue}
 					fmt.eprintfln("FAIL branch %02x rs %d rt %d: rs %016x rt %016x, r3 %x, want %x", b.op, b.rs, b.rt, x, y, got, want)
@@ -1762,19 +1764,19 @@ check_jalr :: proc(arch: native.Arch) -> (failed: int) {
 		os.exit(1)
 	}
 	cpu.text_range(OUT, 0x00201400)
-	cpu.register(OUT, proc() {cpu.state.r[3].d[0] += 0x100})
+	cpu.register(OUT, proc() {cpu.reg(&cpu.state.r, 3).d[0] += 0x100})
 	for p, k in progs {
 		cpu.state = {}
 		ret := u64(p.at + 8)
-		cpu.state.r[4].d[0] = p.self ? ret : u64(OUT)
-		cpu.state.r[7].d[0] = ret
+		cpu.reg(&cpu.state.r, 4).d[0] = p.self ? ret : u64(OUT)
+		cpu.reg(&cpu.state.r, 7).d[0] = ret
 		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
 		run()
 		want := [2]u64{p.self ? 0 : 0x100, ret}
-		got := [2]u64{cpu.state.r[3].d[0], cpu.state.r[31].d[0]}
+		got := [2]u64{cpu.reg(&cpu.state.r, 3).d[0], cpu.reg(&cpu.state.r, 31).d[0]}
 		if got != want {
 			failed += 1
-			fmt.eprintfln("FAIL jalr r4 = %x, slot %08x: r3 ra %x, want %x", cpu.state.r[4].d[0], p.slot, got, want)
+			fmt.eprintfln("FAIL jalr r4 = %x, slot %08x: r3 ra %x, want %x", cpu.reg(&cpu.state.r, 4).d[0], p.slot, got, want)
 		}
 	}
 	return
@@ -1795,8 +1797,8 @@ check_mem :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 				q:     u128,
 			}
 			start := cpu.Cpu{next_event = max(u64)}
-			start.r[1].d = {u64(at + MEM_BACK), 0x0123_4567_89ab_cdef}
-			start.r[2].d = {u64(at), ~u64(at)}
+			cpu.reg(&start.r, 1).d = {u64(at + MEM_BACK), 0x0123_4567_89ab_cdef}
+			cpu.reg(&start.r, 2).d = {u64(at), ~u64(at)}
 			got: [2]Got
 			for interp in 0 ..< 2 {
 				for &v, n in vu.vu0.vf[1:] {v.q = u128(at) << 64 | u128(n + 1) * 0x0101_0101_0101_0101}
@@ -1846,8 +1848,8 @@ check_unaligned :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) ->
 			for watch in ([?]u8{0, 1}) {
 				for v in ([?]u64{0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210}) {
 					start := cpu.Cpu{next_event = max(u64)}
-					start.r[1].d = {0x5a5a_5a5a_0000_0000 | u64(at - u32(i32(i16(c.w)))), ~v}
-					start.r[2].d = {v, v ~ 0x5555}
+					cpu.reg(&start.r, 1).d = {0x5a5a_5a5a_0000_0000 | u64(at - u32(i32(i16(c.w)))), ~v}
+					cpu.reg(&start.r, 2).d = {v, v ~ 0x5555}
 					for &f, n in start.f {f.u = 0x5a5a0000 | u32(n)}
 					start.f[2].u = u32(v >> 16)
 					got: [2]struct {
@@ -1934,8 +1936,10 @@ diff :: proc(n, i: cpu.Cpu) {
 	if n.cycles != i.cycles || n.next_event != i.next_event || n.unwinding != i.unwinding {
 		fmt.eprintfln("  cycles, next_event, unwinding native %d %d %v interp %d %d %v", n.cycles, n.next_event, n.unwinding, i.cycles, i.next_event, i.unwinding)
 	}
+	nr, ir := n.r, i.r
 	for r in 0 ..< 32 {
-		if n.r[r].q != i.r[r].q {fmt.eprintfln("  r%d native %032x interp %032x", r, n.r[r].q, i.r[r].q)}
+		a, b := cpu.reg(&nr, r).q, cpu.reg(&ir, r).q
+		if a != b {fmt.eprintfln("  r%d native %032x interp %032x", r, a, b)}
 	}
 	if n.hi.q != i.hi.q {fmt.eprintfln("  hi native %032x interp %032x", n.hi.q, i.hi.q)}
 	if n.lo.q != i.lo.q {fmt.eprintfln("  lo native %032x interp %032x", n.lo.q, i.lo.q)}

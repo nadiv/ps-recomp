@@ -120,7 +120,7 @@ when !core.FLAT {
 			if r.idle == .On {cpu.state.cop0[12] = r.idle_status}
 			if r.idle != .None {reschedule()}
 		}
-		if r.wait {cpu.state.r[2].d[0] = u64(i64(t.wait_result))}
+		if r.wait {cpu.reg(&cpu.state.r, 2).d[0] = u64(i64(t.wait_result))}
 		ended := t.status == .Dormant
 		if !ended {
 			cross_chain(r)

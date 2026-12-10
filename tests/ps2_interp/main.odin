@@ -27,7 +27,7 @@ b_calls: int
 
 fn_b :: proc() {
 	b_calls += 1
-	cpu.state.r[A0].d[0] += 100
+	cpu.reg(&cpu.state.r, A0).d[0] += 100
 }
 
 i_type :: proc(op, rs, rt: u32, imm: i32) -> u32 {return op << 26 | rs << 21 | rt << 16 | (u32(imm) & 0xffff)}
@@ -81,14 +81,14 @@ main :: proc() {
 	put(&pc, NOP)
 	put(&pc, NOP) // a fall through to here would hang on garbage
 
-	cpu.state.r[RA].d[0] = 0xdead0000
+	cpu.reg(&cpu.state.r, RA).d[0] = 0xdead0000
 	// Host code that goes on after the guest's code, as the kernel's calls:
 	// A's `jr ra` (ra now the jalr's) returns here, never a jump.
 	cpu.host_call(FN_A)
 	want := u64(10 + 100 + 1000 + 20000 + 100)
-	if got := cpu.state.r[V0].d[0]; got != want {fail("fail: v0 %d, want %d", got, want)}
+	if got := cpu.reg(&cpu.state.r, V0).d[0]; got != want {fail("fail: v0 %d, want %d", got, want)}
 	if b_calls != 2 {fail("fail: B called %d times, want 2", b_calls)}
-	if ra := cpu.state.r[RA].d[0]; ra != u64(FN_A + 4 * 16) {fail("fail: ra %08x after jalr", ra)}
+	if ra := cpu.reg(&cpu.state.r, RA).d[0]; ra != u64(FN_A + 4 * 16) {fail("fail: ra %08x after jalr", ra)}
 	when cpu.FALLBACK_COUNT {
 		a, c := cpu.fallback_ee_calls[FN_A], cpu.fallback_ee_calls[FN_C]
 		if a != 1 || c != 1 || len(cpu.fallback_ee_calls) != 2 {fail("fail: interpreted calls A %d, C %d, of %d addresses", a, c, len(cpu.fallback_ee_calls))}

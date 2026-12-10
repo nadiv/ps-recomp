@@ -113,7 +113,7 @@ flat_steps :: proc($L, $N: bool, x_: ^kernel.Flat_Ctx, pc_: u32, lf_: ^core.Lear
 			cpu.bad_insn(pc, i.w)
 		case .Branch:
 			taken := branch_taken(i)
-			if i.link {c.r[31].d[0] = u64(ret)}
+			if i.link {cpu.reg(&c.r, 31).d[0] = u64(ret)}
 			if !i.likely || taken {slot(N, pc + 4, lf)}
 			if !taken {
 				pc = ret
@@ -162,7 +162,7 @@ flat_steps :: proc($L, $N: bool, x_: ^kernel.Flat_Ctx, pc_: u32, lf_: ^core.Lear
 				}
 			}
 		case .Call:
-			c.r[31].d[0] = u64(ret)
+			cpu.reg(&c.r, 31).d[0] = u64(ret)
 			slot(N, pc + 4, lf)
 			if i.target == ret {
 				pc = ret
@@ -171,8 +171,8 @@ flat_steps :: proc($L, $N: bool, x_: ^kernel.Flat_Ctx, pc_: u32, lf_: ^core.Lear
 			flat_enter(x, ret, i.target)
 			if x, pc, lf, ok = flat_resume(L); !ok || flat_switch(L, N, lf) {return}
 		case .Jalr:
-			t := u32(c.r[i.rs].d[0])
-			if i.rd != 0 {c.r[i.rd].d[0] = u64(ret)}
+			t := u32(cpu.reg(&c.r, i.rs).d[0])
+			if i.rd != 0 {cpu.reg(&c.r, i.rd).d[0] = u64(ret)}
 			slot(N, pc + 4, lf)
 			if t == ret {
 				pc = ret
@@ -181,7 +181,7 @@ flat_steps :: proc($L, $N: bool, x_: ^kernel.Flat_Ctx, pc_: u32, lf_: ^core.Lear
 			flat_enter(x, ret, t)
 			if x, pc, lf, ok = flat_resume(L); !ok || flat_switch(L, N, lf) {return}
 		case .Jr:
-			t := u32(c.r[i.rs].d[0])
+			t := u32(cpu.reg(&c.r, i.rs).d[0])
 			slot(N, pc + 4, lf)
 			if i.rs == 31 && !flat_unwind(x, L, t) {
 				if !flat_return(x, L, true, t) {return x, pc, lf, false}
@@ -244,7 +244,7 @@ flat_steps :: proc($L, $N: bool, x_: ^kernel.Flat_Ctx, pc_: u32, lf_: ^core.Lear
 flat_frame_gone :: proc(x: ^kernel.Flat_Ctx) -> bool {
 	ra, sp := x.ra, x.ra_sp
 	if x.depth > 0 {ra, sp = x.ret[x.depth - 1], x.sp[x.depth - 1]}
-	return u32(cpu.state.r[31].d[0]) == ra && u32(cpu.state.r[29].d[0]) == sp
+	return u32(cpu.reg(&cpu.state.r, 31).d[0]) == ra && u32(cpu.reg(&cpu.state.r, 29).d[0]) == sp
 }
 
 // wasm32: whether native code is loaded (load_native), which flat_resume
@@ -447,7 +447,7 @@ flat_reload :: proc($L: bool) -> (^kernel.Flat_Ctx, u32, bool) {
 		entered := false
 		if x.enter {
 			x.enter = false
-			if x.depth == 0 {x.ra, x.ra_sp = u32(cpu.state.r[31].d[0]), u32(cpu.state.r[29].d[0])}
+			if x.depth == 0 {x.ra, x.ra_sp = u32(cpu.reg(&cpu.state.r, 31).d[0]), u32(cpu.reg(&cpu.state.r, 29).d[0])}
 			if cpu.mod_on {
 				mod_flat_enter(x)
 				// A call into the mod region, counted as the recursive
@@ -568,7 +568,7 @@ flat_unwind_shown: bit_set[enum {Done, Host, Max, Jump, Under}]
 @(private = "file")
 flat_unwind :: proc(x: ^kernel.Flat_Ctx, $L: bool, ra: u32) -> bool {
 	MARKS :: kernel.FLAT_HOST_TAIL | FLAT_MOD_MARK
-	sp := u32(cpu.state.r[29].d[0])
+	sp := u32(cpu.reg(&cpu.state.r, 29).d[0])
 	if x.depth > 0 {
 		r := x.ret[x.depth - 1]
 		if r == ra && x.sp[x.depth - 1] == sp || r & MARKS != 0 {return false}

@@ -166,7 +166,7 @@ flat_push_made :: proc(x: ^Flat_Ctx, ret, sp: u32) {
 flat_push :: proc(x: ^Flat_Ctx, ret, t: u32) {
 	if int(x.depth) == len(x.ret) {flat_grow(x, t)}
 	x.ret[x.depth] = ret
-	x.sp[x.depth] = u32(cpu.state.r[29].d[0])
+	x.sp[x.depth] = u32(cpu.reg(&cpu.state.r, 29).d[0])
 	x.depth += 1
 	cpu.flat_max_depth = max(cpu.flat_max_depth, x.depth)
 	x.pc = t
@@ -274,7 +274,7 @@ flat_commit :: proc() {
 	// owed, which may run on with no switch.
 	if flat.wait[next.id] {
 		flat.wait[next.id] = false
-		cpu.state.r[2].d[0] = u64(i64(next.wait_result))
+		cpu.reg(&cpu.state.r, 2).d[0] = u64(i64(next.wait_result))
 	}
 }
 
@@ -326,7 +326,7 @@ events_in_place :: proc(back: u32) -> u32 {
 // commits and does not run it again.
 sys_in_place :: proc(pc: u32) -> u32 {
 	if flat.nest_depth > 0 || cpu.mod_depth > 0 {return 0}
-	n := u32(abs(i32(i16(cpu.state.r[3].d[0])))) & 0xff
+	n := u32(abs(i32(i16(cpu.reg(&cpu.state.r, 3).d[0])))) & 0xff
 	if n == 0x04 || n == 0x06 || n == 0x07 || mem.rd32(SYSCALL_TABLE + n * 4) < 0x80000000 {return 0}
 	flat_sync()
 	syscall(pc)

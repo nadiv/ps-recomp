@@ -123,12 +123,12 @@ c_code :: proc(k: int) -> []u32 {
 @(private = "file")
 run_charge :: proc(k: int) -> (got: u32, took: u64, ran: bool) {
 	cpu.state.r = {}
-	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
+	cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = u64(SP), u64(RA)
 	cpu.state.cop0[9] = 0
 	calls := cpu.learned_calls
 	at := cpu.state.cycles
 	cpu.call(C + CS * u32(k))
-	return u32(cpu.state.r[2].d[0]) - u32(at), cpu.state.cycles - at, cpu.learned_calls != calls
+	return u32(cpu.reg(&cpu.state.r, 2).d[0]) - u32(at), cpu.state.cycles - at, cpu.learned_calls != calls
 }
 
 // F: interpreted, no native code holds it.
@@ -192,8 +192,8 @@ F_CODE := [?]u32 {
 run :: proc() -> (got: [N_WORDS]u32, took: u64, ran: bool) {
 	for k in u32(0) ..< N_WORDS {mem.wr32(BUF + 4 * k, 0xffffffff)}
 	cpu.state.r = {}
-	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
-	cpu.state.r[5].d[0] = u64(BUF)
+	cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = u64(SP), u64(RA)
+	cpu.reg(&cpu.state.r, 5).d[0] = u64(BUF)
 	cpu.state.cop0[9] = 0 // never written: T's reads are the cycles themselves
 	calls := cpu.learned_calls
 	at := cpu.state.cycles
@@ -209,11 +209,11 @@ run :: proc() -> (got: [N_WORDS]u32, took: u64, ran: bool) {
 @(private = "file")
 run_write :: proc() -> (got: u32, ran: bool) {
 	cpu.state.r = {}
-	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
-	cpu.state.r[4].d[0] = cpu.sx32(WROTE)
+	cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = u64(SP), u64(RA)
+	cpu.reg(&cpu.state.r, 4).d[0] = cpu.sx32(WROTE)
 	calls := cpu.learned_calls
 	cpu.call(W)
-	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
+	return u32(cpu.reg(&cpu.state.r, 2).d[0]), cpu.learned_calls != calls
 }
 
 // Call H with a0 = TIMER0 from the host: the count it read, and whether
@@ -221,11 +221,11 @@ run_write :: proc() -> (got: u32, ran: bool) {
 @(private = "file")
 run_timer :: proc() -> (got: u32, ran: bool) {
 	cpu.state.r = {}
-	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
-	cpu.state.r[4].d[0] = u64(TIMER0)
+	cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = u64(SP), u64(RA)
+	cpu.reg(&cpu.state.r, 4).d[0] = u64(TIMER0)
 	calls := cpu.learned_calls
 	cpu.call(H)
-	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
+	return u32(cpu.reg(&cpu.state.r, 2).d[0]), cpu.learned_calls != calls
 }
 
 // The checks, run as the game's coroutine on the host (as tests/ee_learned)

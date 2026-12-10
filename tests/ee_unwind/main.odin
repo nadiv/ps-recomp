@@ -516,7 +516,7 @@ vblank_goto :: proc() {
 		mem.wr32(GT_GO, 1)
 		goto_unwinds = cpu.interp_unwinds
 	case frame == 4:
-		g.vb_cycles, g.vb_t2 = cpu.state.cycles, u32(cpu.state.r[T2].d[0])
+		g.vb_cycles, g.vb_t2 = cpu.state.cycles, u32(cpu.reg(&cpu.state.r, T2).d[0])
 	}
 	if frame < 5 || mem.rd32(DONE) == 0 {
 		if frame > 60 {

@@ -136,24 +136,24 @@ fast_store :: #force_inline proc "contextless" (a: u32) -> rawptr #no_bounds_che
 @(private = "file")
 ld :: proc(a, n: u32) {
 	p := fast(a)
-	cpu.state.r[n].d[0] = p != nil ? intrinsics.unaligned_load((^u64)(p)) : mem.rd64(a)
+	cpu.reg(&cpu.state.r, n).d[0] = p != nil ? intrinsics.unaligned_load((^u64)(p)) : mem.rd64(a)
 }
 @(private = "file")
 sd :: proc(a, n: u32) {
 	if p := fast_store(a); p != nil {
-		intrinsics.unaligned_store((^u64)(p), cpu.state.r[n].d[0])
+		intrinsics.unaligned_store((^u64)(p), cpu.reg(&cpu.state.r, n).d[0])
 	} else {
-		mem.wr64(a, cpu.state.r[n].d[0])
+		mem.wr64(a, cpu.reg(&cpu.state.r, n).d[0])
 	}
 }
 @(private = "file")
 lq :: proc(a, n: u32) {
 	p := fast(a &~ 15)
-	cpu.state.r[n].q = p != nil ? intrinsics.unaligned_load((^u128)(p)) : mem.rd128(a)
+	cpu.reg(&cpu.state.r, n).q = p != nil ? intrinsics.unaligned_load((^u128)(p)) : mem.rd128(a)
 }
 @(private = "file")
 sq :: proc(a, n: u32) {
-	v := n == 0 ? 0 : cpu.state.r[n].q
+	v := n == 0 ? 0 : cpu.reg(&cpu.state.r, n).q
 	if p := fast_store(a &~ 15); p != nil {
 		intrinsics.unaligned_store((^u128)(p), v)
 	} else {
@@ -178,21 +178,21 @@ sqc2 :: proc(a, n: u32) {
 // The unaligned accesses, with guest register n, through the mem
 // procedures as the Odin code calls them; the loads have n not zero.
 @(private = "file")
-lwl :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LWL(a, cpu.state.r[n].d[0])}
+lwl :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LWL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-lwr :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LWR(a, cpu.state.r[n].d[0])}
+lwr :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LWR(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-ldl :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LDL(a, cpu.state.r[n].d[0])}
+ldl :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LDL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-ldr :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LDR(a, cpu.state.r[n].d[0])}
+ldr :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LDR(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-swl :: proc(a, n: u32) {mem.SWL(a, cpu.state.r[n].d[0])}
+swl :: proc(a, n: u32) {mem.SWL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-swr :: proc(a, n: u32) {mem.SWR(a, cpu.state.r[n].d[0])}
+swr :: proc(a, n: u32) {mem.SWR(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-sdl :: proc(a, n: u32) {mem.SDL(a, cpu.state.r[n].d[0])}
+sdl :: proc(a, n: u32) {mem.SDL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-sdr :: proc(a, n: u32) {mem.SDR(a, cpu.state.r[n].d[0])}
+sdr :: proc(a, n: u32) {mem.SDR(a, cpu.reg(&cpu.state.r, n).d[0])}
 
 // exec for an instruction the recompiler decoded, which passes its op; the
 // fields come straight from the word, without decoding it again.

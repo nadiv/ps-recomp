@@ -16,7 +16,7 @@ Op :: enum u8 {Mult, Madd, Msub}
 // The product of halfword k goes to LO (k & 2 clear) or HI, word
 // (k & 1) | ((k >> 1) & 2); rd gets LO and HI's even words.
 model :: proc(c: ^cpu.Cpu, op: Op, rd, rs, rt: u8) {
-	s, t := c.r[rs], c.r[rt]
+	s, t := cpu.reg(&c.r, rs)^, cpu.reg(&c.r, rt)^
 	for k in 0 ..< 8 {
 		p := i32(s.sh[k]) * i32(t.sh[k])
 		dst := (k & 2) != 0 ? &c.hi : &c.lo
@@ -27,7 +27,7 @@ model :: proc(c: ^cpu.Cpu, op: Op, rd, rs, rt: u8) {
 		case .Mult: dst.sw[lane] = p
 		}
 	}
-	if rd != 0 {c.r[rd].w = {c.lo.w[0], c.hi.w[0], c.lo.w[2], c.hi.w[2]}}
+	if rd != 0 {cpu.reg(&c.r, rd).w = {c.lo.w[0], c.hi.w[0], c.lo.w[2], c.hi.w[2]}}
 }
 
 EDGE := [?]i16{0, 1, -1, 2, -2, 0x7fff, -0x8000, -0x7fff, 0x4000, -0x4000, 0x00ff, 0x1234, -0x5678}
@@ -48,13 +48,13 @@ run :: proc(op: Op, regs: [3]u8) {
 	}
 	checks += 1
 	same := cpu.state.lo.q == want.lo.q && cpu.state.hi.q == want.hi.q
-	for g, n in cpu.state.r {same &&= g.q == want.r[n].q}
+	for g, n in cpu.state.r.slot {same &&= g.q == want.r.slot[n].q}
 	if !same {
 		failed += 1
 		if failed <= 10 {
 			fmt.eprintfln("FAIL %v rd %d rs %d rt %d:\n  lo %32x hi %32x\n  want lo %32x hi %32x\n  rd %32x want %32x",
 				op, regs[0], regs[1], regs[2], cpu.state.lo.q, cpu.state.hi.q, want.lo.q, want.hi.q,
-				cpu.state.r[regs[0]].q, want.r[regs[0]].q)
+				cpu.reg(&cpu.state.r, regs[0]).q, cpu.reg(&want.r, regs[0]).q)
 		}
 	}
 	cpu.state = want // the next case starts from the model's state either way
@@ -78,11 +78,11 @@ main :: proc() {
 					for op in Op {
 						cpu.state = {}
 						for k in 0 ..< 8 {
-							cpu.state.r[1].sh[k] = EDGE[(i + k) % len(EDGE)]
-							cpu.state.r[2].sh[k] = k == 0 ? b : (k & 1 == 0 ? a : b)
+							cpu.reg(&cpu.state.r, 1).sh[k] = EDGE[(i + k) % len(EDGE)]
+							cpu.reg(&cpu.state.r, 2).sh[k] = k == 0 ? b : (k & 1 == 0 ? a : b)
 						}
-						cpu.state.r[1].sh[3] = a
-						cpu.state.r[3].q = 0xdeadbeef_01234567_89abcdef_55aa55aa
+						cpu.reg(&cpu.state.r, 1).sh[3] = a
+						cpu.reg(&cpu.state.r, 3).q = 0xdeadbeef_01234567_89abcdef_55aa55aa
 						set_acc(acc)
 						run(op, regs)
 					}
@@ -94,7 +94,7 @@ main :: proc() {
 	cpu.state = {}
 	for _ in 0 ..< 200000 {
 		for n in 1 ..= 3 {
-			cpu.state.r[n].d = {rand.uint64(), rand.uint64()}
+			cpu.reg(&cpu.state.r, n).d = {rand.uint64(), rand.uint64()}
 		}
 		if rand.uint32() & 7 == 0 {set_acc(rand.uint32())}
 		run(Op(rand.uint32() % 3), REGS[rand.uint32() % len(REGS)])
@@ -107,9 +107,9 @@ main :: proc() {
 		want := [8]u16{lo.h[0], lo.h[2], hi.h[0], hi.h[2], lo.h[4], lo.h[6], hi.h[4], hi.h[6]}
 		cpu.pmfhl(3, 3)
 		checks += 1
-		if cpu.state.r[3].h != want {
+		if cpu.reg(&cpu.state.r, 3).h != want {
 			failed += 1
-			if failed <= 10 {fmt.eprintfln("FAIL pmfhl.lh: %v want %v", cpu.state.r[3].h, want)}
+			if failed <= 10 {fmt.eprintfln("FAIL pmfhl.lh: %v want %v", cpu.reg(&cpu.state.r, 3).h, want)}
 		}
 	}
 	fmt.printfln("ee_mmi: %d checks, %d failed", checks, failed)

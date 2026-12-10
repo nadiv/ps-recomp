@@ -309,7 +309,7 @@ c_calls: int
 
 fn_c :: proc() {
 	c_calls += 1
-	cpu.state.r[V0].d[0] = cpu.state.r[A0].d[0] + 100
+	cpu.reg(&cpu.state.r, V0).d[0] = cpu.reg(&cpu.state.r, A0).d[0] + 100
 }
 
 test_refusals :: proc() {
@@ -357,9 +357,9 @@ log_words :: proc() -> []u32 {
 }
 
 host_call :: proc(t: u32, arg: u64) -> u64 {
-	cpu.state.r[A0].d[0] = arg
+	cpu.reg(&cpu.state.r, A0).d[0] = arg
 	cpu.call(t)
-	return cpu.state.r[V0].d[0]
+	return cpu.reg(&cpu.state.r, V0).d[0]
 }
 
 // The log of a run with no chain.

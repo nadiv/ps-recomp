@@ -49,13 +49,13 @@ exec_insn :: proc(i: r5900.Insn) #no_bounds_check {
 	when core.COMPAT_COUNT {core.compat.interp_insns += 1}
 	pc, w := i.pc, i.w
 	c := &cpu.state
-	s := c.r[i.rs]
-	t := c.r[i.rt]
+	s := cpu.reg(&c.r, i.rs)^
+	t := cpu.reg(&c.r, i.rt)^
 	d: cpu.Gpr
 	write_rd := true
 	switch i.op {
 	// The low doubleword of rd only; the high one stays, as for MFHI.
-	case .MFSA: if i.rd != 0 {c.r[i.rd].d[0] = u64(c.sa)}; write_rd = false
+	case .MFSA: if i.rd != 0 {cpu.reg(&c.r, i.rd).d[0] = u64(c.sa)}; write_rd = false
 	case .MTSA: c.sa = u32(s.d[0]) & 127; write_rd = false
 	case .MTSAB: c.sa = ((u32(s.d[0]) ~ u32(i.imm)) & 15) * 8; write_rd = false
 	case .MTSAH: c.sa = ((u32(s.d[0]) ~ u32(i.imm)) & 7) * 16; write_rd = false
@@ -212,7 +212,7 @@ exec_insn :: proc(i: r5900.Insn) #no_bounds_check {
 			cpu.spin_dirty |= cpu.SPIN_SIDE
 		case 15: v = 0x2e20 // PRId
 		}
-		if i.rt != 0 {c.r[i.rt].d[0] = cpu.sx32(v)}
+		if i.rt != 0 {cpu.reg(&c.r, i.rt).d[0] = cpu.sx32(v)}
 		return
 	case .MTC0:
 		v := u32(t.d[0])
@@ -232,7 +232,7 @@ exec_insn :: proc(i: r5900.Insn) #no_bounds_check {
 	// FPU control and square roots
 	case .CFC1:
 		v: u32 = i.rd == 0 ? 0x2e30 : c.fcr31
-		if i.rt != 0 {c.r[i.rt].d[0] = cpu.sx32(v)}
+		if i.rt != 0 {cpu.reg(&c.r, i.rt).d[0] = cpu.sx32(v)}
 		return
 	case .CTC1:
 		if i.rd == 31 {c.fcr31 = u32(t.d[0])}
@@ -240,11 +240,11 @@ exec_insn :: proc(i: r5900.Insn) #no_bounds_check {
 	case .SQRT_S:  c.f[i.sa].f = cpu.fpu_sqrt(c.f[i.rt].f); return
 	case .RSQRT_S: c.f[i.sa].f = cpu.fpu_rsqrt(c.f[i.rd].f, c.f[i.rt].f); return
 	// COP2
-	case .QMFC2: if i.rt != 0 {c.r[i.rt].q = vu.vu0.vf[i.rd].q}; return
+	case .QMFC2: if i.rt != 0 {cpu.reg(&c.r, i.rt).q = vu.vu0.vf[i.rd].q}; return
 	case .QMTC2: vu.vu0_set_vf(i.rd, t.q); return
 	case .CFC2:
 		if vu.vu0_parked && w & 1 != 0 {vu.vu0_park_note(.Interlock)}
-		if i.rt != 0 {c.r[i.rt].d[0] = cpu.sx32(vu.vu0_ctrl_read(i.rd))}
+		if i.rt != 0 {cpu.reg(&c.r, i.rt).d[0] = cpu.sx32(vu.vu0_ctrl_read(i.rd))}
 		return
 	case .CTC2:
 		if vu.vu0_parked && w & 1 != 0 {vu.vu0_park_note(.Interlock)}
@@ -270,7 +270,7 @@ exec_insn :: proc(i: r5900.Insn) #no_bounds_check {
 	     .BC0F, .BC0T, .BC0FL, .BC0TL, .BC1F, .BC1T, .BC1FL, .BC1TL, .BC2F, .BC2T, .BC2FL, .BC2TL:
 		cpu.fatal("exec: %v at %08x is handled by the recompiler", i.op, pc)
 	}
-	if write_rd && i.rd != 0 {c.r[i.rd] = d}
+	if write_rd && i.rd != 0 {cpu.reg(&c.r, i.rd)^ = d}
 }
 
 // The hottest base instructions of an interpreted run (Okami's op histogram,
@@ -283,12 +283,12 @@ exec_insn :: proc(i: r5900.Insn) #no_bounds_check {
 exec_hot :: #force_inline proc(i: r5900.Insn) -> bool #no_bounds_check {
 	c := &cpu.state
 	rs, rt, rd, sa := i.rs, i.rt, i.rd, i.sa
-	s, t := c.r[rs].d[0], c.r[rt].d[0]
+	s, t := cpu.reg(&c.r, rs).d[0], cpu.reg(&c.r, rt).d[0]
 	s32, t32 := u32(s), u32(t)
 	simm := u64(i64(r5900.sx16(i.imm)))
 	imm := u64(i.imm)
 	addr := s32 + u32(simm)
-	set :: #force_inline proc(c: ^cpu.Cpu, n: u8, v: u64) {if n != 0 {c.r[n].d[0] = v}}
+	set :: #force_inline proc(c: ^cpu.Cpu, n: u8, v: u64) {if n != 0 {cpu.reg(&c.r, n).d[0] = v}}
 	sx :: cpu.sx32
 	#partial switch i.op {
 	case .LB, .LBU, .LHU, .LW, .LD, .LQ:
@@ -313,11 +313,11 @@ exec_hot :: #force_inline proc(i: r5900.Insn) -> bool #no_bounds_check {
 	case .LHU: set(c, rt, u64(mem.rd16(addr)))
 	case .LW:  set(c, rt, sx(mem.rd32(addr)))
 	case .LD:  set(c, rt, mem.rd64(addr))
-	case .LQ:  c.r[rt].q = mem.rd128(addr)
+	case .LQ:  cpu.reg(&c.r, rt).q = mem.rd128(addr)
 	case .SB:  mem.wr8(addr, u8(t))
 	case .SW:  mem.wr32(addr, t32)
 	case .SD:  mem.wr64(addr, t)
-	case .SQ:  mem.wr128(addr, rt == 0 ? 0 : c.r[rt].q)
+	case .SQ:  mem.wr128(addr, rt == 0 ? 0 : cpu.reg(&c.r, rt).q)
 	case: return false
 	}
 	return true
@@ -343,13 +343,13 @@ exec_base :: proc(i: r5900.Insn) #no_bounds_check {
 	c := &cpu.state
 	rs, rt, rd, sa := i.rs, i.rt, i.rd, i.sa
 	fs, ft, fd := rd, rt, sa // COP1 field names
-	s, t := c.r[rs].d[0], c.r[rt].d[0]
+	s, t := cpu.reg(&c.r, rs).d[0], cpu.reg(&c.r, rt).d[0]
 	s32, t32 := u32(s), u32(t)
 	simm := u64(i64(r5900.sx16(i.imm)))
 	imm := u64(i.imm)
 	addr := s32 + u32(simm)
 	f := &c.f
-	set :: #force_inline proc(c: ^cpu.Cpu, n: u8, v: u64) {if n != 0 {c.r[n].d[0] = v}}
+	set :: #force_inline proc(c: ^cpu.Cpu, n: u8, v: u64) {if n != 0 {cpu.reg(&c.r, n).d[0] = v}}
 	sx :: cpu.sx32
 	#partial switch i.op {
 	case .LB, .LBU, .LH, .LHU, .LW, .LWU, .LD, .LQ, .LWL, .LWR, .LDL, .LDR:
@@ -399,10 +399,10 @@ exec_base :: proc(i: r5900.Insn) #no_bounds_check {
 	case .SWC1: mem.wr32(addr, f[rt].u)
 	case .LQC2: vu.vu0_set_vf(rt, mem.rd128(addr))
 	case .SQC2: mem.wr128(addr, vu.vu0.vf[rt].q)
-	case .LWL: c.r[rt].d[0] = mem.LWL(addr, t)
-	case .LWR: c.r[rt].d[0] = mem.LWR(addr, t)
-	case .LDL: c.r[rt].d[0] = mem.LDL(addr, t)
-	case .LDR: c.r[rt].d[0] = mem.LDR(addr, t)
+	case .LWL: cpu.reg(&c.r, rt).d[0] = mem.LWL(addr, t)
+	case .LWR: cpu.reg(&c.r, rt).d[0] = mem.LWR(addr, t)
+	case .LDL: cpu.reg(&c.r, rt).d[0] = mem.LDL(addr, t)
+	case .LDR: cpu.reg(&c.r, rt).d[0] = mem.LDR(addr, t)
 	case .SWL: mem.SWL(addr, t)
 	case .SWR: mem.SWR(addr, t)
 	case .SDL: mem.SDL(addr, t)

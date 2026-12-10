@@ -236,7 +236,7 @@ trap_hook :: proc(pc: u32) {trapped, trapped_pc = true, pc}
 
 // Whether trap word w traps from c, from the encoding, apart from the backends.
 trap_taken :: proc(w: u32, c: ^cpu.Cpu) -> bool {
-	s, t, imm := c.r[(w >> 21) & 31].d[0], c.r[(w >> 16) & 31].d[0], u64(i64(i16(w)))
+	s, t, imm := cpu.reg(&c.r, (w >> 21) & 31).d[0], cpu.reg(&c.r, (w >> 16) & 31).d[0], u64(i64(i16(w)))
 	if w >> 26 == 0 {
 		switch w & 63 {
 		case 0x30: return i64(s) >= i64(t)
@@ -307,7 +307,7 @@ main :: proc() {
 		trap := op == .TGE || op == .TGEU || op == .TLT || op == .TLTU || op == .TEQ || op == .TNE || op == .TRAPI
 		for n in 0 ..< TRIALS {
 			init: cpu.Cpu
-			for k in 1 ..< 32 {init.r[k] = rnd128()}
+			for k in 1 ..< 32 {cpu.reg(&init.r, k)^ = rnd128()}
 			init.hi, init.lo = rnd128(), rnd128()
 			for k in 0 ..< 32 {init.f[k].u = rand.uint32() % 2 == 0 ? SPECIAL[rand.uint32() % len(SPECIAL)] : rand.uint32()}
 			init.acc.u, init.fcr31, init.sa = rand.uint32(), rand.uint32(), rand.uint32() & 127
@@ -319,30 +319,30 @@ main :: proc() {
 				// every other trial rs equal to rt or the immediate, so the
 				// equal and not-equal sides both run
 				if n % 2 == 1 && rs != 0 {
-					init.r[rs].d[0] = c.w >> 26 == 1 ? u64(i64(i16(c.w))) : init.r[rt].d[0]
+					cpu.reg(&init.r, rs).d[0] = c.w >> 26 == 1 ? u64(i64(i16(c.w))) : cpu.reg(&init.r, rt).d[0]
 				}
 			}
 			if op == .DIV || op == .DIVU || op == .DIV1 || op == .DIVU1 {
 				// every fourth trial a zero divisor, every fourth MIN over -1
 				switch n % 4 {
-				case 1: if rt != 0 {init.r[rt].w[0] = 0}
+				case 1: if rt != 0 {cpu.reg(&init.r, rt).w[0] = 0}
 				case 2:
-					if rs != 0 {init.r[rs].w[0] = 0x80000000}
-					if rt != 0 {init.r[rt].w[0] = 0xffffffff}
+					if rs != 0 {cpu.reg(&init.r, rs).w[0] = 0x80000000}
+					if rt != 0 {cpu.reg(&init.r, rt).w[0] = 0xffffffff}
 				}
 			}
 			if op == .PLZCW && rs != 0 {
 				// words of 0 and all ones, either way round; rd's high
 				// doubleword is random, so a write there shows
 				switch n % 4 {
-				case 1: init.r[rs].w[0], init.r[rs].w[1] = 0, 0xffffffff
-				case 3: init.r[rs].w[0], init.r[rs].w[1] = 0xffffffff, 0
+				case 1: cpu.reg(&init.r, rs).w[0], cpu.reg(&init.r, rs).w[1] = 0, 0xffffffff
+				case 3: cpu.reg(&init.r, rs).w[0], cpu.reg(&init.r, rs).w[1] = 0xffffffff, 0
 				}
 			}
 			taken := trap && trap_taken(c.w, &init)
 			if op == .LQC2 {
 				// base + imm somewhere in the scratchpad, any low bits
-				init.r[(c.w >> 21) & 31].w[0] = mem.SPR_BASE + rand.uint32() % (mem.SPR_SIZE - 32) + 16 - u32(i32(i16(c.w)))
+				cpu.reg(&init.r, (c.w >> 21) & 31).w[0] = mem.SPR_BASE + rand.uint32() % (mem.SPR_SIZE - 32) + 16 - u32(i32(i16(c.w)))
 				for k in 0 ..< mem.SPR_SIZE / 16 {(^u128)(&mem.spr[k * 16])^ = rand.uint128()}
 			}
 			unaligned: bool
@@ -350,7 +350,7 @@ main :: proc() {
 			if unaligned {
 				// base + imm in the scratchpad, at the immediate's byte offset
 				imm := u32(i32(i16(c.w)))
-				init.r[rs].w[0] = mem.SPR_BASE + (rand.uint32() % (mem.SPR_SIZE - 16) &~ 7) + 8 - imm + (imm & 7)
+				cpu.reg(&init.r, rs).w[0] = mem.SPR_BASE + (rand.uint32() % (mem.SPR_SIZE - 16) &~ 7) + 8 - imm + (imm & 7)
 				for k in 0 ..< mem.SPR_SIZE / 16 {(^u128)(&mem.spr[k * 16])^ = rand.uint128()}
 			}
 			// copies of the scratchpad, static and by mem_copy: as values
@@ -376,9 +376,9 @@ main :: proc() {
 				want := init
 				now := u32(init.cycles)
 				if op == .MTC0 {
-					want.cop0[9] = now - init.r[rt].w[0]
+					want.cop0[9] = now - cpu.reg(&init.r, rt).w[0]
 				} else if rt != 0 {
-					want.r[rt].d[0] = cpu.sx32(now - init.cop0[9])
+					cpu.reg(&want.r, rt).d[0] = cpu.sx32(now - init.cop0[9])
 				}
 				if runtime.memory_compare(&got, &want, size_of(cpu.Cpu)) != 0 {
 					fails += 1
@@ -407,7 +407,7 @@ main :: proc() {
 				fails += 1
 				if fails < 10 {
 					fmt.eprintfln("FAIL ee_emit %08x: got r3 %32x hi %32x lo %32x f3 %08x, want r3 %32x hi %32x lo %32x f3 %08x",
-						c.w, got.r[3].q, got.hi.q, got.lo.q, got.f[3].u, cpu.state.r[3].q, cpu.state.hi.q, cpu.state.lo.q, cpu.state.f[3].u)
+						c.w, cpu.reg(&got.r, 3).q, got.hi.q, got.lo.q, got.f[3].u, cpu.reg(&cpu.state.r, 3).q, cpu.state.hi.q, cpu.state.lo.q, cpu.state.f[3].u)
 				}
 				break
 			}

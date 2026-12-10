@@ -53,13 +53,13 @@ execs: int // runs of EXEC, native or interpreted
 other: i64 // a thread ExecPS2 ends
 
 sys :: proc(n: u32, a0: u32 = 0, a1: u32 = 0, a2: u32 = 0, a3: u32 = 0) -> i64 {
-	cpu.state.r[3].d[0] = u64(n)
-	cpu.state.r[4].d[0] = u64(a0)
-	cpu.state.r[5].d[0] = u64(a1)
-	cpu.state.r[6].d[0] = u64(a2)
-	cpu.state.r[7].d[0] = u64(a3)
+	cpu.reg(&cpu.state.r, 3).d[0] = u64(n)
+	cpu.reg(&cpu.state.r, 4).d[0] = u64(a0)
+	cpu.reg(&cpu.state.r, 5).d[0] = u64(a1)
+	cpu.reg(&cpu.state.r, 6).d[0] = u64(a2)
+	cpu.reg(&cpu.state.r, 7).d[0] = u64(a3)
 	kernel.syscall(ENTRY)
-	return i64(cpu.state.r[2].d[0])
+	return i64(cpu.reg(&cpu.state.r, 2).d[0])
 }
 
 // The thread's entry: count the run, then ExitDeleteThread.
@@ -120,7 +120,7 @@ exec_interp :: proc(addr: u32) {
 	if execs != 2 || addr != EXEC {fail("fail: interpreted %08x on run %d", addr, execs)}
 	k := &kernel.k
 	if !k.exec.text_off || cpu.lookup(EXEC) != nil {fail("fail: the table is on with the text changed")}
-	if cpu.state.r[2].d[0] != EXEC {fail("fail: v0 %x, want the entry", cpu.state.r[2].d[0])}
+	if cpu.reg(&cpu.state.r, 2).d[0] != EXEC {fail("fail: v0 %x, want the entry", cpu.reg(&cpu.state.r, 2).d[0])}
 	t := k.current
 	if t != k.threads[1] || t.prio != 0 || t.wakeups != 0 {fail("fail: thread %d prio %d wakeups %d", t.id, t.prio, t.wakeups)}
 	if k.threads[other] != nil || k.thread_end != 2 {fail("fail: thread %d still allocated", other)}
@@ -339,7 +339,7 @@ setup_test :: proc() {
 		stack: u32 = top == STACK + SIZE ? STACK : 0xffffffff
 		frame := top - FRAME
 		for &b in mem.ram[frame:][:FRAME] {b = FILL}
-		cpu.state.r[8].d[0] = ROOT
+		cpu.reg(&cpu.state.r, 8).d[0] = ROOT
 		if sp := u32(sys(0x3c, GP, stack, SIZE, 0)); sp != frame {fail("fail: SetupThread(%x) sp %x, want %x", stack, sp, frame)}
 		want := [4]u32{GP, top - 0x20, top - 0x20, ROOT}
 		for o in u32(0) ..< FRAME / 16 {
@@ -709,14 +709,14 @@ main :: proc() {
 	copy(mem.ram_slice(FMT, u32(len(f)) + 1), f)
 	copy(mem.ram_slice(STR, 4), "ab\x00\x00")
 	args := [7]u64{STR, u64(transmute(u32)i32(-5)), 0xffffffff, 0xbeef, 'z', 0x123456789, 0xabc}
-	for v, n in args {cpu.state.r[5 + n].d[0] = v}
+	for v, n in args {cpu.reg(&cpu.state.r, 5 + n).d[0] = v}
 	want := "ab -5 4294967295 0000beef z  | 123456789 % ABC ?\n"
 	if got := kernel.print_format(f, 5); got != want {fail("fail: _print gave %q, want %q", got, want)}
 	// The guest controls the format: widths clamp, %n and unknown
 	// conversions are copied out, and a pointer past RAM prints `?`.
 	f = "%99999d|%s|%.1s|%n|%q"
 	args = {7, 0x0f000000, STR, 0, 0, 0, 0}
-	for v, n in args {cpu.state.r[5 + n].d[0] = v}
+	for v, n in args {cpu.reg(&cpu.state.r, 5 + n).d[0] = v}
 	want = fmt.tprintf("%64d|?|a|%%n|%%q", 7)
 	if got := kernel.print_format(f, 5); got != want {fail("fail: _print gave %q, want %q", got, want)}
 	sys(0x75, FMT) // must print, not stop the run

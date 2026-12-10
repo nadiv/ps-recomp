@@ -17,6 +17,7 @@ package r5900
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import isa "../../ps2/r5900"
 import "../mips"
 import "../vu"
 
@@ -37,24 +38,29 @@ hexu :: proc(v: u32) -> string {
 	return fmt.tprintf("0x%08x", v)
 }
 
+// GPR n's field in the emitted code, in its slot (isa.GPR_SLOT).
+gpr_field :: proc(n: $T) -> string {
+	return fmt.tprintf("c.r.slot[%d]", isa.gpr_slot[n & 31])
+}
+
 R64 :: proc(n: u8) -> string {
-	return n == 0 ? "u64(0)" : fmt.tprintf("c.r[%d].d[0]", n)
+	return n == 0 ? "u64(0)" : fmt.tprintf("%s.d[0]", gpr_field(n))
 }
 
 R32 :: proc(n: u8) -> string {
-	return n == 0 ? "u32(0)" : fmt.tprintf("u32(c.r[%d].d[0])", n)
+	return n == 0 ? "u32(0)" : fmt.tprintf("u32(%s.d[0])", gpr_field(n))
 }
 
 S64 :: proc(n: u8) -> string {
-	return n == 0 ? "i64(0)" : fmt.tprintf("i64(c.r[%d].d[0])", n)
+	return n == 0 ? "i64(0)" : fmt.tprintf("i64(%s.d[0])", gpr_field(n))
 }
 
 set64 :: proc(out: ^[dynamic]string, n: u8, expr: string) {
-	if n != 0 {append(out, fmt.tprintf("c.r[%d].d[0] = %s", n, expr))}
+	if n != 0 {append(out, fmt.tprintf("%s.d[0] = %s", gpr_field(n), expr))}
 }
 
 set32 :: proc(out: ^[dynamic]string, n: u8, expr: string) {
-	if n != 0 {append(out, fmt.tprintf("c.r[%d].d[0] = sx32(%s)", n, expr))}
+	if n != 0 {append(out, fmt.tprintf("%s.d[0] = sx32(%s)", gpr_field(n), expr))}
 }
 
 // VU0 control register n as vu.vu0_ctrl_read reads it (read), or the
@@ -165,9 +171,9 @@ emit_op :: proc(i: Insn, out: ^[dynamic]string) -> (slow: bool) {
 	case .DSRL32: set64(out, rd, fmt.tprintf("%s >> %d", R64(rt), sa + 32))
 	case .DSRA32: set64(out, rd, fmt.tprintf("u64(%s >> %d)", S64(rt), sa + 32))
 	case .MOVZ:
-		if rd != 0 {append(out, fmt.tprintf("if %s == 0 {{c.r[%d].d[0] = %s}}", R64(rt), rd, R64(rs)))}
+		if rd != 0 {append(out, fmt.tprintf("if %s == 0 {{%s.d[0] = %s}}", R64(rt), gpr_field(rd), R64(rs)))}
 	case .MOVN:
-		if rd != 0 {append(out, fmt.tprintf("if %s != 0 {{c.r[%d].d[0] = %s}}", R64(rt), rd, R64(rs)))}
+		if rd != 0 {append(out, fmt.tprintf("if %s != 0 {{%s.d[0] = %s}}", R64(rt), gpr_field(rd), R64(rs)))}
 	case .MFHI: set64(out, rd, "c.hi.d[0]")
 	case .MFLO: set64(out, rd, "c.lo.d[0]")
 	case .MFSA: set64(out, rd, "u64(c.sa)")
@@ -206,11 +212,11 @@ emit_op :: proc(i: Insn, out: ^[dynamic]string) -> (slow: bool) {
 	case .DIVU1: append(out, fmt.tprintf("divuw(%s, %s, 1)", R32(rs), R32(rt)))
 	case .PLZCW:
 		// the high doubleword of rd stays
-		if rd != 0 {append(out, fmt.tprintf("c.r[%d].d[0] = plzw(%s) | plzw(u32(%s >> 32)) << 32", rd, R32(rs), R64(rs)))}
+		if rd != 0 {append(out, fmt.tprintf("%s.d[0] = plzw(%s) | plzw(u32(%s >> 32)) << 32", gpr_field(rd), R32(rs), R64(rs)))}
 	case .QMFC2:
-		if rt != 0 {append(out, fmt.tprintf("c.r[%d].q = vu.vu0.vf[%d].q", rt, rd))}
+		if rt != 0 {append(out, fmt.tprintf("%s.q = vu.vu0.vf[%d].q", gpr_field(rt), rd))}
 	case .QMTC2:
-		if rd != 0 {append(out, fmt.tprintf("vu.vu0.vf[%d].q = c.r[%d].q", rd, rt))}
+		if rd != 0 {append(out, fmt.tprintf("vu.vu0.vf[%d].q = %s.q", rd, gpr_field(rt)))}
 	// vu.vu0_ctrl_read and vu0_ctrl_write, by register; a write to
 	// CMSAR1 starts VU1 and stays a call
 	case .CFC2:  set32(out, rt, vu0_ctrl(rd, true))
@@ -266,12 +272,12 @@ emit_op :: proc(i: Insn, out: ^[dynamic]string) -> (slow: bool) {
 	case .LWU: set64(out, rt, fmt.tprintf("u64(rd32(%s))", addr_expr(i)))
 	case .LD:  set64(out, rt, fmt.tprintf("rd64(%s)", addr_expr(i)))
 	case .LQ:
-		if rt != 0 {append(out, fmt.tprintf("c.r[%d].q = rd128(%s)", rt, addr_expr(i)))}
+		if rt != 0 {append(out, fmt.tprintf("%s.q = rd128(%s)", gpr_field(rt), addr_expr(i)))}
 	case .SB: append(out, fmt.tprintf("wr8(%s, u8(%s))", addr_expr(i), R64(rt)))
 	case .SH: append(out, fmt.tprintf("wr16(%s, u16(%s))", addr_expr(i), R64(rt)))
 	case .SW: append(out, fmt.tprintf("wr32(%s, %s)", addr_expr(i), R32(rt)))
 	case .SD: append(out, fmt.tprintf("wr64(%s, %s)", addr_expr(i), R64(rt)))
-	case .SQ: append(out, fmt.tprintf("wr128(%s, %s)", addr_expr(i), rt == 0 ? "u128(0)" : fmt.tprintf("c.r[%d].q", rt)))
+	case .SQ: append(out, fmt.tprintf("wr128(%s, %s)", addr_expr(i), rt == 0 ? "u128(0)" : fmt.tprintf("%s.q", gpr_field(rt))))
 	case .LWC1: append(out, fmt.tprintf("c.f[%d].u = rd32(%s)", rt, addr_expr(i)))
 	case .SWC1: append(out, fmt.tprintf("wr32(%s, c.f[%d].u)", addr_expr(i), rt))
 	// vu.vu0_set_vf: VF0 stays, the read still happens (it may be I/O)
@@ -279,7 +285,7 @@ emit_op :: proc(i: Insn, out: ^[dynamic]string) -> (slow: bool) {
 	case .SQC2: append(out, fmt.tprintf("wr128(%s, vu.vu0.vf[%d].q)", addr_expr(i), rt))
 	// mem.LWL and the rest, by their FAST_HELPERS copies lwl and the rest
 	case .LWL, .LWR, .LDL, .LDR:
-		if rt != 0 {append(out, fmt.tprintf("c.r[%d].d[0] = %s(%s, %s)", rt, strings.to_lower(fmt.tprint(i.op), context.temp_allocator), addr_expr(i), R64(rt)))}
+		if rt != 0 {append(out, fmt.tprintf("%s.d[0] = %s(%s, %s)", gpr_field(rt), strings.to_lower(fmt.tprint(i.op), context.temp_allocator), addr_expr(i), R64(rt)))}
 	case .SWL, .SWR, .SDL, .SDR:
 		append(out, fmt.tprintf("%s(%s, %s)", strings.to_lower(fmt.tprint(i.op), context.temp_allocator), addr_expr(i), R64(rt)))
 	// No TLB: nothing, as the interpreter.
@@ -404,7 +410,7 @@ emit_mmi :: proc(i: Insn, out: ^[dynamic]string) -> bool {
 		return true
 	case .MFC0:
 		src := i.rd == 9 ? "u32(c.cycles) - c.cop0[9]" : i.rd == 15 ? "u32(0x2e20)" : fmt.tprintf("c.cop0[%d]", i.rd)
-		if i.rt != 0 {append(out, fmt.tprintf("c.r[%d].d[0] = sx32(%s)", i.rt, src))}
+		if i.rt != 0 {append(out, fmt.tprintf("%s.d[0] = sx32(%s)", gpr_field(i.rt), src))}
 		return true
 	case .DI:
 		append(out, "c.cop0[12] &~= 0x10000")
@@ -466,25 +472,25 @@ emit_mmi :: proc(i: Insn, out: ^[dynamic]string) -> bool {
 	case .PADSBH: view, expr = "vuh", "intrinsics.simd_shuffle(s.vuh - t.vuh, s.vuh + t.vuh, 0, 1, 2, 3, 12, 13, 14, 15)"
 	case .PHMADH:
 		// As the interpreter: LO and HI are written when rd is 0 too.
-		rd := i.rd == 0 ? "" : fmt.tprintf("; c.r[%d].w = {{c.lo.w[0], c.hi.w[0], c.lo.w[2], c.hi.w[2]}}", i.rd)
-		append(out, fmt.tprintf("{{s, t := c.r[%d], c.r[%d]; for k in 0 ..< 4 {{a := i32(s.sh[2 * k + 1]) * i32(t.sh[2 * k + 1]); v := a + i32(s.sh[2 * k]) * i32(t.sh[2 * k]); h := (k & 1) != 0 ? &c.hi : &c.lo; h.sw[k &~ 1], h.sw[k | 1] = v, a}}%s}}", i.rs, i.rt, rd))
+		rd := i.rd == 0 ? "" : fmt.tprintf("; %s.w = {{c.lo.w[0], c.hi.w[0], c.lo.w[2], c.hi.w[2]}}", gpr_field(i.rd))
+		append(out, fmt.tprintf("{{s, t := %s, %s; for k in 0 ..< 4 {{a := i32(s.sh[2 * k + 1]) * i32(t.sh[2 * k + 1]); v := a + i32(s.sh[2 * k]) * i32(t.sh[2 * k]); h := (k & 1) != 0 ? &c.hi : &c.lo; h.sw[k &~ 1], h.sw[k | 1] = v, a}}%s}}", gpr_field(i.rs), gpr_field(i.rt), rd))
 		return true
 	// HI and LO moves; PMTHL and PMFHL's LW and UW move words, the rest
 	// of PMFHL is cpu.pmfhl
 	case .PMFHI, .PMFLO:
-		if i.rd != 0 {append(out, fmt.tprintf("c.r[%d] = c.%s", i.rd, i.op == .PMFHI ? "hi" : "lo"))}
+		if i.rd != 0 {append(out, fmt.tprintf("%s = c.%s", gpr_field(i.rd), i.op == .PMFHI ? "hi" : "lo"))}
 		return true
 	case .PMTHI, .PMTLO:
-		append(out, fmt.tprintf("c.%s = c.r[%d]", i.op == .PMTHI ? "hi" : "lo", i.rs))
+		append(out, fmt.tprintf("c.%s = %s", i.op == .PMTHI ? "hi" : "lo", gpr_field(i.rs)))
 		return true
 	case .PMTHL:
-		append(out, fmt.tprintf("{{s := c.r[%d]; c.lo.w[0], c.hi.w[0], c.lo.w[2], c.hi.w[2] = s.w[0], s.w[1], s.w[2], s.w[3]}}", i.rs))
+		append(out, fmt.tprintf("{{s := %s; c.lo.w[0], c.hi.w[0], c.lo.w[2], c.hi.w[2] = s.w[0], s.w[1], s.w[2], s.w[3]}}", gpr_field(i.rs)))
 		return true
 	case .PMFHL:
 		switch {
 		case i.rd == 0:
 		case i.sa <= 1:
-			append(out, fmt.tprintf("c.r[%d].w = {{c.lo.w[%d], c.hi.w[%d], c.lo.w[%d], c.hi.w[%d]}}", i.rd, i.sa, i.sa, i.sa + 2, i.sa + 2))
+			append(out, fmt.tprintf("%s.w = {{c.lo.w[%d], c.hi.w[%d], c.lo.w[%d], c.hi.w[%d]}}", gpr_field(i.rd), i.sa, i.sa, i.sa + 2, i.sa + 2))
 		case:
 			append(out, fmt.tprintf("cpu.pmfhl(%d, %d)", i.rd, i.sa))
 		}
@@ -492,7 +498,7 @@ emit_mmi :: proc(i: Insn, out: ^[dynamic]string) -> bool {
 	// The multiplies and divides: LO and HI are written when rd is 0 too.
 	case .PDIVW, .PDIVUW:
 		f := i.op == .PDIVW ? "div" : "divu"
-		append(out, fmt.tprintf("{{s, t := c.r[%d], c.r[%d]; cpu.%s(s.w[0], t.w[0], 0); cpu.%s(s.w[2], t.w[2], 1)}}", i.rs, i.rt, f, f))
+		append(out, fmt.tprintf("{{s, t := %s, %s; cpu.%s(s.w[0], t.w[0], 0); cpu.%s(s.w[2], t.w[2], 1)}}", gpr_field(i.rs), gpr_field(i.rt), f, f))
 		return true
 	case .PDIVBW:
 		append(out, fmt.tprintf("cpu.pdivbw(%d, %d)", i.rs, i.rt))
@@ -533,9 +539,9 @@ emit_mmi :: proc(i: Insn, out: ^[dynamic]string) -> bool {
 	     .PEXEH, .PREVH, .PEXCH, .PEXEW, .PROT3W, .PEXCW, .PEXT5, .PPAC5:
 		// shifts by sa, PCPYH, the absolute values, the permutes and the
 		// color packs read rt only
-		append(out, fmt.tprintf("{{t := c.r[%d]; c.r[%d].%s = %s}}", i.rt, i.rd, view, expr))
+		append(out, fmt.tprintf("{{t := %s; %s.%s = %s}}", gpr_field(i.rt), gpr_field(i.rd), view, expr))
 	case:
-		append(out, fmt.tprintf("{{s, t := c.r[%d], c.r[%d]; c.r[%d].%s = %s}}", i.rs, i.rt, i.rd, view, expr))
+		append(out, fmt.tprintf("{{s, t := %s, %s; %s.%s = %s}}", gpr_field(i.rs), gpr_field(i.rt), gpr_field(i.rd), view, expr))
 	}
 	return true
 }
@@ -632,7 +638,7 @@ emit_func :: proc(e: ^Emitter, f: ^Func) {
 			put(&body, tab, fmt.tprintf("t := %s", branch_cond(s.i)))
 			append(&open, s.kind)
 		case .Link:
-			put(&body, tab, fmt.tprintf("c.r[%d].d[0] = %s", s.n, hexu(s.target)))
+			put(&body, tab, fmt.tprintf("%s.d[0] = %s", gpr_field(s.n), hexu(s.target)))
 		case .If_Taken:
 			put(&body, tab, "if t {")
 			append(&open, s.kind)

@@ -93,7 +93,7 @@ n_calls: int
 
 // The alarm handler: note the call, and set the flag at the last.
 handler :: proc() {
-	calls[n_calls] = {cpu.state.r[4].d[0], cpu.state.cycles}
+	calls[n_calls] = {cpu.reg(&cpu.state.r, 4).d[0], cpu.state.cycles}
 	n_calls += 1
 	if n_calls == len(ALARMS) {mem.wr32(FLAG, 1)}
 }

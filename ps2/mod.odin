@@ -405,7 +405,7 @@ mod_original_resident :: proc(site: int) {
 
 @(private = "file")
 mod_original_fatal :: proc() -> ! {
-	cpu.fatal("mod: a call to mod_call_original (%08x) outside a replacement (ra %08x)", u32(mem.MOD_ORIGINAL), u32(cpu.state.r[31].d[0]))
+	cpu.fatal("mod: a call to mod_call_original (%08x) outside a replacement (ra %08x)", u32(mem.MOD_ORIGINAL), u32(cpu.reg(&cpu.state.r, 31).d[0]))
 }
 
 // The argument registers, a0-a7.
@@ -415,14 +415,13 @@ Mod_Args :: [8]cpu.Gpr
 @(private = "file")
 mod_args :: proc() -> Mod_Args {
 	a: Mod_Args
-	copy(a[:], cpu.state.r[4:12])
+	for &g, k in a {g = cpu.reg(&cpu.state.r, 4 + k)^}
 	return a
 }
 
 @(private = "file")
 mod_args_set :: proc(a: Mod_Args) {
-	a := a
-	copy(cpu.state.r[4:12], a[:])
+	for g, k in a {cpu.reg(&cpu.state.r, 4 + k)^ = g}
 }
 
 // The registers a callee saves, $16-$23, $28 and $30: their upper 64 bits,
@@ -441,14 +440,14 @@ Mod_Kept :: struct {
 
 @(private = "file")
 mod_kept :: proc() -> (m: Mod_Kept) {
-	for r, k in MOD_SAVED {m.upper[k] = cpu.state.r[r].d[1]}
+	for r, k in MOD_SAVED {m.upper[k] = cpu.reg(&cpu.state.r, r).d[1]}
 	copy(m.f[:], cpu.state.f[20:])
 	return
 }
 
 @(private = "file")
 mod_kept_set :: proc(m: Mod_Kept) {
-	for r, k in MOD_SAVED {cpu.state.r[r].d[1] = m.upper[k]}
+	for r, k in MOD_SAVED {cpu.reg(&cpu.state.r, r).d[1] = m.upper[k]}
 	for &x, k in cpu.state.f[20:] {x = m.f[k]}
 }
 
@@ -487,7 +486,7 @@ mod_call :: proc(fn: u32, p: cpu.Func_Proc) {
 	regs := (^[MOD_REGS]u8)(&cpu.state.r)^
 	cycles, next, held := cpu.state.cycles, cpu.state.next_event, cpu.mod_held
 	base := cpu.state.cop0[9]
-	if cpu.mod_depth == 0 {cpu.state.r[29].q = u128(mem.mod_sp)}
+	if cpu.mod_depth == 0 {cpu.reg(&cpu.state.r, 29).q = u128(mem.mod_sp)}
 	cpu.state.next_event, cpu.mod_held = max(u64), false
 	cpu.mod_depth += 1
 	mod_run(fn, p)

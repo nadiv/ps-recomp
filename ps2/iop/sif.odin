@@ -358,7 +358,7 @@ sif_pump :: proc() {
 // what tells them apart.
 @(private)
 sif_unknown :: proc(pc: u32, kind: core.Compat_Call, id: u32, sub: u32 = 0, client: u32 = 0) {
-	core.compat_unknown(kind, id, sub, pc = pc, ra = u32(cpu.state.r[31].d[0]), client = client)
+	core.compat_unknown(kind, id, sub, pc = pc, ra = u32(cpu.reg(&cpu.state.r, 31).d[0]), client = client)
 }
 
 SIF_BIND_SIDS :: 16

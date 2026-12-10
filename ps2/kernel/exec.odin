@@ -302,7 +302,7 @@ exec_switch :: proc(entry: u32, file: Maybe(u32)) {
 	id, named := file.?
 	k.exec.prog = named ? id : same ? k.exec.boot_prog : 0
 	t.entry = entry
-	cpu.state.r[2].d[0] = cpu.sx32(entry)
+	cpu.reg(&cpu.state.r, 2).d[0] = cpu.sx32(entry)
 	when core.FLAT {
 		if flat.nest_depth > 0 {cpu.fatal("program switch to %08x in a nested guest call", entry)}
 		flat_start(t, entry, .Exec)

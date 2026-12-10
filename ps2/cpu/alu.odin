@@ -14,14 +14,14 @@ mult :: proc(rd: u8, a, b: u32, unit: int) #no_bounds_check {
 	p := i64(i32(a)) * i64(i32(b))
 	state.lo.d[unit & 1] = sx32(u32(p))
 	state.hi.d[unit & 1] = sx32(u32(p >> 32))
-	if rd != 0 {state.r[rd & 31].d[0] = state.lo.d[unit & 1]}
+	if rd != 0 {reg(&state.r, rd & 31).d[0] = state.lo.d[unit & 1]}
 }
 
 multu :: proc(rd: u8, a, b: u32, unit: int) #no_bounds_check {
 	p := u64(a) * u64(b)
 	state.lo.d[unit & 1] = sx32(u32(p))
 	state.hi.d[unit & 1] = sx32(u32(p >> 32))
-	if rd != 0 {state.r[rd & 31].d[0] = state.lo.d[unit & 1]}
+	if rd != 0 {reg(&state.r, rd & 31).d[0] = state.lo.d[unit & 1]}
 }
 
 madd :: proc(rd: u8, a, b: u32, unit: int, signed: bool) #no_bounds_check {
@@ -30,7 +30,7 @@ madd :: proc(rd: u8, a, b: u32, unit: int, signed: bool) #no_bounds_check {
 	s := acc + p
 	state.lo.d[unit & 1] = sx32(u32(s))
 	state.hi.d[unit & 1] = sx32(u32(s >> 32))
-	if rd != 0 {state.r[rd & 31].d[0] = state.lo.d[unit & 1]}
+	if rd != 0 {reg(&state.r, rd & 31).d[0] = state.lo.d[unit & 1]}
 }
 
 div :: proc(a, b: u32, unit: int) #no_bounds_check {
@@ -67,7 +67,7 @@ plzcw :: proc(a, b: u32, rd: u8) #no_bounds_check {
 		if v & 0x80000000 != 0 {v = ~v}
 		return v == 0 ? 31 : u32(intrinsics.count_leading_zeros(v)) - 1
 	}
-	if rd != 0 {state.r[rd & 31].d[0] = u64(f(a)) | u64(f(b)) << 32}
+	if rd != 0 {reg(&state.r, rd & 31).d[0] = u64(f(a)) | u64(f(b)) << 32}
 }
 
 // The MMI multiplies, PDIVBW and PMFHL, called with register numbers by the
@@ -83,7 +83,7 @@ Pmul :: enum u8 {Mult, Multu, Madd, Maddu, Msub}
 // whole into rd.
 @(private = "file")
 pmulw :: proc(op: Pmul, rd, rs, rt: u8) #no_bounds_check {
-	s, t := state.r[rs & 31], state.r[rt & 31]
+	s, t := reg(&state.r, rs & 31)^, reg(&state.r, rt & 31)^
 	d: Gpr
 	for k in 0 ..< 2 {
 		p: i64
@@ -101,7 +101,7 @@ pmulw :: proc(op: Pmul, rd, rs, rt: u8) #no_bounds_check {
 		state.hi.d[k] = sx32(u32(u64(p) >> 32))
 		d.sd[k] = p
 	}
-	if rd != 0 {state.r[rd & 31] = d}
+	if rd != 0 {reg(&state.r, rd & 31)^ = d}
 }
 
 pmultw :: proc(rd, rs, rt: u8) {pmulw(.Mult, rd, rs, rt)}
@@ -116,7 +116,7 @@ pmsubw :: proc(rd, rs, rt: u8) {pmulw(.Msub, rd, rs, rt)}
 // next 16-byte load of LO, HI or rd forwards from it.
 @(private = "file")
 pmulh :: proc(op: Pmul, rd, rs, rt: u8) #no_bounds_check {
-	p := cast(#simd[8]i32)state.r[rs & 31].vh * cast(#simd[8]i32)state.r[rt & 31].vh
+	p := cast(#simd[8]i32)reg(&state.r, rs & 31).vh * cast(#simd[8]i32)reg(&state.r, rt & 31).vh
 	lo := simd.shuffle(p, p, 0, 1, 4, 5)
 	hi := simd.shuffle(p, p, 2, 3, 6, 7)
 	#partial switch op {
@@ -124,7 +124,7 @@ pmulh :: proc(op: Pmul, rd, rs, rt: u8) #no_bounds_check {
 	case .Msub: lo, hi = state.lo.vsw - lo, state.hi.vsw - hi
 	}
 	state.lo.vsw, state.hi.vsw = lo, hi
-	if rd != 0 {state.r[rd & 31].vsw = simd.shuffle(lo, hi, 0, 4, 2, 6)}
+	if rd != 0 {reg(&state.r, rd & 31).vsw = simd.shuffle(lo, hi, 0, 4, 2, 6)}
 }
 
 pmulth :: proc(rd, rs, rt: u8) {pmulh(.Mult, rd, rs, rt)}
@@ -136,7 +136,7 @@ pmsubh :: proc(rd, rs, rt: u8) {pmulh(.Msub, rd, rs, rt)}
 // HI = {v1, a1, v3, a3}. PHMSBH's odd words hold the complement ~a.
 @(private = "file")
 phm :: proc(add: bool, rd, rs, rt: u8) #no_bounds_check {
-	s, t := state.r[rs & 31], state.r[rt & 31]
+	s, t := reg(&state.r, rs & 31)^, reg(&state.r, rt & 31)^
 	for k in 0 ..< 4 {
 		a := i32(s.sh[2 * k + 1]) * i32(t.sh[2 * k + 1])
 		b := i32(s.sh[2 * k]) * i32(t.sh[2 * k])
@@ -145,7 +145,7 @@ phm :: proc(add: bool, rd, rs, rt: u8) #no_bounds_check {
 		dst.sw[(k >> 1) * 2] = v
 		dst.sw[(k >> 1) * 2 + 1] = add ? a : ~a
 	}
-	if rd != 0 {state.r[rd & 31].w = {state.lo.w[0], state.hi.w[0], state.lo.w[2], state.hi.w[2]}}
+	if rd != 0 {reg(&state.r, rd & 31).w = {state.lo.w[0], state.hi.w[0], state.lo.w[2], state.hi.w[2]}}
 }
 
 phmadh :: proc(rd, rs, rt: u8) {phm(true, rd, rs, rt)}
@@ -154,7 +154,7 @@ phmsbh :: proc(rd, rs, rt: u8) {phm(false, rd, rs, rt)}
 // PDIVBW: each word of rs divided by rt's low halfword, quotients to LO's
 // words and remainders to HI's, the zero divisor and min(i32) / -1 as div.
 pdivbw :: proc(rs, rt: u8) #no_bounds_check {
-	s, t := state.r[rs & 31], state.r[rt & 31]
+	s, t := reg(&state.r, rs & 31)^, reg(&state.r, rt & 31)^
 	dv := i32(t.sh[0])
 	for k in 0 ..< 4 {
 		n := s.sw[k]
@@ -189,7 +189,7 @@ pmfhl :: proc(rd, sa: u8) #no_bounds_check {
 		d.h = {sat16(lo.sw[0]), sat16(lo.sw[1]), sat16(hi.sw[0]), sat16(hi.sw[1]),
 		       sat16(lo.sw[2]), sat16(lo.sw[3]), sat16(hi.sw[2]), sat16(hi.sw[3])}
 	}
-	if rd != 0 {state.r[rd & 31] = d}
+	if rd != 0 {reg(&state.r, rd & 31)^ = d}
 }
 
 // VU float approximation: infinities and NaNs become the largest host

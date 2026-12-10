@@ -108,7 +108,8 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // 13: ranges that overlap and agree share pool words.
 // 14: x86-64 VU code's vf register points past vf; an EE load goes
 // straight into a cached GPR's register.
-NATIVE_VERSION :: 14
+// 15: an EE GPR's field is the slot r5900.GPR_SLOT gives it.
+NATIVE_VERSION :: 15
 // Bytes of the header: magic, version, arch, then the counts and sizes.
 NATIVE_HEADER :: 48
 
