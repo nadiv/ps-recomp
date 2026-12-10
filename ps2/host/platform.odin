@@ -462,11 +462,18 @@ print_stats :: proc() {
 	@(static) audio_samples0: int
 	@(static) haz0: type_of(gs.band_stats)
 	@(static) xfer0: type_of(gs.xfer_stats)
+	@(static) fault0, patch0: u64
 	@(static) bidle0: [gs.BAND_MAX + 1]gs.Band_Idle
 	bidle: [gs.BAND_MAX + 1]gs.Band_Idle
 	pidle, nw := gs.band_idle_stats(bidle[1:])
 	bidle[0] = pidle
-	if t0 == {} {fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)}
+	if t0 == {} {
+		fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)
+		// The first line has no window: faults so far, from boot or a state load.
+		if core.fastmem_faults != 0 {
+			fmt.eprintfln("stats: fastmem faults %d before frame %d  sites patched %d", core.fastmem_faults, frame, core.fastmem_patched)
+		}
+	}
 	now := time.tick_now()
 	tsc := cpu.prof_now()
 	rb := core.rb_stats().total
@@ -506,6 +513,11 @@ print_stats :: proc() {
 				f64(xs.px24 - xfer0.px24) / f64(STATS_FRAMES),
 				f64(xs.px - xfer0.px) / f64(STATS_FRAMES))
 		}
+		// Fastmem loads that faulted off the window (core/fastmem.odin): a site's
+		// first, which patches it, or each one once the thunk room is full.
+		if f := core.fastmem_faults; f != fault0 {
+			fmt.eprintfln("stats: fastmem faults/frame %.2f  sites patched %d", f64(f - fault0) / f64(STATS_FRAMES), core.fastmem_patched - patch0)
+		}
 		if gs.haz_on {
 			st := gs.band_stats
 			per := 1 / f64(STATS_FRAMES)
@@ -519,6 +531,7 @@ print_stats :: proc() {
 	bidle0 = bidle
 	haz0 = gs.band_stats
 	xfer0 = gs.xfer_stats
+	fault0, patch0 = core.fastmem_faults, core.fastmem_patched
 	t0, cyc0, idle0, spin0, tsc0, prof0 = now, cpu.state.cycles, kernel.idle_cycles, cpu.spin_cycles, tsc, cpu.prof
 	top0, pace0, rb0 = cpu.prof_top, stats_pace, rb
 	audio_total0, audio_samples0 = audio_speed_total, audio_speed_samples
