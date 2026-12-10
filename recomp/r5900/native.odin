@@ -425,6 +425,11 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put_sx(a, rd, .A)
 	case .ADDI, .ADDIU:
 		if rt == 0 {return true}
+		// li: from $zero, rt is the immediate (no add, no overflow)
+		if rs == 0 {
+			put_imm(a, rt, i32(simm))
+			return true
+		}
 		get(a, .A, rs)
 		if simm != 0 {native.alu_imm(a, .Add, .A, simm)}
 		put_sx(a, rt, .A)
@@ -456,6 +461,11 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put_zx(a, rt, .A)
 	case .ORI, .XORI:
 		if rt == 0 {return true}
+		// from $zero, rt is the zero-extended immediate
+		if rs == 0 {
+			put_imm(a, rt, i32(imm))
+			return true
+		}
 		if a.wide {
 			if imm == 0 {
 				move(a, rt, rs)
@@ -489,7 +499,9 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		}
 	case .DADDI, .DADDIU:
 		if rt == 0 {return true}
-		if simm == 0 {
+		if rs == 0 {
+			put_imm(a, rt, i32(simm))
+		} else if simm == 0 {
 			move(a, rt, rs)
 		} else if a.wide {
 			op64_imm(a, .Add, rt, rs, i32(simm))
