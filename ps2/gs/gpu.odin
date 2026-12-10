@@ -882,10 +882,16 @@ hw_dispatch :: proc(p: vk.Pipeline, pc: ^$T, gx, gy: u32, op: ^Op = nil) where s
 	}
 }
 
+// Every primitive calls this, and few find an upload pending: the test is
+// inline and the call is made only for one.
 @(private)
-hw_flush_upload :: proc() {
+hw_flush_upload :: #force_inline proc() {
+	if hw.up.active {hw_flush_upload_run()}
+}
+
+@(private)
+hw_flush_upload_run :: proc() {
 	u := &hw.up
-	if !u.active {return}
 	u.active = false
 	s := &hw.slots[hw.cur]
 	pc := Upload_PC {
