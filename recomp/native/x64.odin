@@ -1319,11 +1319,13 @@ x64_relax :: proc(a: ^Asm) {
 	for {
 		layout(a, short)
 		changed := false
+		m := 0
 		for f, i in a.jumps {
+			// The jumps' ends rise: one walk over the moves maps them all.
+			from := x64_walk(a.moves[:], &m, f.at + 4)
 			if !short[i] {continue}
 			to := code_offset(a, a.labels[f.target])
-			d := to - code_offset(a, f.at + 4)
-			if a.labels[f.target] < 0 || d < -128 || d > 127 {
+			if a.labels[f.target] < 0 || to - from < -128 || to - from > 127 {
 				short[i] = false
 				changed = true
 			}
@@ -1365,6 +1367,13 @@ x64_relax :: proc(a: ^Asm) {
 	for &f in a.imp_refs {f.at = code_offset(a, f.at)}
 	delete(a.code)
 	a.code = code
+}
+
+// code_offset for offsets in rising order: m, from 0, carries the walk.
+@(private = "file")
+x64_walk :: #force_inline proc(moves: []Move, m: ^int, off: int) -> int {
+	for m^ < len(moves) && moves[m^].at <= off {m^ += 1}
+	return off if m^ == 0 else off - moves[m^ - 1].delta
 }
 
 // Appends a move at `at`, replacing one already there: the later delta
