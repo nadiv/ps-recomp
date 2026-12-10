@@ -398,6 +398,7 @@ Slow :: struct {
 	store:  bool,
 	w:      Width,
 	signed: bool,
+	wide:   bool, // a load on a wide Asm: all 64 bits of A, extended as signed says
 	off:    u32,
 	n:      u32,
 	zero:   bool,
@@ -992,8 +993,14 @@ state_store64 :: proc(a: ^Asm, off: u32, src: Reg) {
 // Changes src's high word.
 state_store_zx :: proc(a: ^Asm, off: u32, src: Reg) {
 	assert(a.wide, "native: 64-bit operation off a wide Asm")
-	x64_zx64(a, src)
-	x64_field64(a, 0x89, src, off)
+	x64_field_ext(a, off, src, false)
+}
+
+// The 64-bit state field at off = the low word of src sign-extended.
+// Changes src's high word.
+state_store_sx :: proc(a: ^Asm, off: u32, src: Reg) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_field_ext(a, off, src, true)
 }
 
 // The 64-bit state field at off = v sign-extended.
@@ -1031,6 +1038,17 @@ not64 :: proc(a: ^Asm, r: Reg) {
 sx64 :: proc(a: ^Asm, r: Reg) {
 	assert(a.wide, "native: 64-bit operation off a wide Asm")
 	x64_sx64(a, r)
+}
+
+// r = its low word sign-extended (signed) or zero-extended.
+@(private = "file")
+ext64 :: proc(a: ^Asm, r: Reg, signed: bool) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	if signed {
+		x64_sx64(a, r)
+	} else {
+		x64_zx64(a, r)
+	}
 }
 
 // dst = 1 when x c the 64-bit state field at off, else 0; dst is not x.
@@ -1680,15 +1698,19 @@ call_after :: proc(a: ^Asm, leave: Maybe(u32)) {
 
 // A = the value at guest address A: read from RAM in place when it is
 // there, else the result of import `slow` called with A. Narrow signed
-// values are sign-extended. Loses B and C.
-load :: proc(a: ^Asm, w: Width, signed: bool, slow: string) {
+// values are sign-extended. With wide (a wide Asm), all 64 bits of A hold
+// the value, sign-extended when signed, B32 too, else zero-extended.
+// Loses B and C.
+load :: proc(a: ^Asm, w: Width, signed: bool, slow: string, wide := false) {
 	assert(w <= .B32, "native: load width")
+	assert(!wide || a.wide, "native: 64-bit load off a wide Asm")
 	pin_check(a)
 	if a.ram.base == "" {
 		access_call(a, a.charge, slow, .A)
+		if wide {ext64(a, .A, signed)}
 		return
 	}
-	s := Slow{slow = slow, w = w, signed = signed, charge = a.charge}
+	s := Slow{slow = slow, w = w, signed = signed, wide = wide, charge = a.charge}
 	if a.arch == .Wasm32 {
 		wasm_load(a, s)
 		return
@@ -2079,6 +2101,7 @@ emit_slow :: proc(a: ^Asm, s: Slow, aligned := true) {
 		access_call(a, s.charge, s.slow, .A, .B)
 	} else {
 		access_call(a, s.charge, s.slow, .A)
+		if s.wide {ext64(a, .A, s.signed)}
 	}
 	switch a.arch {
 	case .X64_SysV, .X64_Win:

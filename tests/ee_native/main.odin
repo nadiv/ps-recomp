@@ -1211,7 +1211,8 @@ main :: proc() {
 	failed += check_slow_cache(arch)
 	failed += check_slow_cache(arch, full = true)
 	failed += check_fpu_rare(arch)
-	checks += 9 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
+	failed += check_load_ext(arch)
+	checks += 10 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
 		os.exit(1)
@@ -1513,6 +1514,80 @@ check_fpu_rare :: proc(arch: native.Arch) -> (failed: int) {
 			if got[0].f[n].u != got[1].f[n].u {
 				failed += 1
 				fmt.eprintfln("FAIL fpu rare f1 %08x: f%d native %08x interp %08x", x, n, got[0].f[n].u, got[1].f[n].u)
+			}
+		}
+	}
+	return
+}
+
+// LB, LH, LW, LWU, LBU and LHU into cached (r4-r7) and uncached (r8, r9)
+// registers holding stale high words, from RAM, the scratchpad (the RAM
+// window) and kseg0 (the runtime call), of values with the sign bit set
+// and clear: on a
+// wide Asm the load extends to 64 bits itself (native.load's wide). The
+// registers must match the interpreter's.
+@(private = "file")
+check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200800)
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	addu :: proc(rd, rs, rt: u32) -> u32 {return rs << 21 | rt << 16 | rd << 11 | 0x21}
+	OPS := [6]u32{32, 33, 35, 39, 36, 37} // LB, LH, LW, LWU, LBU, LHU
+	OFFS := [6]u32{3, 2, 4, 4, 1, 6} // within the doubleword at r1
+	words: [dynamic]u32
+	defer delete(words)
+	for k in u32(1) ..= 3 {
+		for r in u32(4) ..< 8 {append(&words, addiu(r, r, 0x10 * k + r))}
+	}
+	for to in ([2][6]u32{{4, 5, 6, 7, 8, 9}, {8, 9, 4, 5, 6, 7}}) {
+		for op, n in OPS {append(&words, op << 26 | 1 << 21 | to[n] << 16 | OFFS[n])}
+		append(&words, addu(3, 4, 5), addu(3, 3, 6), addu(3, 3, 7))
+	}
+	append(&words, JR_RA, 0)
+	data := make([]u8, 4 * len(words))
+	defer delete(data)
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + u32(len(data)))
+	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
+	fs := r5900.native_func(&a, f, {}, 1, &slow)
+	if a.wide && len(a.sets) < 2 {
+		failed += 1
+		fmt.eprintln("FAIL load ext: the function caches no register")
+	}
+	funcs := [1]native.Blob_Func{fs[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for at in ([?]u32{0x00180000, 0x70000100, 0x80010008}) {
+		for v in ([?]u64{0x8584_8382_81ff_fe80, 0x7f7e_7d7c_7b7a_797f, 0xff7f_ff7f_807f_8000}) {
+			start := cpu.Cpu{next_event = max(u64)}
+			start.r[1].d[0] = u64(at)
+			for r in 4 ..< 10 {start.r[r].d[0] = u64(r) << 12 | 0xabcd_0000_0000}
+			got: [2]cpu.Cpu
+			for interp in 0 ..< 2 {
+				mem.wr64(at, v)
+				cpu.state = start
+				if interp == 0 {
+					run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+					run()
+				} else {
+					for w, n in words[:len(words) - 2] {ps2.exec_insn(r5900.decode(AT + 4 * u32(n), w))}
+				}
+				got[interp] = cpu.state
+			}
+			for r in 3 ..< 10 {
+				if got[0].r[r].d[0] != got[1].r[r].d[0] {
+					failed += 1
+					fmt.eprintfln("FAIL load ext at %08x of %016x: r%d native %x interp %x", at, v, r, got[0].r[r].d[0], got[1].r[r].d[0])
+				}
 			}
 		}
 	}

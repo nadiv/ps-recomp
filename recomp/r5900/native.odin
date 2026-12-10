@@ -246,8 +246,7 @@ put :: proc(a: ^native.Asm, n: u8, src: native.Reg, high := false) {
 @(private = "file")
 put_sx :: proc(a: ^native.Asm, n: u8, src: native.Reg) {
 	if a.wide {
-		native.sx64(a, src)
-		native.state_store64(a, R0 + GPR * u32(n), src)
+		native.state_store_sx(a, R0 + GPR * u32(n), src)
 		return
 	}
 	put(a, n, src)
@@ -707,14 +706,19 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rt == 0 {return true} // no access, as emit_op
 		get(a, .A, rs)
 		if simm != 0 {native.alu_imm(a, .Add, .A, simm)}
+		// A wide Asm's load extends to 64 bits itself, so rt takes A whole.
+		// LW's sign counts only there: the narrow slow routines stay as
+		// they were.
 		#partial switch i.op {
-		case .LB:  native.load(a, .B8, true, "ps2.rd8s")
-		case .LBU: native.load(a, .B8, false, "ps2.rd8")
-		case .LH:  native.load(a, .B16, true, "ps2.rd16s")
-		case .LHU: native.load(a, .B16, false, "ps2.rd16")
-		case:      native.load(a, .B32, false, "ps2.rd32")
+		case .LB:  native.load(a, .B8, true, "ps2.rd8s", a.wide)
+		case .LBU: native.load(a, .B8, false, "ps2.rd8", a.wide)
+		case .LH:  native.load(a, .B16, true, "ps2.rd16s", a.wide)
+		case .LHU: native.load(a, .B16, false, "ps2.rd16", a.wide)
+		case:      native.load(a, .B32, i.op == .LW && a.wide, "ps2.rd32", a.wide)
 		}
-		if i.op == .LB || i.op == .LH || i.op == .LW {
+		if a.wide {
+			native.state_store64(a, R0 + GPR * u32(rt), .A)
+		} else if i.op == .LB || i.op == .LH || i.op == .LW {
 			put_sx(a, rt, .A)
 		} else {
 			put_zx(a, rt, .A)

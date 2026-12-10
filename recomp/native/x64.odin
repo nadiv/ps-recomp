@@ -367,6 +367,24 @@ x64_field64 :: proc(a: ^Asm, op: u32, r: Reg, off: u32) {
 	}
 }
 
+// The 64-bit state field at off = the low word of r sign-extended (signed)
+// or zero-extended: into a cached field's register in one movsxd or mov,
+// else through r, whose high word changes.
+x64_field_ext :: proc(a: ^Asm, off: u32, r: Reg, signed: bool) {
+	k, high := cache_find(a, off)
+	assert(!high, "native: 64-bit field at a cached one's high word")
+	if k >= 0 {
+		if signed {
+			op_rr(a, true, 0x63, X64_CACHE[k], X64_REG[r]) // movsxd rk, r32
+		} else {
+			op_rr(a, false, 0x89, X64_REG[r], X64_CACHE[k]) // mov rk32, r32
+		}
+		return
+	}
+	if signed {x64_sx64(a, r)} else {x64_zx64(a, r)}
+	op_state(a, true, 0x89, X64_REG[r], off)
+}
+
 // The 64-bit state field at off = v sign-extended.
 x64_field_imm64 :: proc(a: ^Asm, off: u32, v: i32) {
 	k, high := cache_find(a, off)
@@ -1267,8 +1285,16 @@ load_at :: proc(a: ^Asm, s: Slow) {
 	ops := OPS
 	ra := X64_REG[.A]
 	switch s.w {
-	case .B8, .B16, .B32:
-		op_ram(a, ops[s.w][1 if s.signed else 0], ra, ra)
+	case .B8, .B16:
+		// The 32-bit forms zero the high word: only a wide signed one
+		// needs REX.W (movsx rax).
+		op_ram(a, ops[s.w][1 if s.signed else 0], ra, ra, s.wide && s.signed)
+	case .B32:
+		if s.wide && s.signed {
+			op_ram(a, 0x63, ra, ra, true) // movsxd rax, [r15 + rax]
+		} else {
+			op_ram(a, 0x8b, ra, ra)
+		}
 	case .B64:
 		op_ram(a, 0x8b, RCX, ra, true) // mov rcx, [r15 + rax]
 		op_state(a, true, 0x89, RCX, s.off)
