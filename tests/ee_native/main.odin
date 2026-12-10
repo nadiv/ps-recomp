@@ -1208,7 +1208,9 @@ main :: proc() {
 	failed += check_tail(arch)
 	failed += check_entry(arch)
 	failed += check_branch(arch)
-	checks += 6 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
+	failed += check_slow_cache(arch)
+	failed += check_slow_cache(arch, full = true)
+	checks += 8 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
 		os.exit(1)
@@ -1359,6 +1361,80 @@ check_entry :: proc(arch: native.Arch) -> (failed: int) {
 			failed += 1
 			fmt.eprintfln("FAIL entry %08x: r3 %x, want %x", funcs[k].addr, got, want)
 		}
+	}
+	return
+}
+
+// A function that adds to four GPRs, stores with the watch byte set (so the
+// store goes through the shared slow routine to the runtime) and then sums
+// them. On x86-64 SysV the four are in host registers the runtime call may
+// clobber: the routine must store them before the call and load them after.
+// With full, the Asm already holds native.SETS_MAX sets, so on x86-64 SysV
+// the function has none left for its registers: it must still convert,
+// caching nothing, and give the same values.
+@(private = "file")
+check_slow_cache :: proc(arch: native.Arch, full := false) -> (failed: int) {
+	AT, ADDR :: u32(0x00200700), u32(0x00001238)
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	addu :: proc(rd, rs, rt: u32) -> u32 {return rs << 21 | rt << 16 | rd << 11 | 0x21}
+	sw :: proc(rt, rs: u32) -> u32 {return 0x2b << 26 | rs << 21 | rt << 16}
+	words := [?]u32 {
+		addiu(4, 4, 0x11),
+		addiu(5, 5, 0x22),
+		addiu(6, 6, 0x33),
+		addiu(7, 7, 0x44),
+		sw(8, 9),
+		addu(3, 4, 5),
+		addu(3, 3, 6),
+		addu(3, 3, 7),
+		JR_RA,
+		0,
+	}
+	data: [len(words) * 4]u8
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	if full && a.wide {
+		// Set 0 and the stub arrays' labels, as cache_set adds them, then
+		// sets no function names.
+		a.set_store, a.set_load = native.new_label(&a), native.new_label(&a)
+		append(&a.sets, {})
+		for len(a.sets) < native.SETS_MAX {
+			append(&a.sets, {bias = 1})
+		}
+	}
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + len(data))
+	mips.discover(r5900.RULES, {base = AT, data = data[:]}, f, {})
+	fs := r5900.native_func(&a, f, {}, 1, &slow)
+	if full && a.wide && len(a.sets) != native.SETS_MAX {
+		failed += 1
+		fmt.eprintfln("FAIL slow cache past the sets: %d sets, want %d", len(a.sets), native.SETS_MAX)
+	}
+	funcs := [1]native.Blob_Func{fs[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	cpu.state = {next_event = max(u64)}
+	for r in 4 ..< 8 {cpu.state.r[r].d[0] = u64(r) << 12}
+	cpu.state.r[8].d[0] = 0x5a5a
+	cpu.state.r[9].d[0] = u64(ADDR)
+	mem.wr32(ADDR, 0)
+	mem.watch_on = 1
+	run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+	run()
+	mem.watch_on = 0
+	got := [6]u64{cpu.state.r[3].d[0], cpu.state.r[4].d[0], cpu.state.r[5].d[0], cpu.state.r[6].d[0], cpu.state.r[7].d[0], u64(mem.rd32(ADDR))}
+	want := [6]u64{0x160aa, 0x4011, 0x5022, 0x6033, 0x7044, 0x5a5a}
+	if got != want {
+		failed += 1
+		fmt.eprintfln("FAIL slow cache: r3-r7 and the word %x, want %x", got, want)
 	}
 	return
 }

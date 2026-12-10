@@ -164,6 +164,9 @@ native_asm :: proc(arch: native.Arch) -> native.Asm {
 	// entries through the trampoline. Not Win64, whose callee-saved rsi,
 	// rdi and xmm6-15 the trampoline does not hold.
 	if arch == .X64_SysV {a.near_state = "cpu.state"}
+	// x86-64 SysV: each function keeps its most used GPRs, all 64 bits of
+	// them, in host registers (native_func, cache_choice).
+	a.wide = arch == .X64_SysV
 	// wasm32 calls the runtime by these; every EE Asm (a disc's, learned
 	// runs', mods') makes the same calls.
 	a.sigs = EE_SIGS[:]
@@ -242,9 +245,47 @@ put :: proc(a: ^native.Asm, n: u8, src: native.Reg, high := false) {
 // Guest register n = src sign-extended; loses src.
 @(private = "file")
 put_sx :: proc(a: ^native.Asm, n: u8, src: native.Reg) {
+	if a.wide {
+		native.sx64(a, src)
+		native.state_store64(a, R0 + GPR * u32(n), src)
+		return
+	}
 	put(a, n, src)
 	native.alu_imm(a, .Sar, src, 31)
 	put(a, n, src, high = true)
+}
+
+// Guest register n = src zero-extended; n is not zero. Changes src's high
+// word on a wide Asm.
+@(private = "file")
+put_zx :: proc(a: ^native.Asm, n: u8, src: native.Reg) {
+	if a.wide {
+		native.state_store_zx(a, R0 + GPR * u32(n), src)
+		return
+	}
+	put(a, n, src)
+	native.state_store_imm(a, R0 + GPR * u32(n) + 4, 0)
+}
+
+// Wide (native.Asm.wide): dst = guest register n's low doubleword.
+@(private = "file")
+get64 :: proc(a: ^native.Asm, dst: native.Reg, n: u8) {
+	if n == 0 {
+		native.mov_imm(a, dst, 0)
+	} else {
+		native.state_load64(a, dst, R0 + GPR * u32(n))
+	}
+}
+
+// Guest register n's low doubleword = v sign-extended; n is not zero.
+@(private = "file")
+put_imm :: proc(a: ^native.Asm, n: u8, v: i32) {
+	if a.wide {
+		native.state_store_imm64(a, R0 + GPR * u32(n), v)
+		return
+	}
+	native.state_store_imm(a, R0 + GPR * u32(n), u32(v))
+	native.state_store_imm(a, R0 + GPR * u32(n) + 4, u32(v >> 31))
 }
 
 // The low doublewords of LO and HI (unit 0) or the high ones (8) = their
@@ -261,6 +302,11 @@ sx_lohi :: proc(a: ^native.Asm, unit: u32) {
 // The 64-bit state field at dst = the one at src. Uses A.
 @(private = "file")
 copy64 :: proc(a: ^native.Asm, dst, src: u32) {
+	if a.wide {
+		native.state_load64(a, .A, src)
+		native.state_store64(a, dst, .A)
+		return
+	}
 	native.state_load(a, .A, src)
 	native.state_store(a, dst, .A)
 	native.state_load(a, .A, src + 4)
@@ -272,8 +318,7 @@ copy64 :: proc(a: ^native.Asm, dst, src: u32) {
 move :: proc(a: ^native.Asm, d, s: u8) {
 	if d == s {return}
 	if s == 0 {
-		native.state_store_imm(a, R0 + GPR * u32(d), 0)
-		native.state_store_imm(a, R0 + GPR * u32(d) + 4, 0)
+		put_imm(a, d, 0)
 		return
 	}
 	copy64(a, R0 + GPR * u32(d), R0 + GPR * u32(s))
@@ -289,6 +334,18 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	imm := u32(i.imm)
 	// rd = op(rs, rt) on each word
 	logic :: proc(a: ^native.Asm, op: native.Alu, d, s, t: u8, invert := false) {
+		if a.wide {
+			get64(a, .A, s)
+			if t == 0 {
+				native.mov_imm(a, .B, 0)
+				native.alu64(a, op, .A, .B)
+			} else {
+				native.state_alu64(a, op, .A, R0 + GPR * u32(t))
+			}
+			if invert {native.not64(a, .A)}
+			native.state_store64(a, R0 + GPR * u32(d), .A)
+			return
+		}
 		for high in ([2]bool{false, true}) {
 			get(a, .A, s, high)
 			get(a, .B, t, high)
@@ -329,8 +386,25 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	// d = s < (B, LD) as doublewords, signed or not
 	less64 :: proc(a: ^native.Asm, d, s: u8, signed: bool) {
 		less64_cond(a, s, signed)
-		put(a, d, .A)
-		native.state_store_imm(a, R0 + GPR * u32(d) + 4, 0)
+		put_zx(a, d, .A)
+	}
+	// Wide: d = s < (rt's register t, or v when t is zero) as doublewords,
+	// signed or not
+	less64_wide :: proc(a: ^native.Asm, d, s, t: u8, v: i32, signed: bool) {
+		get64(a, .B, s)
+		if t == 0 {
+			native.cond64_imm(a, .Lt if signed else .Ltu, .A, .B, v)
+		} else {
+			native.cond64(a, .Lt if signed else .Ltu, .A, .B, R0 + GPR * u32(t))
+		}
+		native.state_store64(a, R0 + GPR * u32(d), .A) // 0 or 1, from a cleared A
+	}
+	// Wide: d = s's low doubleword op v (an add of v sign-extended or a
+	// shift by v)
+	op64_imm :: proc(a: ^native.Asm, op: native.Alu, d, s: u8, v: i32) {
+		get64(a, .A, s)
+		native.alu64_imm(a, op, .A, v)
+		native.state_store64(a, R0 + GPR * u32(d), .A)
 	}
 	#partial switch i.op {
 	case .SLL, .SRL, .SRA:
@@ -357,8 +431,7 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put_sx(a, rt, .A)
 	case .LUI:
 		if rt == 0 {return true}
-		native.state_store_imm(a, R0 + GPR * u32(rt), imm << 16)
-		native.state_store_imm(a, R0 + GPR * u32(rt) + 4, u32(i32(imm << 16) >> 31))
+		put_imm(a, rt, i32(imm << 16))
 	case .AND:
 		if rd == 0 {return true}
 		logic(a, .And, rd, rs, rt)
@@ -381,10 +454,17 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rt == 0 {return true}
 		get(a, .A, rs)
 		native.alu_imm(a, .And, .A, imm)
-		put(a, rt, .A)
-		native.state_store_imm(a, R0 + GPR * u32(rt) + 4, 0)
+		put_zx(a, rt, .A)
 	case .ORI, .XORI:
 		if rt == 0 {return true}
+		if a.wide {
+			if imm == 0 {
+				move(a, rt, rs)
+			} else {
+				op64_imm(a, .Or if i.op == .ORI else .Xor, rt, rs, i32(imm))
+			}
+			return true
+		}
 		get(a, .A, rs)
 		if imm != 0 {native.alu_imm(a, .Or if i.op == .ORI else .Xor, .A, imm)}
 		put(a, rt, .A)
@@ -399,6 +479,10 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 			move(a, rd, rs)
 		} else if rs == 0 && !sub {
 			move(a, rd, rt)
+		} else if a.wide {
+			get64(a, .A, rs)
+			native.state_alu64(a, .Sub if sub else .Add, .A, R0 + GPR * u32(rt))
+			native.state_store64(a, R0 + GPR * u32(rd), .A)
 		} else {
 			get(a, .B, rt)
 			get(a, .LD, rt, high = true)
@@ -408,6 +492,8 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rt == 0 {return true}
 		if simm == 0 {
 			move(a, rt, rs)
+		} else if a.wide {
+			op64_imm(a, .Add, rt, rs, i32(simm))
 		} else {
 			native.mov_imm(a, .B, simm)
 			native.mov_imm(a, .LD, simm_hi)
@@ -415,11 +501,19 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		}
 	case .SLT, .SLTU:
 		if rd == 0 {return true}
+		if a.wide {
+			less64_wide(a, rd, rs, rt, 0, i.op == .SLT)
+			return true
+		}
 		get(a, .B, rt)
 		get(a, .LD, rt, high = true)
 		less64(a, rd, rs, i.op == .SLT)
 	case .SLTI, .SLTIU:
 		if rt == 0 {return true}
+		if a.wide {
+			less64_wide(a, rt, rs, 0, i32(simm), i.op == .SLTI)
+			return true
+		}
 		native.mov_imm(a, .B, simm)
 		native.mov_imm(a, .LD, simm_hi)
 		less64(a, rt, rs, i.op == .SLTI)
@@ -427,6 +521,10 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rd == 0 {return true}
 		if sa == 0 {
 			move(a, rd, rt)
+			return true
+		}
+		if a.wide {
+			op64_imm(a, .Shl if i.op == .DSLL else .Shr if i.op == .DSRL else .Sar, rd, rt, i32(sa))
 			return true
 		}
 		get(a, .A, rt)
@@ -450,12 +548,20 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put(a, rd, .B, high = true)
 	case .DSLL32:
 		if rd == 0 {return true}
+		if a.wide {
+			op64_imm(a, .Shl, rd, rt, i32(32 + sa))
+			return true
+		}
 		get(a, .A, rt)
 		if sa != 0 {native.alu_imm(a, .Shl, .A, sa)}
 		put(a, rd, .A, high = true)
 		native.state_store_imm(a, R0 + GPR * u32(rd), 0)
 	case .DSRL32, .DSRA32:
 		if rd == 0 {return true}
+		if a.wide {
+			op64_imm(a, .Shr if i.op == .DSRL32 else .Sar, rd, rt, i32(32 + sa))
+			return true
+		}
 		get(a, .A, rt, high = true)
 		native.mov(a, .B, .A)
 		if i.op == .DSRL32 {
@@ -519,10 +625,16 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	case .MOVZ, .MOVN:
 		if rd == 0 {return true}
 		skip := native.new_label(a)
-		get(a, .A, rt)
-		get(a, .B, rt, high = true)
-		native.alu(a, .Or, .A, .B)
-		native.br_zero(a, .A, skip, nonzero = i.op == .MOVZ)
+		if a.wide {
+			get64(a, .A, rt)
+			native.cond64_imm(a, .Ne, .B, .A, 0)
+			native.br_zero(a, .B, skip, nonzero = i.op == .MOVZ)
+		} else {
+			get(a, .A, rt)
+			get(a, .B, rt, high = true)
+			native.alu(a, .Or, .A, .B)
+			native.br_zero(a, .A, skip, nonzero = i.op == .MOVZ)
+		}
 		move(a, rd, rs)
 		native.bind(a, skip)
 	case .MFHI, .MFLO, .MFHI1, .MFLO1:
@@ -605,8 +717,7 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if i.op == .LB || i.op == .LH || i.op == .LW {
 			put_sx(a, rt, .A)
 		} else {
-			put(a, rt, .A)
-			native.state_store_imm(a, R0 + GPR * u32(rt) + 4, 0)
+			put_zx(a, rt, .A)
 		}
 	case .LWC1:
 		get(a, .A, rs)
@@ -1488,9 +1599,18 @@ branch_cond :: proc(a: ^native.Asm, i: Insn) {
 	case .BGTZ, .BGTZL:
 		cmp64(a, .Gt, rs, 0)
 	case .BLTZ, .BLTZL, .BLTZAL, .BLTZALL:
+		// Wide: the sign of the doubleword, compared in place.
+		if a.wide && rs != 0 {
+			cmp64(a, .Lt, rs, 0)
+			return
+		}
 		get(a, .T, rs, high = true)
 		native.set_cond_imm(a, .Lt, .T, 0)
 	case .BGEZ, .BGEZL, .BGEZAL, .BGEZALL:
+		if a.wide && rs != 0 {
+			cmp64(a, .Ge, rs, 0)
+			return
+		}
 		get(a, .T, rs, high = true)
 		native.set_cond_imm(a, .Ge, .T, 0)
 	case .BC1F, .BC1FL, .BC1T, .BC1TL:
@@ -1643,6 +1763,97 @@ jump_out :: proc(a: ^native.Asm, learned: bool) {
 	native.ret(a)
 }
 
+// The guest registers a wide Asm's function keeps in host ones
+// (native.set_cached): the CACHE_MAX the steps name most, but $zero and
+// any a 128-bit access reaches (LQ, SQ, QMFC2, QMTC2, MMI), which would go
+// through the state around each access, and any named no more often than
+// the function has sync points (cache_syncs), each of which stores or
+// loads every cached one. Counts, not costs: an operand in a loop counts
+// once.
+@(private = "file")
+Cache_Choice :: struct {
+	offs: [native.CACHE_MAX]u32,
+	n:    int,
+}
+
+@(private = "file")
+cache_choice :: proc(steps: []Step) -> (c: Cache_Choice) {
+	count: [32]int
+	vec: [32]bool
+	syncs := 1 // the entry's loads
+	for s in steps {
+		i := s.i
+		syncs += cache_syncs(s)
+		#partial switch s.kind {
+		case .Op:
+			major := i.w >> 26
+			if i.op == .LQ || i.op == .SQ || i.op == .QMFC2 || i.op == .QMTC2 {
+				vec[i.rt] = true
+				continue
+			}
+			if major == 0x1c { // MMI
+				vec[i.rs], vec[i.rt], vec[i.rd] = true, true, true
+				continue
+			}
+			count[i.rs] += 1
+			count[i.rt] += 1
+			if major == 0 {count[i.rd] += 1} // SPECIAL: rd is a register
+		case .Branch:
+			count[i.rs] += 1
+			count[i.rt] += 1
+		case .Link, .Jump_Reg:
+			if s.n < 32 {count[s.n] += 1}
+		}
+	}
+	// $zero is never picked; left counted, its count (every nop names it
+	// three times) would be the bar the others must pass.
+	count[0] = 0
+	regs: [native.CACHE_MAX]u32
+	for k in 0 ..< native.CACHE_MAX {
+		best := 0
+		for r in 1 ..< 32 {
+			if !vec[r] && count[r] > count[best] {best = r}
+		}
+		if best == 0 || count[best] <= syncs {break}
+		regs[c.n] = u32(best)
+		count[best] = 0
+		c.n += 1
+	}
+	slice.sort(regs[:c.n])
+	for r, k in regs[:c.n] {c.offs[k] = R0 + GPR * r}
+	return
+}
+
+// The sync points of step s, as native_func emits it on a wide Asm: the
+// calls (of guest functions and the host's), the exits and the due-events
+// checks, around each of which the cached registers go to the state and
+// back (native.cache_sync). The host calls are the ones op and inline_op
+// make for the operation itself; ps2.exec_op's fallback is not counted.
+@(private = "file")
+cache_syncs :: proc(s: Step) -> int {
+	#partial switch s.kind {
+	case .Call, .Call_Reg, .Return, .Goto_Reg, .Leave:
+		return 1
+	case .Goto:
+		return 1 if s.check else 0
+	case .Op:
+		i := s.i
+		#partial switch i.op {
+		case .SYSCALL, .BREAK, .EI, .VU0, .TGE, .TGEU, .TLT, .TLTU, .TEQ, .TNE, .TRAPI:
+			return 1
+		case .ADD_S, .SUB_S, .DIV_S, .ADDA_S, .SUBA_S, .RSQRT_S:
+			return 1 // fpu_calc's cpu.fpu_slow
+		case .MADD_S, .MSUB_S, .MADDA_S, .MSUBA_S:
+			return 1
+		case .CFC2:
+			return 1 if i.rd == 16 || i.rd == 29 else 0
+		case .CTC2:
+			return 1 if i.rd == 31 || i.rd != 0 && i.rd <= 16 else 0
+		}
+	}
+	return 0
+}
+
 // Machine code for f into a: its entry, then one for each of entries (the
 // interior ones the program takes the address of). Returns each entry's
 // pc and code offset, f's first, in context.temp_allocator. Counts the
@@ -1688,6 +1899,11 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 	}
 	slice.sort(pcs[:])
 	fs := make([dynamic]native.Blob_Func, 0, 1 + len(entries), context.temp_allocator)
+	if a.wide {
+		set := cache_choice(steps)
+		native.set_cached(a, set.offs[:set.n])
+	}
+	defer if a.wide {native.set_cached(a, nil)}
 	at := u32(native.func_begin(a, "cpu.state"))
 	append(&fs, native.Blob_Func{f.entry, at})
 	lookup := native.Label(-1)
@@ -1811,8 +2027,12 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 			branch_cond(a, s.i)
 			append(&ifs, -1)
 		case .Link:
-			native.state_store_imm(a, R0 + GPR * s.n, s.target)
-			native.state_store_imm(a, R0 + GPR * s.n + 4, 0)
+			if a.wide && s.target < 1 << 31 {
+				put_imm(a, u8(s.n), i32(s.target))
+			} else {
+				native.state_store_imm(a, R0 + GPR * s.n, s.target)
+				native.state_store_imm(a, R0 + GPR * s.n + 4, 0)
+			}
 		case .If_Taken:
 			skip := native.new_label(a)
 			native.br_zero(a, .T, skip)

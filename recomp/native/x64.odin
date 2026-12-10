@@ -7,8 +7,9 @@
 // address instead, which both ABIs keep across calls too. A, B and C are
 // eax, r10d and r11d: none is an argument register in either ABI, so moving
 // arguments never overwrites one. rcx and rdx are temporaries inside one
-// operation. The cached state fields live in esi, edi, r8d and r9d, which
-// only the cache moves touch: a call's arguments overwrite them after they
+// operation. The cached state fields live in esi, edi, r8d and r9d (on a
+// wide Asm, the EE's on System V, 64-bit fields whole in rsi, rdi, r8 and
+// r9), which only the cache moves touch: a call's arguments overwrite them after they
 // are written back. Windows keeps rsi and rdi across calls, so a function
 // with cached fields saves them.
 package native
@@ -285,6 +286,197 @@ x64_cache_imm :: proc(a: ^Asm, k: int, v: u32) {
 	mov_imm_raw(a, X64_CACHE[k], v)
 }
 
+// ---- wide (Asm.wide): each cached field is a 64-bit one, whole in its
+// register.
+
+// Every cached field to the state (store) or from it, in place: a call of
+// the set's stub (x64_cache_stubs) is shorter in many, but on gt4w costs
+// more cycles than its bytes save (card 99).
+x64_wide_sync :: proc(a: ^Asm, store: bool) {
+	for off, k in a.cached {x64_cache_sync64(a, k, off, store)}
+}
+
+x64_cache_sync64 :: proc(a: ^Asm, k: int, off: u32, store: bool) {
+	op_state(a, true, 0x89 if store else 0x8b, X64_CACHE[k], off)
+}
+
+// dst = the low (or, high, the high) word of cached field k.
+x64_wide_load :: proc(a: ^Asm, dst: Reg, k: int, high: bool) {
+	c, d := X64_CACHE[k], X64_REG[dst]
+	if !high {
+		op_rr(a, false, 0x89, c, d) // mov dst, ek
+		return
+	}
+	op_rr(a, true, 0x89, c, d) // mov rdst, rk
+	op_rr(a, true, 0xc1, 5, d) // shr rdst, 32
+	emit8(a, 32)
+}
+
+// Cached field k's low (or, high, high) word = the value in ecx; the other
+// word stays.
+@(private = "file")
+wide_store_rcx :: proc(a: ^Asm, k: int, high: bool) {
+	c := X64_CACHE[k]
+	if high {
+		op_rr(a, false, 0x89, c, c) // mov ek, ek: clears the high word
+		op_rr(a, true, 0xc1, 4, RCX) // shl rcx, 32
+		emit8(a, 32)
+	} else {
+		op_rr(a, true, 0xc1, 5, c) // shr rk, 32
+		emit8(a, 32)
+		op_rr(a, true, 0xc1, 4, c) // shl rk, 32
+		emit8(a, 32)
+	}
+	op_rr(a, true, 0x09, RCX, c) // or rk, rcx
+}
+
+// The low (or, high, high) word of cached field k = src, through rcx.
+x64_wide_store :: proc(a: ^Asm, k: int, src: Reg, high: bool) {
+	op_rr(a, false, 0x89, X64_REG[src], RCX) // mov ecx, src
+	wide_store_rcx(a, k, high)
+}
+
+x64_wide_store_imm :: proc(a: ^Asm, k: int, v: u32, high: bool) {
+	if v == 0 {
+		c := X64_CACHE[k]
+		if high {
+			op_rr(a, false, 0x89, c, c)
+		} else {
+			op_rr(a, true, 0xc1, 5, c)
+			emit8(a, 32)
+			op_rr(a, true, 0xc1, 4, c)
+			emit8(a, 32)
+		}
+		return
+	}
+	mov_imm_raw(a, RCX, v)
+	wide_store_rcx(a, k, high)
+}
+
+// op (0x8b mov r, field; 0x89 mov field, r; or an alu r, field form) on r
+// and the 64-bit state field at off, cached or not.
+x64_field64 :: proc(a: ^Asm, op: u32, r: Reg, off: u32) {
+	k, high := cache_find(a, off)
+	assert(!high, "native: 64-bit field at a cached one's high word")
+	if k < 0 {
+		op_state(a, true, op, X64_REG[r], off)
+	} else if op == 0x89 {
+		op_rr(a, true, 0x89, X64_REG[r], X64_CACHE[k]) // mov rk, r
+	} else {
+		op_rr(a, true, op, X64_REG[r], X64_CACHE[k]) // r op= rk
+	}
+}
+
+// The 64-bit state field at off = v sign-extended.
+x64_field_imm64 :: proc(a: ^Asm, off: u32, v: i32) {
+	k, high := cache_find(a, off)
+	assert(!high, "native: 64-bit field at a cached one's high word")
+	if k < 0 {
+		op_state(a, true, 0xc7, 0, off) // mov qword [rbx + off], imm32
+		emit32(a, u32(v))
+		return
+	}
+	c := X64_CACHE[k]
+	if v >= 0 {
+		mov_imm_raw(a, c, u32(v)) // zero-extends
+	} else {
+		op_rr(a, true, 0xc7, 0, c) // mov rk, imm32
+		emit32(a, u32(v))
+	}
+}
+
+// The reg, r/m form of a 64-bit alu op (ALU_OP's are r/m, reg).
+x64_alu64_op :: proc(op: Alu) -> u32 {
+	assert(op <= .Xor, "native: 64-bit alu op")
+	return ALU_OP[op] + 2
+}
+
+x64_alu64 :: proc(a: ^Asm, op: Alu, dst, src: Reg) {
+	assert(op <= .Xor, "native: 64-bit alu op")
+	op_rr(a, true, ALU_OP[op], X64_REG[src], X64_REG[dst])
+}
+
+x64_alu64_imm :: proc(a: ^Asm, op: Alu, dst: Reg, v: i32) {
+	d := X64_REG[dst]
+	if op >= .Shl {
+		assert(v >= 0 && v < 64, "native: 64-bit shift count")
+		op_rr(a, true, 0xc1, ALU_DIGIT[op], d)
+		emit8(a, u8(v))
+	} else if v >= -128 && v < 128 {
+		op_rr(a, true, 0x83, ALU_DIGIT[op], d)
+		emit8(a, u8(i8(v)))
+	} else {
+		op_rr(a, true, 0x81, ALU_DIGIT[op], d)
+		emit32(a, u32(v))
+	}
+}
+
+x64_not64 :: proc(a: ^Asm, r: Reg) {
+	op_rr(a, true, 0xf7, 2, X64_REG[r])
+}
+
+// movsxd r, r32
+x64_sx64 :: proc(a: ^Asm, r: Reg) {
+	op_rr(a, true, 0x63, X64_REG[r], X64_REG[r])
+}
+
+// mov r32, r32: clears the high word.
+x64_zx64 :: proc(a: ^Asm, r: Reg) {
+	op_rr(a, false, 0x89, X64_REG[r], X64_REG[r])
+}
+
+// dst = 1 when x c (imm: v; else the 64-bit field at off), else 0. dst is
+// cleared before the compare, since xor sets the flags.
+x64_cond64 :: proc(a: ^Asm, c: Cond, dst, x: Reg, off: u32, v: i32, imm: bool) {
+	d, r := X64_REG[dst], X64_REG[x]
+	op_rr(a, false, 0x31, d, d) // xor dst, dst
+	if imm {
+		if v == 0 {
+			op_rr(a, true, 0x85, r, r) // test rx, rx: the flags of cmp rx, 0
+		} else if v >= -128 && v < 128 {
+			op_rr(a, true, 0x83, 7, r) // cmp rx, imm8
+			emit8(a, u8(i8(v)))
+		} else {
+			op_rr(a, true, 0x81, 7, r) // cmp rx, imm32
+			emit32(a, u32(v))
+		}
+	} else {
+		x64_field64(a, 0x3b, x, off) // cmp rx, field
+	}
+	op_rr(a, false, 0x0f90 | u32(CC[c]), 0, d) // setcc dst8
+}
+
+// In a shared slow routine whose entries push a set (Asm.slow_set): the
+// call of the stub of the set in the word the entry pushed, [rsp], which
+// stores the caller's cached fields (store) or loads them. Uses rcx and rdx.
+x64_slow_set_call :: proc(a: ^Asm, store: bool) {
+	emit8(a, 0x8b, 0x0c, 0x24) // mov ecx, [rsp]
+	emit8(a, 0xc1, 0xe9, SET_SHIFT) // shr ecx, SET_SHIFT: the set
+	emit8(a, 0xc1, 0xe1, 5) // shl ecx, 5: 32 bytes a stub
+	emit8(a, 0x48, 0x8d, 0x15) // lea rdx, [rip + stubs]
+	append(&a.jumps, Fixup{at = len(a.code), target = int(a.set_store if store else a.set_load), kind = .Rel32})
+	emit32(a, 0)
+	emit8(a, 0x48, 0x01, 0xd1) // add rcx, rdx
+	emit8(a, 0xff, 0xd1) // call rcx
+	a.dx = 0
+}
+
+// The stubs of Asm.sets: the stores, one per 32 bytes from set_store, then
+// the loads from set_load. Set 0's are a bare ret.
+x64_cache_stubs :: proc(a: ^Asm) {
+	#assert(4 * 7 + 1 <= 32)
+	for store in ([2]bool{true, false}) {
+		bind(a, a.set_store if store else a.set_load)
+		for s in a.sets {
+			at := len(a.code)
+			a.rbx_bias = s.bias
+			for k in 0 ..< s.n {x64_cache_sync64(a, k, s.offs[k], store)}
+			emit8(a, 0xc3)
+			for len(a.code) < at + 32 {emit8(a, 0xcc)}
+		}
+	}
+}
+
 x64_state_load :: proc(a: ^Asm, dst: Reg, off: u32) {
 	op_state(a, false, 0x8b, X64_REG[dst], off)
 }
@@ -297,7 +489,18 @@ x64_state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 x64_state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero: bool) {
 	d := X64_REG[dst]
 	op_rr(a, false, 0x31, d, d) // xor dst, dst
-	if zero {
+	// A wide Asm's cached fields compare in their registers.
+	kx, ky := cache_index(a, x), -1 if zero else cache_index(a, y)
+	if a.wide && zero && kx >= 0 {
+		op_rr(a, true, 0x85, X64_CACHE[kx], X64_CACHE[kx]) // test rkx, rkx
+	} else if a.wide && kx >= 0 && ky >= 0 {
+		op_rr(a, true, 0x39, X64_CACHE[ky], X64_CACHE[kx]) // cmp rkx, rky
+	} else if a.wide && kx >= 0 {
+		op_state(a, true, 0x3b, X64_CACHE[kx], y) // cmp rkx, [rbx + y]
+	} else if a.wide && ky >= 0 {
+		op_state(a, true, 0x8b, RCX, x) // mov rcx, [rbx + x]
+		op_rr(a, true, 0x39, X64_CACHE[ky], RCX) // cmp rcx, rky
+	} else if zero {
 		op_state(a, true, 0x83, 7, x) // cmp qword [rbx + x], 0
 		emit8(a, 0)
 	} else {
@@ -1268,6 +1471,7 @@ x64_push_imm :: proc(a: ^Asm, v: u32) {
 // top of the stack, through rcx.
 x64_stack_charge :: proc(a: ^Asm, off: u32, sub: bool) {
 	emit8(a, 0x8b, 0x0c, 0x24) // mov ecx, [rsp]
+	if a.slow_set {op_imm(a, 4, RCX, 1 << SET_SHIFT - 1)} // and ecx: the set's bits go
 	op_state(a, true, 0x29 if sub else 0x01, RCX, off) // sub/add [rbx + off], rcx
 }
 

@@ -40,7 +40,8 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // their calls between them take; a host entry is a call of one shared
 // trampoline.
 // 10: x86-64 label jumps in rel8 reach are short (x64_relax).
-BLOB_VERSION :: 10
+// 11: x86-64 SysV EE functions keep up to four GPRs in host registers.
+BLOB_VERSION :: 11
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {

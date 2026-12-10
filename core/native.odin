@@ -104,7 +104,8 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // 9: x86-64 SysV EE functions have a near entry their calls between them
 // take; a host entry is a call of one shared trampoline.
 // 10: x86-64 label jumps in rel8 reach are short.
-NATIVE_VERSION :: 10
+// 11: x86-64 SysV EE functions keep up to four GPRs in host registers.
+NATIVE_VERSION :: 11
 // Bytes of the header: magic, version, arch, then the counts and sizes.
 NATIVE_HEADER :: 48
 

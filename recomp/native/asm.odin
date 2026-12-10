@@ -232,9 +232,23 @@ Asm :: struct {
 	// (Slow_Entry), one per routine and charge, and their labels by the
 	// routine's index in slow and the charge.
 	slow_entry: [dynamic]Slow_Entry,
-	entry_index: map[[2]u32]Label,
+	entry_index: map[[3]u32]Label,
 	slow_pop:  bool, // x86-64: the routine being emitted has a charge on the stack
 	cached:    []u32, // state field offsets, at most CACHE_MAX
+	// x86-64 SysV (wide, the EE's): each cached field is a 64-bit one with
+	// its low word at the offset, held whole in its register, and the
+	// fields are per function (set_cached, into set_buf). A function's set
+	// of them is sets[set_cur] (0: none). cache_sync moves them in place; a
+	// shared slow routine finds the set its entry pushed (Slow_Entry) in the
+	// stub arrays at set_store and set_load, one stub per 32 bytes.
+	wide:      bool,
+	set_buf:   [CACHE_MAX]u32,
+	sets:      [dynamic]Cache_Set,
+	set_index: map[[CACHE_MAX + 2]u32]int,
+	set_cur:   int,
+	set_store: Label,
+	set_load:  Label,
+	slow_set:  bool, // x86-64: the routine being emitted has an entry with a set
 	cached64:  u32, // wasm32: a 64-bit state field's offset, NO_CACHE64 none
 	state:     string, // import: the state of the function being emitted
 	// import: one whose address the function being emitted keeps in a
@@ -387,7 +401,25 @@ Slow :: struct {
 Slow_Entry :: struct {
 	body:   int,
 	charge: u32,
+	set:    int, // Asm.set_cur of the functions that call it: pushed above the charge's bits
 	at:     Label,
+}
+
+// The charge's bits in what a Slow_Entry pushes; the set is above them.
+@(private)
+SET_SHIFT :: 17
+
+// The most sets (Asm.sets, set 0 among them) a Slow_Entry's push can name:
+// a function begun past them caches nothing (cache_set).
+SETS_MAX :: 1 << (31 - SET_SHIFT)
+
+// x86-64 SysV wide: a function's cached 64-bit fields (Asm.sets), the n
+// first offs, as the functions of rbx bias bias name them.
+@(private)
+Cache_Set :: struct {
+	offs: [CACHE_MAX]u32,
+	n:    int,
+	bias: u32,
 }
 
 // Guest RAM that load and store reach in place, without calling the bus
@@ -472,18 +504,82 @@ in_cached64 :: proc(a: ^Asm, off: u32) -> bool {
 	return a.cached64 != NO_CACHE64 && (off == a.cached64 || off == a.cached64 + 4)
 }
 
-// Index of the cached field at state offset off, or -1.
+// Index of the cached field at state offset off, or -1: on a wide Asm, of
+// the 64-bit one off is the low (or, high, the high) word of.
+@(private)
+cache_find :: proc(a: ^Asm, off: u32) -> (k: int, high: bool) {
+	for c, i in a.cached {
+		if c == off {return i, false}
+		if a.wide && c + 4 == off {return i, true}
+	}
+	return -1, false
+}
+
 @(private)
 cache_index :: proc(a: ^Asm, off: u32) -> int {
-	for c, k in a.cached {
-		if c == off {return k}
+	k, _ := cache_find(a, off)
+	return k
+}
+
+// x86-64 SysV wide (Asm.wide): the 64-bit state fields at offs (at most
+// CACHE_MAX, each a multiple of 8, sorted) are the cached ones of the
+// functions begun from here until the next call; nil: none. A function's
+// slow routines are emitted at finish, so the last function's call is nil.
+set_cached :: proc(a: ^Asm, offs: []u32) {
+	assert(a.wide && len(offs) <= CACHE_MAX, "native: set_cached")
+	for off, k in offs {
+		assert(off % 8 == 0 && (k == 0 || offs[k - 1] < off), "native: cached field offsets")
 	}
-	return -1
+	n := copy(a.set_buf[:], offs)
+	a.cached = a.set_buf[:n] if n > 0 else nil
+	a.set_cur = 0
+}
+
+// The index in Asm.sets of the cached fields with the rbx bias, added on
+// first use: set 0 is none, so a slow routine's entries pass 0 for none.
+@(private = "file")
+cache_set :: proc(a: ^Asm) -> int {
+	if len(a.cached) == 0 {return 0}
+	if len(a.sets) == 0 {
+		a.set_store, a.set_load = new_label(a), new_label(a)
+		append(&a.sets, Cache_Set{})
+	}
+	s := Cache_Set{n = len(a.cached), bias = a.rbx_bias}
+	copy(s.offs[:], a.cached)
+	key: [CACHE_MAX + 2]u32
+	copy(key[:], s.offs[:])
+	key[CACHE_MAX], key[CACHE_MAX + 1] = u32(s.n), s.bias
+	if k, ok := a.set_index[key]; ok {return k}
+	if len(a.sets) >= SETS_MAX {
+		// A slow entry's push has no bits for another set: this function
+		// caches nothing, as one with no field worth a register.
+		a.cached = nil
+		return 0
+	}
+	append(&a.sets, s)
+	k := len(a.sets) - 1
+	a.set_index[key] = k
+	return k
+}
+
+// Wide: the cached fields overlapping the size bytes at state offset off go
+// to the state (store), for an access of those bytes in place, or come
+// back from it, after one that wrote them.
+@(private = "file")
+cache_spill :: proc(a: ^Asm, off, size: u32, store: bool) {
+	if !a.wide {return}
+	for c, k in a.cached {
+		if c + 8 > off && c < off + size {x64_cache_sync64(a, k, c, store)}
+	}
 }
 
 // Write every cached field back to the state, or read them all in.
 @(private)
 cache_sync :: proc(a: ^Asm, store: bool) {
+	if a.wide {
+		if len(a.cached) > 0 {x64_wide_sync(a, store)}
+		return
+	}
 	for off, k in a.cached {
 		switch a.arch {
 		case .X64_SysV, .X64_Win:
@@ -596,6 +692,7 @@ func_begin :: proc(a: ^Asm, state: string, round_zero := false, consts: []u32 = 
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		x64_state := x64_state_slot(a, state)
+		if a.wide {a.set_cur = cache_set(a)}
 		if a.near_fn {
 			a.near_at = x64_near_entry(a)
 		} else {
@@ -760,7 +857,11 @@ ret :: proc(a: ^Asm) {
 
 // dst = 32-bit field at offset `off` of the guest state.
 state_load :: proc(a: ^Asm, dst: Reg, off: u32) {
-	k := cache_index(a, off)
+	k, high := cache_find(a, off)
+	if a.wide && k >= 0 {
+		x64_wide_load(a, dst, k, high)
+		return
+	}
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		if k >= 0 {x64_cache_mov(a, dst, k, false)} else {x64_state_load(a, dst, off)}
@@ -777,7 +878,11 @@ state_load :: proc(a: ^Asm, dst: Reg, off: u32) {
 
 state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 	assert(!in_cached64(a, off), "native: 32-bit store into the cached 64-bit field")
-	k := cache_index(a, off)
+	k, high := cache_find(a, off)
+	if a.wide && k >= 0 {
+		x64_wide_store(a, k, src, high)
+		return
+	}
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		if k >= 0 {x64_cache_mov(a, src, k, true)} else {x64_state_store(a, off, src)}
@@ -789,12 +894,13 @@ state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 }
 
 // dst = 1 when the 64-bit state field at x, signed, is c the one at y (or
-// 0, with zero), else 0. Neither field may be cached. Changes no other Reg.
+// 0, with zero), else 0. Neither field may be cached but on a wide Asm, whose
+// cached fields are 64-bit ones. Changes no other Reg.
 state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero := false) {
 	uncached :: proc(a: ^Asm, off: u32) -> bool {
 		return cache_index(a, off) < 0 && cache_index(a, off + 4) < 0 && !in_cached64(a, off) && !in_cached64(a, off + 4)
 	}
-	assert(uncached(a, x) && (zero || uncached(a, y)), "native: 64-bit compare of a cached field")
+	assert(a.wide || (uncached(a, x) && (zero || uncached(a, y))), "native: 64-bit compare of a cached field")
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		x64_state64_cond(a, c, dst, x, y, zero)
@@ -808,7 +914,11 @@ state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero := false) {
 // The 32-bit state field at off = v. May change C.
 state_store_imm :: proc(a: ^Asm, off: u32, v: u32) {
 	assert(!in_cached64(a, off), "native: 32-bit store into the cached 64-bit field")
-	k := cache_index(a, off)
+	k, high := cache_find(a, off)
+	if a.wide && k >= 0 {
+		x64_wide_store_imm(a, k, v, high)
+		return
+	}
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		if k >= 0 {x64_cache_imm(a, k, v)} else {x64_state_store_imm(a, off, v)}
@@ -841,6 +951,82 @@ state_add64 :: proc(a: ^Asm, off: u32, v: u32, sub := false) {
 	case .Wasm32:
 		wasm_state_add64(a, off, v, sub)
 	}
+}
+
+// ---------------------------------------------------------------- 64-bit
+//
+// A wide Asm's (x86-64 SysV, Asm.wide) operations on whole 64-bit state
+// fields, cached (set_cached) or not, and on 64-bit Regs. Outside these a
+// Reg's high word is undefined: the 32-bit operations take its low word, and
+// state_store_zx and sx64 make 64 bits of one.
+
+// dst = the 64-bit state field at off.
+state_load64 :: proc(a: ^Asm, dst: Reg, off: u32) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_field64(a, 0x8b, dst, off)
+}
+
+// The 64-bit state field at off = src.
+state_store64 :: proc(a: ^Asm, off: u32, src: Reg) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_field64(a, 0x89, src, off)
+}
+
+// The 64-bit state field at off = the low word of src zero-extended.
+// Changes src's high word.
+state_store_zx :: proc(a: ^Asm, off: u32, src: Reg) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_zx64(a, src)
+	x64_field64(a, 0x89, src, off)
+}
+
+// The 64-bit state field at off = v sign-extended.
+state_store_imm64 :: proc(a: ^Asm, off: u32, v: i32) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_field_imm64(a, off, v)
+}
+
+// dst = dst op the 64-bit state field at off: Add, Sub, And, Or or Xor.
+state_alu64 :: proc(a: ^Asm, op: Alu, dst: Reg, off: u32) {
+	assert(a.wide && op <= .Xor, "native: 64-bit state alu")
+	x64_field64(a, x64_alu64_op(op), dst, off)
+}
+
+// dst = dst op src as 64 bits: Add, Sub, And, Or or Xor.
+alu64 :: proc(a: ^Asm, op: Alu, dst, src: Reg) {
+	assert(a.wide && op <= .Xor, "native: 64-bit alu")
+	x64_alu64(a, op, dst, src)
+}
+
+// dst = dst op v as 64 bits, v sign-extended (Add, Sub, And, Or or Xor), or
+// dst shifted by v, under 64 (Shl, Shr or Sar).
+alu64_imm :: proc(a: ^Asm, op: Alu, dst: Reg, v: i32) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_alu64_imm(a, op, dst, v)
+}
+
+// r = ~r as 64 bits.
+not64 :: proc(a: ^Asm, r: Reg) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_not64(a, r)
+}
+
+// r = its low word sign-extended.
+sx64 :: proc(a: ^Asm, r: Reg) {
+	assert(a.wide, "native: 64-bit operation off a wide Asm")
+	x64_sx64(a, r)
+}
+
+// dst = 1 when x c the 64-bit state field at off, else 0; dst is not x.
+cond64 :: proc(a: ^Asm, c: Cond, dst, x: Reg, off: u32) {
+	assert(a.wide && dst != x, "native: cond64")
+	x64_cond64(a, c, dst, x, off, 0, false)
+}
+
+// dst = 1 when x c v sign-extended, as 64 bits, else 0; dst is not x.
+cond64_imm :: proc(a: ^Asm, c: Cond, dst, x: Reg, v: i32) {
+	assert(a.wide && dst != x, "native: cond64")
+	x64_cond64(a, c, dst, x, 0, v, true)
 }
 
 // call, for the runtime call of a guest access: with v, the counter at
@@ -947,7 +1133,10 @@ set_cond_imm :: proc(a: ^Asm, c: Cond, dst: Reg, v: u32) {
 vec_load :: proc(a: ^Asm, dst: Vreg, off: u32, base := "") {
 	base := base
 	if base == a.state {base = ""}
-	if base == "" {vec_check(a, off)}
+	if base == "" {
+		vec_check(a, off)
+		cache_spill(a, off, 16, true)
+	}
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		x64_vec_ldst(a, dst, off, false, base)
@@ -970,11 +1159,15 @@ vec_store :: proc(a: ^Asm, off: u32, src: Vreg, base := "") {
 	case .Wasm32:
 		wasm_vec_ldst(a, src, off, true, base)
 	}
+	if base == "" {cache_spill(a, off, 16, false)}
 }
 
+// A wide Asm's cached 64-bit fields a vector access may touch: cache_spill
+// writes them back for it and reads them in after.
 @(private = "file")
 vec_check :: proc(a: ^Asm, off: u32) {
 	assert(off % 16 == 0, "native: vector state offset")
+	if a.wide {return}
 	for k in u32(0) ..< 4 {
 		assert(cache_index(a, off + 4 * k) < 0 && !in_cached64(a, off + 4 * k), "native: vector of a cached field")
 	}
@@ -1232,6 +1425,8 @@ vec_funnel8 :: proc(a: ^Asm, dst, lo, hi: u32, buf: string) {
 	vec_check(a, dst)
 	vec_check(a, lo)
 	vec_check(a, hi)
+	cache_spill(a, lo, 16, true)
+	cache_spill(a, hi, 16, true)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		x64_vec_funnel8(a, dst, lo, hi, imp(a, buf))
@@ -1240,6 +1435,7 @@ vec_funnel8 :: proc(a: ^Asm, dst, lo, hi: u32, buf: string) {
 	case .Wasm32:
 		wasm_vec_funnel8(a, dst, lo, hi, imp(a, buf))
 	}
+	cache_spill(a, dst, 16, false)
 }
 
 // v = the 16 bytes at byte A, zero-extended, from the address in import
@@ -1523,6 +1719,7 @@ load_state :: proc(a: ^Asm, w: Width, off, n: u32, slow: string, base := "") {
 		panic("native: wasm32")
 	}
 	bind(a, done)
+	if base == "" {cache_spill(a, off, w == .B64 ? 8 : 16, false)}
 	cold_check(a)
 	append(&a.cold, Cold{far = far, done = done, slow = slow_path(a, s)})
 }
@@ -1565,6 +1762,7 @@ store_state :: proc(a: ^Asm, w: Width, off, n: u32, slow: string, zero := false,
 		wasm_slow_call(a, s)
 		return
 	}
+	if base == "" && !zero {cache_spill(a, off, w == .B64 ? 8 : 16, true)}
 	call_label(a, slow_path(a, s))
 }
 
@@ -1588,7 +1786,9 @@ unaligned :: proc(a: ^Asm, op: Unal, off, n: u32, slow: string) {
 		wasm_slow_call(a, s)
 		return
 	}
+	cache_spill(a, off, 8, true)
 	call_label(a, slow_path(a, s))
+	if !store {cache_spill(a, off, 8, false)}
 }
 
 // No RAM access in a function with a pinned import, which holds the RAM
@@ -1607,6 +1807,8 @@ wide_check :: proc(a: ^Asm, w: Width, off: u32, base: string) {
 		assert(w == .B128 && off < 16 << 12, "native: wide field off a base")
 		return
 	}
+	// A wide Asm's cached fields go to the state around it (cache_spill).
+	if a.wide {return}
 	for k := u32(0); k < size; k += 4 {
 		assert(cache_index(a, off + k) < 0, "native: wide access to a cached field")
 	}
@@ -1668,11 +1870,11 @@ slow_path :: proc(a: ^Asm, s: Slow) -> Label {
 		body = len(a.slow) - 1
 	}
 	if !x64 {return a.slow[body].at}
-	ek := [2]u32{u32(body), s.charge}
+	ek := [3]u32{u32(body), s.charge, u32(a.set_cur)}
 	if at, ok := a.entry_index[ek]; ok {return at}
 	at := new_label(a)
 	a.entry_index[ek] = at
-	append(&a.slow_entry, Slow_Entry{body = body, charge = s.charge, at = at})
+	append(&a.slow_entry, Slow_Entry{body = body, charge = s.charge, set = a.set_cur, at = at})
 	return at
 }
 
@@ -1680,9 +1882,11 @@ slow_path :: proc(a: ^Asm, s: Slow) -> Label {
 @(private = "file")
 emit_slow_entries :: proc(a: ^Asm, body: int) {
 	s := a.slow[body]
-	a.slow_pop = false
+	a.slow_pop, a.slow_set = false, false
 	for e in a.slow_entry {
-		if e.body == body && e.charge != 0 {a.slow_pop = true}
+		if e.body != body {continue}
+		if e.charge != 0 || e.set != 0 {a.slow_pop = true}
+		if e.set != 0 {a.slow_set = true}
 	}
 	align_code(a)
 	if !a.slow_pop {
@@ -1699,11 +1903,12 @@ emit_slow_entries :: proc(a: ^Asm, body: int) {
 	for e, i in a.slow_entry {
 		if e.body != body {continue}
 		bind(a, e.at)
-		x64_push_imm(a, e.charge)
+		assert(e.charge < 1 << SET_SHIFT, "native: slow charge over the set's bits")
+		x64_push_imm(a, e.charge | u32(e.set) << SET_SHIFT)
 		if i != last {jmp(a, s.at)}
 	}
 	emit_slow(a, s, aligned = false)
-	a.slow_pop = false
+	a.slow_pop, a.slow_set = false, false
 }
 
 // A shared slow routine: a host call into it left the stack 8 off
@@ -1788,6 +1993,9 @@ emit_slow :: proc(a: ^Asm, s: Slow, aligned := true) {
 	bind(a, guarded)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
+		// The caller's cached fields go to the state for the runtime and
+		// come back after it (x64_slow_set_call).
+		if a.slow_set {x64_slow_set_call(a, true)}
 		if a.slow_pop {x64_stack_charge(a, a.charge_at, false)}
 		x64_slow_frame(a, true)
 	case .Arm64:
@@ -1806,6 +2014,7 @@ emit_slow :: proc(a: ^Asm, s: Slow, aligned := true) {
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		x64_slow_frame(a, false)
+		if a.slow_set {x64_slow_set_call(a, false)}
 		if a.slow_pop {x64_stack_charge(a, a.charge_at, true)}
 		x64_return(a)
 	case .Arm64:
@@ -1932,6 +2141,7 @@ finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 			emit_slow_entries(a, i)
 		}
 	}
+	if len(a.sets) > 0 {x64_cache_stubs(a)}
 	if a.arch != .Arm64 {x64_relax(a)}
 	for len(a.code) % 16 != 0 {
 		emit8(a, 0)
