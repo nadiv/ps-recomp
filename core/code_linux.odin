@@ -3,14 +3,16 @@ package core
 
 import "core:sys/linux"
 
-// `code` copied into new memory that can run and not be written. On arm64
+// `code` copied into new memory that can run and not be written, with
+// slots written at slots_at as code_slots does. On arm64
 // the kernel makes the instruction cache coherent when the page becomes
 // executable.
-map_code :: proc(code: []u8) -> rawptr {
+map_code :: proc(code: []u8, slots: []u64 = nil, slots_at := 0) -> rawptr {
 	n := uint(code_size(len(code)))
 	page, err := linux.mmap(0, n, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
 	ensure(err == .NONE, "code memory")
 	copy(([^]u8)(page)[:len(code)], code)
+	code_slots(([^]u8)(page)[:len(code)], slots, slots_at)
 	ensure(linux.mprotect(page, n, {.READ, .EXEC}) == .NONE, "code memory")
 	return page
 }

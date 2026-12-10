@@ -118,6 +118,16 @@ code_size :: proc(n: int) -> int {
 	return (n + 0xffff) &~ 0xffff
 }
 
+// Each of slots, 8 bytes little-endian, into text from at on: a blob's
+// import slots, written while map_code's pages are still writable.
+@(private)
+code_slots :: proc(text: []u8, slots: []u64, at: int) {
+	for v, k in slots {
+		p := text[at + 8 * k:][:8]
+		for b in 0 ..< 8 {p[b] = u8(v >> (8 * uint(b)))}
+	}
+}
+
 // The blob's header words and import slot names (temp allocated, into
 // blob), and the offset past them; err when it is no blob of this version
 // and arch.
@@ -284,17 +294,16 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 		}
 		return code, ""
 	}
-	text := make([]u8, size)
-	defer delete(text)
-	copy(text, blob[at:])
+	slot_vals := make([]u64, n_imports, context.temp_allocator)
 	for name, k in slots {
 		v, ok := imports[name]
 		if !ok {return code, fmt.tprintf("the runtime has no %s", name)}
-		p := text[int(imports_at) + 8 * k:]
-		for b in 0 ..< 8 {p[b] = u8(v >> (8 * uint(b)))}
+		slot_vals[k] = v
 	}
-	code.base = uintptr(map_code(text))
-	code.size = len(text)
+	// Straight from the blob into the code's own pages: a copy of tens of
+	// MB on the heap stayed resident after its free.
+	code.base = uintptr(map_code(blob[at:][:size], slot_vals, int(imports_at)))
+	code.size = int(size)
 	when ODIN_OS == .Linux {
 		if env("PERF_MAP") == "1" {perf_map(code, int(imports_at))}
 	}
