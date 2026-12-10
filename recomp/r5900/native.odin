@@ -38,6 +38,12 @@ FCR31 :: 680
 COP0 :: 684 // cop0[0], 4 bytes each
 @(private = "file")
 CYCLES :: 816
+// x86-64 addresses the state through rbx = cpu.state + this bias (in the
+// slot name, decimal): fields 0x18 to 0x117, r[2] (v0) to r[17] (s1), are
+// in a one-byte displacement's reach, where a census of the NT blob's state
+// accesses found the most (native.state_bias).
+@(private = "file")
+STATE_SLOT :: "cpu.state+152"
 
 // The runtime procedures native code calls, as wasm32 calls them: the
 // count of their i32 arguments and whether they return one. ps2's
@@ -149,6 +155,7 @@ native_ram :: proc() -> native.Ram {
 // count kept in a local (native.make_asm's cached64).
 native_asm :: proc(arch: native.Arch) -> native.Asm {
 	a := native.make_asm(arch, native_ram(), cached64 = CYCLES)
+	native.state_bias(&a, STATE_SLOT)
 	// wasm32 calls the runtime by these; every EE Asm (a disc's, learned
 	// runs', mods') makes the same calls.
 	a.sigs = EE_SIGS[:]

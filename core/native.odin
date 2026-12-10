@@ -9,6 +9,7 @@ import "core:fmt"
 @(require) import "core:mem/virtual" // unused on wasi
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 
 // The blob file at path, in pages of its own that blob_free gives back to
@@ -195,6 +196,18 @@ Native_Warm :: enum u32 {
 	After, // the native blob: its functions first run through the run
 }
 
+// A slot named "<import>+<bias>", the bias in decimal: the import's value
+// plus the bias (recomp/native state_bias, an x86-64 state base).
+@(private = "file")
+biased_import :: proc(imports: map[string]u64, name: string) -> (u64, bool) {
+	i := strings.last_index_byte(name, '+')
+	if i <= 0 {return 0, false}
+	v, ok := imports[name[:i]]
+	bias, bok := strconv.parse_uint(name[i + 1:], 10)
+	if !ok || !bok {return 0, false}
+	return v + u64(bias), true
+}
+
 // Map the blob's code; `imports` gives each slot's value (an address or a
 // constant). The tables are allocated with context.allocator. warm: see
 // Native_Warm; the blob's code is the same either way.
@@ -297,6 +310,7 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 	slot_vals := make([]u64, n_imports, context.temp_allocator)
 	for name, k in slots {
 		v, ok := imports[name]
+		if !ok {v, ok = biased_import(imports, name)}
 		if !ok {return code, fmt.tprintf("the runtime has no %s", name)}
 		slot_vals[k] = v
 	}

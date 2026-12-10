@@ -1,10 +1,10 @@
 // x86-64 encoding of the operations in asm.odin, for System V and Windows.
 //
-// rbx holds the guest state address and r12 the context pointer; T and LD
-// live in r13d and r14d, which both ABIs keep across calls. With guest RAM,
-// r15 holds its address and rbp that of its page bytes; in a function with
-// a pinned import, r15 holds that import's address instead, which both
-// ABIs keep across calls too. A, B and C are
+// rbx holds the guest state address plus Asm.rbx_bias and r12 the context
+// pointer; T and LD live in r13d and r14d, which both ABIs keep across
+// calls. With guest RAM, r15 holds its address and rbp that of its page
+// bytes; in a function with a pinned import, r15 holds that import's
+// address instead, which both ABIs keep across calls too. A, B and C are
 // eax, r10d and r11d: none is an argument register in either ABI, so moving
 // arguments never overwrites one. rcx and rdx are temporaries inside one
 // operation. The cached state fields live in esi, edi, r8d and r9d, which
@@ -79,17 +79,20 @@ op_rr :: proc(a: ^Asm, w: bool, op: u32, reg, rm: u8) {
 }
 
 // op with a register and [base + off], the state at rbx by default; base
-// is not rsp or r12, which need a SIB byte.
+// is not rsp or r12, which need a SIB byte. rbx points Asm.rbx_bias past
+// the state, so its displacement is off less the bias.
 @(private = "file")
 op_state :: proc(a: ^Asm, w: bool, op: u32, reg: u8, off: u32, base: u8 = RBX) {
 	assert(base & 7 != 4, "native: state base register")
+	d := i64(off)
+	if base == RBX {d -= i64(a.rbx_bias)}
 	rex(a, w, reg, base)
 	opcode(a, op)
-	if off < 128 {
-		emit8(a, 0x40 | (reg & 7) << 3 | base & 7, u8(off))
+	if d >= -128 && d < 128 {
+		emit8(a, 0x40 | (reg & 7) << 3 | base & 7, u8(i8(d)))
 	} else {
 		emit8(a, 0x80 | (reg & 7) << 3 | base & 7)
-		emit32(a, off)
+		emit32(a, u32(i32(d)))
 	}
 }
 

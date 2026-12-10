@@ -18,6 +18,8 @@
 package native
 
 import "core:fmt"
+import "core:strconv"
+import "core:strings"
 
 Arch :: enum u32 {
 	X64_SysV = 1,
@@ -253,7 +255,42 @@ Asm :: struct {
 	// do bind, as a jump can reach a label with another rdx, and the start
 	// of each function, entry and slow routine (align_code).
 	dx:         int,
+	// x86-64: rbx holds the address of state import bias_state plus bias,
+	// which puts more of its hot fields in a disp8's reach (state_bias);
+	// the prologue loads it from import bias_slot, whose name the loader
+	// reads as the state's address plus the bias. rbx_bias is the bias of
+	// the function being emitted: 0 for any other state.
+	bias_state: string,
+	bias_slot:  string,
+	bias:       u32,
+	rbx_bias:   u32,
 	wa:        Wasm, // wasm32 only
+}
+
+// x86-64: functions of a state import address it through rbx = its
+// address plus a bias (Asm.bias). slot names both, "<import>+<bias>" with
+// the bias in decimal, as the loader reads it (core.native_load); a
+// constant, it outlives the Asm.
+state_bias :: proc(a: ^Asm, slot: string) {
+	i := strings.last_index_byte(slot, '+')
+	assert(i > 0, "native: state bias slot")
+	bias, ok := strconv.parse_uint(slot[i + 1:], 10)
+	assert(ok && bias > 0 && bias < 0x8000_0000, "native: state bias")
+	a.bias_state = slot[:i]
+	a.bias_slot = slot
+	a.bias = u32(bias)
+}
+
+// The import slot the x86-64 prologue loads rbx from for a function of
+// state, with the function's bias set.
+@(private = "file")
+x64_state_slot :: proc(a: ^Asm, state: string) -> int {
+	if a.bias != 0 && state == a.bias_state {
+		a.rbx_bias = a.bias
+		return imp(a, a.bias_slot)
+	}
+	a.rbx_bias = 0
+	return imp(a, state)
 }
 
 // MXCSR as the host runs: round to nearest, every exception masked.
@@ -303,6 +340,7 @@ Slow :: struct {
 	unal:   Unal,
 	state:  string, // wasm32: the state import its B64 and B128 fields are in
 	charge: u32, // Asm.charge at the access, for the runtime call
+	bias:   u32, // x86-64: Asm.rbx_bias of the functions that call it
 }
 
 // x86-64: a call into the shared routine slow[body] that passes charge. One
@@ -503,7 +541,7 @@ func_begin :: proc(a: ^Asm, state: string, round_zero := false, consts: []u32 = 
 	a.state = state
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
-		x64_prologue(a, imp(a, state))
+		x64_prologue(a, x64_state_slot(a, state))
 	case .Arm64:
 		a64_prologue(a, imp(a, state))
 	case .Wasm32:
@@ -535,7 +573,7 @@ func_entry :: proc(a: ^Asm, state: string) -> int {
 	at := len(a.code)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
-		x64_prologue(a, imp(a, state))
+		x64_prologue(a, x64_state_slot(a, state))
 	case .Arm64:
 		a64_prologue(a, imp(a, state))
 	case .Wasm32:
@@ -1529,7 +1567,10 @@ cold_check :: proc(a: ^Asm) {
 slow_path :: proc(a: ^Asm, s: Slow) -> Label {
 	x64 := a.arch == .X64_SysV || a.arch == .X64_Win
 	key := s
-	if x64 {key.charge = 0}
+	if x64 {
+		key.charge = 0
+		key.bias = a.rbx_bias
+	}
 	body := -1
 	for t, i in a.slow {
 		k := key
@@ -1594,6 +1635,7 @@ emit_slow :: proc(a: ^Asm, s: Slow, aligned := true) {
 	}
 	if aligned {align_code(a)}
 	bind(a, s.at)
+	a.rbx_bias = s.bias
 	far, guarded := new_label(a), new_label(a)
 	if s.unal != .None {
 		switch a.arch {
