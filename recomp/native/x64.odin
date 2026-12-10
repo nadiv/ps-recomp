@@ -1136,13 +1136,37 @@ x64_call_label :: proc(a: ^Asm, l: Label) {
 	x64_kreg_load(a)
 }
 
+// A shared slow routine's return: past the charge its entry pushed
+// (Asm.slow_pop) into rcx, which the routines lose anyway.
 x64_return :: proc(a: ^Asm) {
+	if a.slow_pop {emit8(a, 0x59)} // pop rcx
 	emit8(a, 0xc3)
 }
 
 // A slow routine's call into the runtime: the return address left the
 // stack 8 off alignment, as at a function's entry, so it takes the same
-// frame.
+// frame, less the charge its entry pushed (Asm.slow_pop).
 x64_slow_frame :: proc(a: ^Asm, enter: bool) {
-	emit8(a, 0x48, 0x83, 0xec if enter else 0xc4, frame(a)) // sub/add rsp, frame
+	n := frame(a)
+	if a.slow_pop {n -= 8}
+	if n == 0 {return}
+	emit8(a, 0x48, 0x83, 0xec if enter else 0xc4, n) // sub/add rsp, n
+}
+
+// An entry's push of the charge it passes into a shared slow routine.
+x64_push_imm :: proc(a: ^Asm, v: u32) {
+	assert(v < 1 << 31, "native: push immediate")
+	if v < 0x80 {
+		emit8(a, 0x6a, u8(v)) // push imm8
+		return
+	}
+	emit8(a, 0x68) // push imm32
+	emit32(a, v)
+}
+
+// The 64-bit state field at off raised (or lowered, sub) by the charge on
+// top of the stack, through rcx.
+x64_stack_charge :: proc(a: ^Asm, off: u32, sub: bool) {
+	emit8(a, 0x8b, 0x0c, 0x24) // mov ecx, [rsp]
+	op_state(a, true, 0x29 if sub else 0x01, RCX, off) // sub/add [rbx + off], rcx
 }

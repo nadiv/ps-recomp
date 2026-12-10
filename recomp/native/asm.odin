@@ -205,6 +205,12 @@ Asm :: struct {
 	ram:       Ram,
 	cold:      [dynamic]Cold, // of the function being emitted
 	slow:      [dynamic]Slow,
+	// x86-64: the entries into the shared routines that pass a charge
+	// (Slow_Entry), one per routine and charge, and their labels by the
+	// routine's index in slow and the charge.
+	slow_entry: [dynamic]Slow_Entry,
+	entry_index: map[[2]u32]Label,
+	slow_pop:  bool, // x86-64: the routine being emitted has a charge on the stack
 	cached:    []u32, // state field offsets, at most CACHE_MAX
 	cached64:  u32, // wasm32: a 64-bit state field's offset, 0 none
 	state:     string, // import: the state of the function being emitted
@@ -297,6 +303,18 @@ Slow :: struct {
 	unal:   Unal,
 	state:  string, // wasm32: the state import its B64 and B128 fields are in
 	charge: u32, // Asm.charge at the access, for the runtime call
+}
+
+// x86-64: a call into the shared routine slow[body] that passes charge. One
+// with a charge pushes it and jumps into the routine, which reads it on the
+// stack around its runtime call and pops it on return; the fast path in
+// place does not touch the counter. A routine no charged entry reaches
+// keeps no stack slot, and its entries are the routine itself.
+@(private)
+Slow_Entry :: struct {
+	body:   int,
+	charge: u32,
+	at:     Label,
 }
 
 // Guest RAM that load and store reach in place, without calling the bus
@@ -1487,30 +1505,77 @@ cold_check :: proc(a: ^Asm) {
 	assert(!a.round_zero || a.near == 0, "native: a cold path in a near region")
 }
 
-// The label of the shared routine s describes, made on first use.
+// The label of the shared routine s describes, made on first use. On
+// x86-64 routines differ only in the charge share one body, and the label
+// is the entry that passes s.charge (Slow_Entry).
 @(private)
 slow_path :: proc(a: ^Asm, s: Slow) -> Label {
-	for t in a.slow {
-		k := s
+	x64 := a.arch == .X64_SysV || a.arch == .X64_Win
+	key := s
+	if x64 {key.charge = 0}
+	body := -1
+	for t, i in a.slow {
+		k := key
 		k.at = t.at
-		if t == k {return t.at}
+		if t == k {
+			body = i
+			break
+		}
 	}
-	s := s
-	s.at = new_label(a)
-	append(&a.slow, s)
-	return s.at
+	if body < 0 {
+		key.at = new_label(a)
+		append(&a.slow, key)
+		body = len(a.slow) - 1
+	}
+	if !x64 {return a.slow[body].at}
+	ek := [2]u32{u32(body), s.charge}
+	if at, ok := a.entry_index[ek]; ok {return at}
+	at := new_label(a)
+	a.entry_index[ek] = at
+	append(&a.slow_entry, Slow_Entry{body = body, charge = s.charge, at = at})
+	return at
+}
+
+// x86-64: the entries into slow[body] (Slow_Entry), then the routine.
+@(private = "file")
+emit_slow_entries :: proc(a: ^Asm, body: int) {
+	s := a.slow[body]
+	a.slow_pop = false
+	for e in a.slow_entry {
+		if e.body == body && e.charge != 0 {a.slow_pop = true}
+	}
+	align_code(a)
+	if !a.slow_pop {
+		for e in a.slow_entry {
+			if e.body == body {bind(a, e.at)}
+		}
+		emit_slow(a, s)
+		return
+	}
+	last := -1
+	for e, i in a.slow_entry {
+		if e.body == body {last = i}
+	}
+	for e, i in a.slow_entry {
+		if e.body != body {continue}
+		bind(a, e.at)
+		x64_push_imm(a, e.charge)
+		if i != last {jmp(a, s.at)}
+	}
+	emit_slow(a, s, aligned = false)
+	a.slow_pop = false
 }
 
 // A shared slow routine: a host call into it left the stack 8 off
 // alignment on x86-64 and the link register in use on arm64, so it keeps a
 // frame of its own around the runtime call.
 @(private = "file")
-emit_slow :: proc(a: ^Asm, s: Slow) {
+emit_slow :: proc(a: ^Asm, s: Slow, aligned := true) {
 	if a.arch == .Wasm32 {
 		wasm_emit_slow(a, s)
 		return
 	}
-	align_code(a)
+	if aligned {align_code(a)}
 	bind(a, s.at)
 	far, guarded := new_label(a), new_label(a)
 	if s.unal != .None {
@@ -1582,6 +1647,7 @@ emit_slow :: proc(a: ^Asm, s: Slow) {
 	bind(a, guarded)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
+		if a.slow_pop {x64_stack_charge(a, a.charge_at, false)}
 		x64_slow_frame(a, true)
 	case .Arm64:
 		a64_slow_frame(a, true)
@@ -1599,6 +1665,7 @@ emit_slow :: proc(a: ^Asm, s: Slow) {
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
 		x64_slow_frame(a, false)
+		if a.slow_pop {x64_stack_charge(a, a.charge_at, true)}
 		x64_return(a)
 	case .Arm64:
 		a64_slow_frame(a, false)
@@ -1704,8 +1771,12 @@ search :: proc(a: ^Asm, pcs: []u32, labels: map[u32]Label, miss: Label) {
 // code; the import slots start at the returned offset.
 finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 	if a.arch == .Wasm32 {return wasm_finish(a), 0}
-	for s in a.slow {
-		emit_slow(a, s)
+	for s, i in a.slow {
+		if a.arch == .Arm64 {
+			emit_slow(a, s)
+		} else {
+			emit_slow_entries(a, i)
+		}
 	}
 	for len(a.code) % 16 != 0 {
 		emit8(a, 0)
