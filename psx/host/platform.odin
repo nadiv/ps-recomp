@@ -849,8 +849,9 @@ present_hook: proc()
 // drive's own speed, so its loaders behave exactly as on a console; only the
 // wall-clock wait goes away. Movies and XA streams keep real time, and so does
 // anything animated during a load (a transition that plays while the next
-// scene loads), which would otherwise flash past.
-instant_loading := false
+// scene loads), which would otherwise flash past. On unless a port turns it
+// off: the game sees nothing of it.
+instant_loading := true
 
 // Presents the picture must hold still before a load is hurried. Longer than
 // the few presents a game frame is repeated for, so an animation that only
@@ -862,7 +863,9 @@ STILL_PRESENTS :: 8
 // blank screen between scenes, with only music playing), pacing is off. The
 // game still counts every tick of the wait; only the wall-clock wait goes
 // away. Music queued during the skip is dropped, as in any fast-forward.
-skip_black := false
+// Sound from the disc (a CD-DA track or an XA stream: a voice over black)
+// keeps real time. On unless a port turns it off.
+skip_black := true
 
 // Brightest channel value still counted as black: the dither of a fade's
 // last steps leaves values this low.
@@ -936,7 +939,7 @@ picture_still :: proc() {
 @(private)
 fast_forward :: proc() -> bool {
 	loading := instant_loading && spu.cd_loading() && host.still >= STILL_PRESENTS
-	if (loading || skip_black && host.black || skipping || hold_picture > 0) && !mdec.movie_playing() {
+	if (loading || skip_black && host.black && !spu.cd_audio() || skipping || hold_picture > 0) && !mdec.movie_playing() {
 		if !host.fast && .Perf in core.trace.active {
 			core.tracef(.Perf, "fast-forward on")
 			host.fast_start = time.tick_now()
