@@ -19,8 +19,8 @@ import "core:slice"
 //
 // A span is a native function at code offset off that holds only while
 // its memory has the words it was compiled from: ranges range_first up,
-// each n_words words from byte pc, found at word at of the pool. Equal
-// ranges share their pool words. kind (Span_Kind) names the memory and
+// each n_words words from byte pc, found at word at of the pool. Ranges
+// share pool words where they agree (blob_pool). kind (Span_Kind) names the memory and
 // what runs the function: a VU unit's microprogram (vu/native.odin, entry
 // 0, pc in micro memory), or a processor's function entered at entry (pc
 // in its address space).
@@ -41,7 +41,8 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // trampoline.
 // 10: x86-64 label jumps in rel8 reach are short (x64_relax).
 // 11: x86-64 SysV EE functions keep up to four GPRs in host registers.
-BLOB_VERSION :: 12
+// 13: ranges that overlap and agree share pool words (blob_pool).
+BLOB_VERSION :: 13
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {
@@ -92,21 +93,9 @@ write_blob :: proc(path: string, a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, 
 // funcs, ovls and spans are as emitted: finish's moves apply here.
 make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_Span = nil, interp: []Blob_Interp = nil) -> []u8 {
 	code, imports_at := finish(a)
-	// The pool, each distinct range's words once, keyed by their bytes.
-	pool: [dynamic]u32
+	pool, at, n_ranges := blob_pool(spans)
 	defer delete(pool)
-	at := make(map[string]u32)
 	defer delete(at)
-	n_ranges := 0
-	for s in spans {
-		for r in s.ranges {
-			n_ranges += 1
-			key := string(slice.to_bytes(r.words))
-			if key in at {continue}
-			at[key] = u32(len(pool))
-			append(&pool, ..r.words)
-		}
-	}
 	b: [dynamic]u8
 	put :: proc(b: ^[dynamic]u8, v: u32) {
 		append(b, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
@@ -153,4 +142,73 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 	for w in pool {put(&b, w)}
 	append(&b, ..code)
 	return b[:]
+}
+
+// The pool, and each range's word in it keyed by the range's bytes. A range
+// equal to an earlier one shares its words. One that starts inside a run of
+// the pool, or at its end, and has the words that run has for the addresses
+// both cover goes on from it: the loader needs only a range's words at its
+// at. Ranges go in pc order, the longer first at one pc, so a run covers
+// the ones it contains. A game's learned functions overlap a lot (several
+// entries into one function's code); merging them shrinks the pool by more
+// than half.
+@(private)
+blob_pool :: proc(spans: []Blob_Span) -> (pool: [dynamic]u32, at: map[string]u32, n_ranges: int) {
+	order: [dynamic]Blob_Range
+	defer delete(order)
+	for s in spans {
+		append(&order, ..s.ranges)
+	}
+	n_ranges = len(order)
+	slice.stable_sort_by(order[:], proc(x, y: Blob_Range) -> bool {
+		return x.pc < y.pc || x.pc == y.pc && len(x.words) > len(y.words)
+	})
+	Run :: struct {
+		pc:    u32,
+		words: [dynamic]u32,
+	}
+	runs: [dynamic]Run
+	defer {
+		for r in runs {delete(r.words)}
+		delete(runs)
+	}
+	// The run and word each placed range's bytes start at.
+	place := make(map[string][2]int)
+	defer delete(place)
+	// The runs that reach the current pc, the newest last.
+	open: [dynamic]int
+	defer delete(open)
+	for r in order {
+		key := string(slice.to_bytes(r.words))
+		if key in place {continue}
+		for k := len(open) - 1; k >= 0; k -= 1 {
+			o := runs[open[k]]
+			if u64(o.pc) + 4 * u64(len(o.words)) < u64(r.pc) {ordered_remove(&open, k)}
+		}
+		placed := false
+		for k := len(open) - 1; k >= 0 && !placed; k -= 1 {
+			o := &runs[open[k]]
+			if r.pc < o.pc || (r.pc - o.pc) % 4 != 0 {continue}
+			off := int(r.pc - o.pc) / 4
+			n := min(len(o.words) - off, len(r.words))
+			if !slice.equal(o.words[off:][:n], r.words[:n]) {continue}
+			append(&o.words, ..r.words[n:])
+			place[key] = {open[k], off}
+			placed = true
+		}
+		if placed {continue}
+		append(&runs, Run{pc = r.pc})
+		append(&runs[len(runs) - 1].words, ..r.words)
+		append(&open, len(runs) - 1)
+		place[key] = {len(runs) - 1, 0}
+	}
+	base := make([]u32, len(runs))
+	defer delete(base)
+	for r, k in runs {
+		base[k] = u32(len(pool))
+		append(&pool, ..r.words[:])
+	}
+	at = make(map[string]u32, len(place))
+	for key, p in place {at[key] = base[p[0]] + u32(p[1])}
+	return
 }

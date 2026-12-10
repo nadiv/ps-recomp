@@ -1167,11 +1167,12 @@ main :: proc() {
 	native.func_end(&a)
 
 	ovl := native.Blob_Ovl{addr = 0x80100010, slot = 0x80100000, id = 0x1234, sig = {1, 2, 3, 4}, off = u32(early_at)}
-	// Two VU spans and a processor's over four ranges, three of them equal
-	// in pairs: the pool holds each distinct range once.
-	w0, w1 := [?]u32{1, 2, 3, 4}, [?]u32{5, 6}
+	// Two VU spans and a processor's over five ranges, four of them equal
+	// in pairs: the pool holds each distinct range once. The one at 4 agrees
+	// with w0 where they overlap and goes on from it; the one at 8 does not.
+	w0, w1, w2 := [?]u32{1, 2, 3, 4}, [?]u32{5, 6}, [?]u32{2, 3, 4, 9}
 	spans := [?]native.Blob_Span {
-		{kind = .Vu1, off = u32(early_at), ranges = {{pc = 0, words = w0[:]}, {pc = 0x100, words = w0[:]}}},
+		{kind = .Vu1, off = u32(early_at), ranges = {{pc = 0, words = w0[:]}, {pc = 0x100, words = w0[:]}, {pc = 4, words = w2[:]}}},
 		{kind = .Vu0, off = u32(main_at), ranges = {{pc = 8, words = w1[:]}}},
 		{kind = .Psx, entry = 0x80100044, off = u32(main_at), ranges = {{pc = 0x80100040, words = w1[:]}}},
 	}
@@ -1221,12 +1222,12 @@ main :: proc() {
 		os.exit(1)
 	}
 	want_spans := [?]core.Native_Span {
-		{.Vu1, 0, u32(early_at), 0, 2},
-		{.Vu0, 0, u32(main_at), 2, 1},
-		{.Psx, 0x80100044, u32(main_at), 3, 1},
+		{.Vu1, 0, u32(early_at), 0, 3},
+		{.Vu0, 0, u32(main_at), 3, 1},
+		{.Psx, 0x80100044, u32(main_at), 4, 1},
 	}
-	want_ranges := [?]core.Native_Range{{0, 4, 0}, {0x100, 4, 0}, {8, 2, 4}, {0x80100040, 2, 4}}
-	want_pool := [?]u32{1, 2, 3, 4, 5, 6}
+	want_ranges := [?]core.Native_Range{{0, 4, 0}, {0x100, 4, 0}, {4, 4, 1}, {8, 2, 5}, {0x80100040, 2, 5}}
+	want_pool := [?]u32{1, 2, 3, 4, 9, 5, 6}
 	if !slice.equal(code.spans, want_spans[:]) || !slice.equal(code.ranges, want_ranges[:]) || !slice.equal(code.pool, want_pool[:]) {
 		fmt.eprintln("blob span tables do not round-trip:", code.spans, code.ranges, code.pool)
 		os.exit(1)
