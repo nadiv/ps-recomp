@@ -948,9 +948,21 @@ op_ram :: proc(a: ^Asm, op: u32, reg, index: u8, w := false) {
 // B64 and B128 copy into the field at s.off, through rcx or xmm0.
 x64_load :: proc(a: ^Asm, s: Slow, far: Label) {
 	br_outside(a, far)
-	emit8(a, 0x25) // and eax, size - 1
-	emit32(a, a.ram.size - 1)
+	if !mask_exact(a.ram) {
+		emit8(a, 0x25) // and eax, size - 1
+		emit32(a, a.ram.size - 1)
+	}
 	load_at(a, s)
+}
+
+// Whether an address br_outside lets by is its own RAM index, so the mask
+// with size - 1 after it changes nothing: true when the outside bits and the
+// index bits cover the word (PS2: 0xfe000000 and 32 MB), false when RAM has
+// mirrors (PS1: 0x1f800000 and 2 MB). rax's high half is zero either way:
+// every Asm op on a Reg writes its 32-bit form, which clears it.
+@(private = "file")
+mask_exact :: proc(r: Ram) -> bool {
+	return r.outside | (r.size - 1) == 0xffffffff
 }
 
 // The load from [r15 + rax].
@@ -997,7 +1009,9 @@ store_index :: proc(a: ^Asm, mask: u32, far, guarded: Label) {
 	}
 	br_outside(a, far)
 	op_rr(a, false, 0x89, X64_REG[.A], RCX) // mov ecx, A
-	op_imm(a, 4, RCX, mask) // and
+	if mask != r.size - 1 || !mask_exact(r) {
+		op_imm(a, 4, RCX, mask) // and
+	}
 	a.dx = 0
 	op_rr(a, false, 0x89, RCX, RDX) // mov edx, ecx
 	op_rr(a, false, 0xc1, 5, RDX) // shr edx, page_shift
