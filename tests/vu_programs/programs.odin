@@ -775,8 +775,81 @@ RZ_UNDER := []u32 {
 	NOP_L, NOP_U,
 }
 
+// Q and P read at every distance from their issue, and after a stall at
+// every distance (the FDIV unit's and EFU's latency, card 111). Each ends
+// with an E bit:
+// - DIV vf0.w / vf1.x (Q_DIV), SQRT and RSQRT, then MULq into vf<3 + d> at
+//   each distance d up to the latency + 2, and an FSAND of status into a VI
+//   beside each, so I and D are read at each distance; RSQRT's reads need
+//   two programs, the second's FSANDs at the later distances.
+// - The same DIV and RSQRT with a WAITQ at distance s (1 to the latency +
+//   1) beside a MULq, then a MULq and FSANDs into vi3-vi7 at s + 1 to s + 5,
+//   so the flags read after the stall age through it.
+// - ESQRT and ESIN, then MFP into vf<3 + d> at each distance d up to the
+//   latency + 2; ESIN's need two programs.
+// - ESQRT with a WAITP at distance s (1 to 13) and an MFP after it, and
+//   with an ERCPR at s, which lands the ESQRT's P, MFPs before and after it.
+qp_programs :: proc() -> (progs: [dynamic][]u32) {
+	end :: proc(w: ^[dynamic]u32) {append(w, NOP_L, NOP_U | E_BIT, NOP_L, NOP_U)}
+	fsand :: proc "contextless" (t: u32) -> u32 {return fs_op(FSAND, t, 0xfff)}
+	qs := [3]struct {
+		op, lat: u32,
+	}{{Q_DIV, 7}, {Q_SQRT, 7}, {Q_RSQRT, 13}}
+	for q in qs {
+		// FSANDs into vi3-vi15, thirteen distances a program.
+		for first := u32(1); first <= q.lat + 2; first += 13 {
+			w := make([dynamic]u32)
+			append(&w, q.op, mulq(3))
+			for d in 1 ..= q.lat + 2 {
+				in_window := d >= first && d < first + 13
+				append(&w, fsand(3 + d - first) if in_window else NOP_L, mulq(3 + d))
+			}
+			end(&w)
+			append(&progs, w[:])
+		}
+		if q.op == Q_SQRT {continue}
+		for s in 1 ..= q.lat + 1 {
+			w := make([dynamic]u32)
+			append(&w, q.op, NOP_U)
+			for _ in 1 ..< s {append(&w, NOP_L, NOP_U)}
+			append(&w, lower_sp(WAITQ, 0, 0, 0), mulq(3), fsand(3), mulq(4))
+			for t in u32(4) ..= 7 {append(&w, fsand(t), NOP_U)}
+			end(&w)
+			append(&progs, w[:])
+		}
+	}
+	ps := [2]struct {
+		op, dest, lat: u32,
+	}{{ESQRT, 0b0000, 12}, {ESIN, 0b0011, 29}}
+	for p in ps {
+		// MFP into vf3-vf30, twenty-eight distances a program.
+		for first := u32(1); first <= p.lat + 2; first += 28 {
+			w := make([dynamic]u32)
+			append(&w, lower_sp(p.op, p.dest, 0, 1), NOP_U)
+			for d in 1 ..= p.lat + 2 {
+				in_window := d >= first && d < first + 28
+				append(&w, lower_sp(MFP, 0b1111, 3 + d - first, 0) if in_window else NOP_L, NOP_U)
+			}
+			end(&w)
+			append(&progs, w[:])
+		}
+	}
+	for s in u32(1) ..= 13 {
+		for second in ([2]u32{lower_sp(WAITP, 0, 0, 0), lower_sp(ERCPR, 0b0010, 0, 1)}) {
+			w := make([dynamic]u32)
+			append(&w, lower_sp(ESQRT, 0, 0, 1), NOP_U)
+			for _ in 1 ..< s {append(&w, NOP_L, NOP_U)}
+			append(&w, lower_sp(MFP, 0b1111, 3, 0), NOP_U, second, NOP_U, lower_sp(MFP, 0b1111, 4, 0), NOP_U)
+			end(&w)
+			append(&progs, w[:])
+		}
+	}
+	return
+}
+
 // Every program, on each unit it runs on.
 programs :: proc() -> (progs: [dynamic]Prog) {
+	for w in qp_programs() {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS_DIV {append(&progs, Prog{w, .VU0, nil, AT_0, nil}, Prog{status_first(w), .VU1, nil, AT_0, nil})}
 	for w in DIV_DUE {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
@@ -836,7 +909,7 @@ stale_status :: proc(words: []u32, pc: u32) -> (ok: bool) {
 	for &m in micro {m = 0}
 	copy(micro, words)
 	ps2_vu.vu1_micro_touch()
-	ps2_vu.vu1.q_wait, ps2_vu.vu1.p_wait = 0, 0 // compiled code starts with none pending
+	ps2_vu.vu1.pend = 0 // compiled code starts with none pending
 	ps2_vu.vu1.vih = {}
 	ps2_vu.vu1_start(pc)
 	check(&ok, ps2_vu.vu1_status_stale == ps2_vu.VU_STATUS_ALL, "compiled VU1 code with no status read leaves some status bit not stale")
@@ -875,7 +948,7 @@ stale_status_low :: proc(words: []u32, pc: u32) -> (ok: bool) {
 	for &m in micro {m = 0}
 	copy(micro, words)
 	ps2_vu.vu1_micro_touch()
-	ps2_vu.vu1.q_wait, ps2_vu.vu1.p_wait = 0, 0 // compiled code starts with none pending
+	ps2_vu.vu1.pend = 0 // compiled code starts with none pending
 	ps2_vu.vu1.vih = {}
 	ps2_vu.vu1_start(pc)
 	check(&ok, ps2_vu.vu1_status_stale == ps2_vu.VU_STATUS_ALL &~ ps2_vu.VU_STATUS_LOW, "compiled VU1 code that reads S alone leaves other than the bits past 0-3 stale")
@@ -921,7 +994,7 @@ stale_status_vu0 :: proc(words: []u32, pc: u32, kept: u32) -> (ok: bool) {
 	for &m in micro {m = 0}
 	copy(micro, words)
 	ps2_vu.vu0_micro_touch()
-	ps2_vu.vu0.q_wait, ps2_vu.vu0.p_wait = 0, 0 // compiled code starts with none pending
+	ps2_vu.vu0.pend = 0 // compiled code starts with none pending
 	ps2_vu.vu0.vih = {}
 	ps2_vu.vu0_call_micro(pc)
 	want := ps2_vu.VU_STATUS_ALL &~ kept

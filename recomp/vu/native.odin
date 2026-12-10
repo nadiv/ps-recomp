@@ -111,7 +111,11 @@ VU_VI :: 512
 @(private = "file")
 VU_ACC, VU_Q, VU_P, VU_I, VU_CLIP, VU_STATUS, VU_MAC :: 544, 560, 564, 568, 576, 580, 584
 @(private = "file")
-VU_Q_NEXT, VU_Q_WAIT, VU_P_NEXT, VU_P_WAIT, VU_Q_FLAGS, VU_Q_DUE :: 624, 628, 632, 636, 640, 644
+VU_Q_NEXT, VU_Q_AT, VU_P_NEXT, VU_P_AT, VU_Q_FLAGS, VU_PEND :: 624, 628, 632, 636, 640, 644
+// As the runtime's VU_PEND_Q, VU_PEND_FLAGS and VU_PEND_P: the bits of
+// Vu.pend.
+@(private = "file")
+PEND_Q, PEND_FLAGS, PEND_P :: 1, 2, 4
 @(private = "file")
 VU_VIH :: 648
 @(private = "file")
@@ -355,8 +359,8 @@ kick_check :: proc(a: ^native.Asm, u: Unit) {
 	native.bind(a, skip)
 }
 
-// The VU1 pairs a program's code has counted since it last added them to
-// Vu.cycle: micro_wait_pair counts a pair at compile time, and cycle_flush
+// The pairs a program's code has counted (counted) since it last added them
+// to Vu.cycle: micro_wait_pair counts a pair at compile time, and cycle_flush
 // adds the count before a call that reads Vu.cycle (XGKICK, the
 // interpreter's lower op and pair, which store) and before each leave, so
 // the code leaves with Vu.cycle exact. kick_check adds it around its call.
@@ -469,6 +473,127 @@ cycle_add :: proc(a: ^native.Asm, u: Unit, n: i64) {
 cycle_flush :: proc(a: ^native.Asm, u: Unit) {
 	cycle_add(a, u, i64(cycle_pend))
 	cycle_pend = 0
+}
+
+// Whether the program being compiled counts its pairs in Vu.cycle
+// (cycle_pend): on VU1 when it can kick (kick_timed), and on either unit
+// when it issues a DIV-family or EFU op (has_q, has_p), whose Q and P land
+// at a cycle (vu.vu_q_issue, vu.vu_p_issue). Set by native_program.
+@(private = "file")
+counted: bool
+@(private = "file")
+has_q, has_p: bool
+// The Q and P waits the pair being compiled runs its ops with, after its
+// stall (stall_waits), for the readers that land a pending value
+// (land_pending, set_due). Set by micro_wait_pair.
+@(private = "file")
+pair_mid: Waits
+
+// r = the cycle now (Vu.cycle and cycle_pend) plus extra, less the cycle at
+// offset at of vu.Vu: reached, as vu.vu_reached, when not negative as an
+// i32. Uses t.
+@(private = "file")
+cycle_since :: proc(a: ^native.Asm, u: Unit, r, t: native.Reg, at, extra: u32) {
+	vf := IMPORTS[u][.Vf]
+	native.imp_load(a, r, vf, VU_CYCLE)
+	native.imp_load(a, t, vf, at)
+	native.alu(a, .Sub, r, t)
+	if cycle_pend + extra != 0 {native.alu_imm(a, .Add, r, cycle_pend + extra)}
+}
+
+// Vu.pend &~= bit. Uses C.
+@(private = "file")
+pend_clear :: proc(a: ^native.Asm, u: Unit, bit: u32) {
+	vf := IMPORTS[u][.Vf]
+	native.imp_load(a, .C, vf, VU_PEND)
+	native.alu_imm(a, .And, .C, ~bit)
+	native.imp_store(a, vf, .C, VU_PEND)
+}
+
+// Before an op that reads Q (q) or P (!q), as vu.vu_resolve lands it: the
+// pending value at next moves to its register once its cycle is reached.
+// The pair's waits (pair_mid) decide at compile time where they can: none
+// pending or reached (bit 0) is the only one that can land, so a set
+// without it emits nothing and a set of only it needs no cycle compare.
+// Uses A, B and C, and keeps T.
+@(private = "file")
+land_pending :: proc(a: ^native.Asm, u: Unit, q: bool) {
+	if !(has_q if q else has_p) {return}
+	m := pair_mid.q if q else pair_mid.p
+	if m & 1 == 0 {return}
+	vf := IMPORTS[u][.Vf]
+	bit, at, next, reg := u32(PEND_Q), u32(VU_Q_AT), u32(VU_Q_NEXT), u32(VU_Q)
+	if !q {bit, at, next, reg = PEND_P, VU_P_AT, VU_P_NEXT, VU_P}
+	skip := native.new_label(a)
+	native.imp_load(a, .C, vf, VU_PEND)
+	native.alu_imm(a, .And, .C, bit)
+	native.br_zero(a, .C, skip)
+	if m != 1 {
+		cycle_since(a, u, .A, .B, at, 0)
+		native.br_cmp_imm(a, .Lt, .A, 0, skip)
+	}
+	native.imp_load(a, .A, vf, next)
+	native.imp_store(a, vf, .A, reg)
+	pend_clear(a, u, bit)
+	native.bind(a, skip)
+}
+
+// At a loop's park, as vu.vu_settled: go to stay unless nothing is
+// pending, or I and D have landed and Q and P are due by the next pair's
+// cycle, which then land. Vu.cycle is carry short of now, and the pairs
+// are all added (cycle_pend 0). Uses A, B and LD, and keeps T.
+@(private = "file")
+park_settle :: proc(a: ^native.Asm, u: Unit, carry: u32, stay: native.Label) {
+	assert(cycle_pend == 0)
+	vf := IMPORTS[u][.Vf]
+	settled := native.new_label(a)
+	native.imp_load(a, .A, vf, VU_PEND)
+	native.br_zero(a, .A, settled)
+	native.mov(a, .B, .A)
+	native.alu_imm(a, .And, .B, PEND_FLAGS)
+	native.br_zero(a, .B, stay, nonzero = true)
+	// For each of Q and P pending: stay unless reached by now + 1.
+	due :: proc(a: ^native.Asm, vf: string, bit, at, carry: u32, stay: native.Label) {
+		skip := native.new_label(a)
+		native.mov(a, .B, .A)
+		native.alu_imm(a, .And, .B, bit)
+		native.br_zero(a, .B, skip)
+		native.imp_load(a, .B, vf, VU_CYCLE)
+		native.imp_load(a, .LD, vf, at)
+		native.alu(a, .Sub, .B, .LD)
+		native.alu_imm(a, .Add, .B, carry + 1)
+		native.br_cmp_imm(a, .Lt, .B, 0, stay)
+		native.bind(a, skip)
+	}
+	// Land each of Q and P pending.
+	put :: proc(a: ^native.Asm, vf: string, bit, next, reg: u32) {
+		skip := native.new_label(a)
+		native.mov(a, .B, .A)
+		native.alu_imm(a, .And, .B, bit)
+		native.br_zero(a, .B, skip)
+		native.imp_load(a, .B, vf, next)
+		native.imp_store(a, vf, .B, reg)
+		native.bind(a, skip)
+	}
+	if has_q {due(a, vf, PEND_Q, VU_Q_AT, carry, stay)}
+	if has_p {due(a, vf, PEND_P, VU_P_AT, carry, stay)}
+	if has_q {put(a, vf, PEND_Q, VU_Q_NEXT, VU_Q)}
+	if has_p {put(a, vf, PEND_P, VU_P_NEXT, VU_P)}
+	native.mov_imm(a, .A, 0)
+	native.imp_store(a, vf, .A, VU_PEND)
+	native.bind(a, settled)
+}
+
+// Whether upper word uw reads Q: MULq, ADDq, MADDq, SUBq, MSUBq and their
+// ACC forms, as vu.vu_op's cq.
+@(private = "file")
+upper_reads_q :: proc(uw: u32) -> bool {
+	fn := uw & 63
+	if fn & 0x3c == 0x3c {fn = ((uw >> 4) & 0x7c) | (uw & 3)}
+	switch fn {
+	case 0x1c, 0x20, 0x21, 0x24, 0x25: return true
+	}
+	return false
 }
 
 // The quadword of data memory at byte A to the dest lanes of vf[r] (a
@@ -1406,7 +1531,8 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 		switch key {
 		case 0x30, 0x31, 0x34 ..= 0x37, 0x3b, 0x3d, 0x7b: // MOVE, MR32, LQI-SQD, WAITQ, MFIR, WAITP
 			if key != 0x7b && !op(a, u, lw, .None, pc = pc) {interp(a, u, lw, pc, slow, known)}
-		case 0x38 ..= 0x3a: // DIV, SQRT, RSQRT
+		case 0x38 ..= 0x3a: // DIV, SQRT, RSQRT: the pending Q lands first
+			land_pending(a, u, true)
 			div(a, u, lw, key, true, VU_Q_NEXT, false)
 		case 0x3c: // MTIR
 			if it == 0 {return}
@@ -1419,6 +1545,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 			window_end(a, win, lw, pc)
 		case 0x64: // MFP: no flags, clamped
 			if ft == 0 || dest == 0 {return}
+			land_pending(a, u, false)
 			native.imp_load(a, .A, vf, VU_P)
 			fclamp_gpr(a, .A, .C)
 			for k in u32(0) ..< 4 {
@@ -1457,6 +1584,7 @@ micro_upper :: proc(a: ^native.Asm, u: Unit, p: Pair, slow: ^map[string]int, kno
 	flags := p.flags // analyze's
 	fn := p.uw & 63
 	inline := fn < 0x30 || (fn >= 0x3c && ((p.uw >> 4) & 0x7c) | (p.uw & 3) < 0x30)
+	if upper_reads_q(p.uw) {land_pending(a, u, true)}
 	if inline && op(a, u, p.uw, flags, known) {return}
 	if known != nil {known^ = KNOWN_NONE}
 	if fn & 0x3c != 0x3c {
@@ -1488,15 +1616,22 @@ micro_pair :: proc(a: ^native.Asm, u: Unit, p: Pair, pc: u32, slow: ^map[string]
 			}
 		}
 	}
-	// vu.vu_q_due: merge q_flags into status if VU_Q_DUE is set, and clear it.
+	// vu.vu_land's I and D: merge q_flags into status if they are pending
+	// and the cycle has reached VU_Q_FLAGS before Q's, and clear the bit.
+	// The pair's Q waits (pair_mid) all at or below Q_FLAGS need no
+	// cycle compare.
 	set_due :: proc(a: ^native.Asm, u: Unit, due: bool) {
 		if !due {return}
 		vf := IMPORTS[u][.Vf]
 		none := native.new_label(a)
-		native.imp_load(a, .A, vf, VU_Q_DUE)
-		native.br_zero(a, .A, none)
-		native.mov_imm(a, .A, 0)
-		native.imp_store(a, vf, .A, VU_Q_DUE)
+		native.imp_load(a, .C, vf, VU_PEND)
+		native.alu_imm(a, .And, .C, PEND_FLAGS)
+		native.br_zero(a, .C, none)
+		if pair_mid.q >> (Q_FLAGS + 1) != 0 {
+			cycle_since(a, u, .A, .B, VU_Q_AT, Q_FLAGS)
+			native.br_cmp_imm(a, .Lt, .A, 0, none)
+		}
+		pend_clear(a, u, PEND_FLAGS)
 		native.imp_load(a, .A, vf, VU_Q_FLAGS)
 		status_merge(a, u, .A)
 		native.bind(a, none)
@@ -1559,82 +1694,59 @@ micro_wait_pair :: proc(a: ^native.Asm, u: Unit, p: Pair, pc: u32, slow: ^map[st
 	vf := IMPORTS[u][.Vf]
 	// The pair's cycle, as emit_wait_pair counts it, added later
 	// (cycle_flush).
-	if u == .VU1 && kick_timed {cycle_pend += 1}
+	if counted {cycle_pend += 1}
 	slow_pair := p.mode == .Slow && !p.ibit
 	mid, stalls := stall_waits(p, w)
+	pair_mid = mid
 	if !slow_pair && stalls &~ 1 != 0 {
-		// The stall: vu_wait for its cycles, known or q_wait, or p_wait - 1.
+		// The stall, as vu_before: vu_wait until Q's cycle, or until one
+		// cycle before P's, while it is pending.
 		skip := native.new_label(a)
-		switch {
-		case stalls & (stalls - 1) == 0:
+		if stalls & (stalls - 1) == 0 {
 			native.mov_imm(a, .A, u32(intrinsics.count_trailing_zeros(stalls)))
-		case q_waits(p):
-			native.imp_load(a, .A, vf, VU_Q_WAIT)
-			native.br_zero(a, .A, skip)
-		case:
-			native.imp_load(a, .A, vf, VU_P_WAIT)
-			native.br_cmp_imm(a, .Ltu, .A, 2, skip)
-			native.alu_imm(a, .Sub, .A, 1)
+		} else {
+			q := q_waits(p)
+			native.imp_load(a, .C, vf, VU_PEND)
+			native.alu_imm(a, .And, .C, PEND_Q if q else PEND_P)
+			native.br_zero(a, .C, skip)
+			// A = at - now (- 1 for P): the cycles to stall, if above 0.
+			native.imp_load(a, .A, vf, VU_Q_AT if q else VU_P_AT)
+			native.imp_load(a, .B, vf, VU_CYCLE)
+			native.alu(a, .Sub, .A, .B)
+			if n := cycle_pend + (0 if q else 1); n != 0 {native.alu_imm(a, .Sub, .A, n)}
+			native.br_cmp_imm(a, .Le, .A, 0, skip)
 		}
 		native.call(a, IMPORTS[u][.Wait], .A)
 		native.bind(a, skip)
 	}
-	if !slow_pair && p_issue(p) != 0 && w.p != 1 {
-		// An EFU op lands the pending P before it starts its own.
+	if !slow_pair && p_issue(p) != 0 && has_p {
+		// An EFU op lands the pending P before it starts its own, as
+		// vu_before: the stall has left at most one cycle.
 		none := native.new_label(a)
-		native.imp_load(a, .A, vf, VU_P_WAIT)
-		native.br_zero(a, .A, none)
+		native.imp_load(a, .C, vf, VU_PEND)
+		native.alu_imm(a, .And, .C, PEND_P)
+		native.br_zero(a, .C, none)
 		native.imp_load(a, .A, vf, VU_P_NEXT)
 		native.imp_store(a, vf, .A, VU_P)
-		native.mov_imm(a, .A, 0)
-		native.imp_store(a, vf, .A, VU_P_WAIT)
+		pend_clear(a, u, PEND_P)
 		native.bind(a, none)
 	}
 	micro_pair(a, u, p, pc, slow, known, !slow_pair && q_due(p, w))
 	if slow_pair {return}
-	mid = issue_waits(p, mid)
-	// One cycle of a wait whose values before it are m: the value at reg
-	// lands from next when the wait at wait reaches 0, and with flags the
-	// I and D bits fall due (VU_Q_DUE) when it reaches Q_FLAGS.
-	tick :: proc(a: ^native.Asm, u: Unit, m: u64, wait, next, reg: u32, flags: bool) {
+	// An issue starts its value's wait, as vu.vu_q_issue and vu_p_issue
+	// (div and efu have stored the value and I and D): it lands lat cycles
+	// on. Nothing runs per pair after that: its readers land it.
+	issue :: proc(a: ^native.Asm, u: Unit, at, bits, lat: u32) {
 		vf := IMPORTS[u][.Vf]
-		if m == 1 {return} // none pending
-		if m & 1 == 0 && m & (m - 1) == 0 { // one wait, known
-			left := u32(intrinsics.count_trailing_zeros(m)) - 1
-			if left == 0 {
-				native.imp_load(a, .A, vf, next)
-				native.imp_store(a, vf, .A, reg)
-			}
-			native.mov_imm(a, .A, left)
-			native.imp_store(a, vf, .A, wait)
-			if flags && left == Q_FLAGS {
-				native.mov_imm(a, .A, 1)
-				native.imp_store(a, vf, .A, VU_Q_DUE)
-			}
-			return
-		}
-		done := native.new_label(a)
-		native.imp_load(a, .A, vf, wait)
-		native.br_zero(a, .A, done)
-		native.alu_imm(a, .Sub, .A, 1)
-		native.imp_store(a, vf, .A, wait)
-		if flags && m & (u64(1) << (Q_FLAGS + 1)) != 0 {
-			land := native.new_label(a)
-			native.br_zero(a, .A, land)
-			native.br_cmp_imm(a, .Ne, .A, Q_FLAGS, done)
-			native.mov_imm(a, .A, 1)
-			native.imp_store(a, vf, .A, VU_Q_DUE)
-			native.jmp(a, done)
-			native.bind(a, land)
-		} else {
-			native.br_zero(a, .A, done, nonzero = true)
-		}
-		native.imp_load(a, .A, vf, next)
-		native.imp_store(a, vf, .A, reg)
-		native.bind(a, done)
+		native.imp_load(a, .A, vf, VU_CYCLE)
+		native.alu_imm(a, .Add, .A, cycle_pend + lat)
+		native.imp_store(a, vf, .A, at)
+		native.imp_load(a, .A, vf, VU_PEND)
+		native.alu_imm(a, .Or, .A, bits)
+		native.imp_store(a, vf, .A, VU_PEND)
 	}
-	tick(a, u, mid.q, VU_Q_WAIT, VU_Q_NEXT, VU_Q, true)
-	tick(a, u, mid.p, VU_P_WAIT, VU_P_NEXT, VU_P, false)
+	if l := q_issue(p); l != 0 {issue(a, u, VU_Q_AT, PEND_Q | PEND_FLAGS, l)}
+	if l := p_issue(p); l != 0 {issue(a, u, VU_P_AT, PEND_P, l)}
 }
 
 // T = whether branch lw is taken, as 0 or 1, or for JR and JALR its
@@ -1754,6 +1866,13 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	defer kick_timed = saved
 	cycle_pend = 0
 	pairs, target := analyze(words, ext, entries, u, status)
+	has_q, has_p = false, false
+	for p, i in pairs {
+		if ext != nil && !ext[i] {continue}
+		has_q ||= q_issue(p) != 0
+		has_p ||= p_issue(p) != 0
+	}
+	counted = (u == .VU1 && kick_timed) || has_q || has_p
 	delayed, _ := delay_pairs(pairs, ext)
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
 	run_pc := IMPORTS[u][.Run_Pc]
@@ -1877,12 +1996,7 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 				lap := native.new_label(a)
 				native.imp_load(a, .A, run_pc)
 				native.br_cmp_imm(a, .Ne, .A, p.head | PARK_BIT, lap)
-				native.imp_load(a, .A, vf, VU_Q_WAIT)
-				native.imp_load(a, .B, vf, VU_P_WAIT)
-				native.alu(a, .Or, .A, .B)
-				native.imp_load(a, .B, vf, VU_Q_DUE)
-				native.alu(a, .Or, .A, .B)
-				native.br_zero(a, .A, lap, nonzero = true)
+				if has_q || has_p {park_settle(a, u, u32(carry_go), lap)}
 				cycle_add(a, u, carry_go)
 				leave(a, exit, p.head | PARK_BIT)
 				native.bind(a, lap)

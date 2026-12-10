@@ -625,7 +625,7 @@ q_latency :: proc() {
 	call := proc(v: ^vu.Vu, addr: u32) {
 		v.vf[1].f, v.vf[2].f = {2, 4, 8, 16}, {1, 1, 1, 1}
 		for r in 3 ..< 16 {v.vf[r] = {}}
-		v.q, v.q_wait = 3, 0
+		v.q, v.pend = 3, 0
 		v.status = 0
 		vu.vu_op(v, 0x4a000038 | (addr / 8) << 6) // VCALLMS
 	}
@@ -643,7 +643,7 @@ q_latency :: proc() {
 		q: f32,
 	}{{3, 3}, {4, 3}, {5, 3}, {6, 0.5}, {7, 0.5}, {8, 0.5}, {9, 0.25}, {10, 0.25}, {11, 2}, {12, 0.5}, {13, 0.5}, {14, 0.5}}
 	for w in want {if v.vf[w.r].f.x != w.q {fail("Q latency: vf%d.x = %v, want %v", w.r, v.vf[w.r].f.x, w.q)}}
-	if v.q != 0.25 || v.q_wait != 0 {fail("Q latency: Q %v wait %d at the end, want 0.25 0", v.q, v.q_wait)}
+	if v.q != 0.25 || v.pend != 0 {fail("Q latency: Q %v pend %d at the end, want 0.25 0", v.q, v.pend)}
 
 	// B over a pair into the window: the pairs run count, so pair 7 is
 	// DIV +6 and pair 8 DIV +7.
@@ -655,7 +655,7 @@ q_latency :: proc() {
 	// A macro VDIV is seen by the next macro op.
 	v.vf[1].f.x, v.vf[2].f.x, v.q = 1, 4, 3
 	vu.vu0_macro(0x4a0003bc | 2 << 16 | 1 << 11) // VDIV Q, vf1x, vf2x
-	if v.q != 0.25 || v.q_wait != 0 {fail("macro VDIV: Q %v wait %d, want 0.25 0", v.q, v.q_wait)}
+	if v.q != 0.25 || v.pend != 0 {fail("macro VDIV: Q %v pend %d, want 0.25 0", v.q, v.pend)}
 }
 
 // Stalls and the FDIV and EFU timing (PCSX2 microVU: Analyze.inl
@@ -693,7 +693,7 @@ stalls :: proc() {
 		v.vi[2] = 0xffff
 		v.mac, v.status, v.clip = 0, 0, 0
 		v.old_mac, v.old_status, v.old_clip = {}, {}, {}
-		v.q, v.q_wait = 3, 0
+		v.q, v.pend = 3, 0
 		vu.vu_op(v, 0x4a000038 | (addr / 8) << 6) // VCALLMS
 	}
 	v := &vu.vu0
@@ -730,7 +730,7 @@ stalls :: proc() {
 	// The E bit's end sets them.
 	put_pairs(0xa00, {DIV_0, NOP_U | E}, nops)
 	call(0xa00)
-	if v.status & 0x830 != 0x820 || v.q_wait != 0 {fail("DIV D at the end: status %x wait %d, want 820 0", v.status, v.q_wait)}
+	if v.status & 0x830 != 0x820 || v.pend != 0 {fail("DIV D at the end: status %x pend %d, want 820 0", v.status, v.pend)}
 	// Back-to-back: the second DIV's stall sets the first's D, its own
 	// clears it, leaving only the sticky bit. The FSAND 4 pairs after the
 	// second DIV sees the sticky bit its stall set.
@@ -761,7 +761,7 @@ stalls :: proc() {
 		u.vi = {}
 		u.vi[2] = 0xffff
 		u.mac, u.old_mac = 0, {}
-		u.p, u.p_wait = 1, 0
+		u.p, u.pend = 1, 0
 		mpg(&vu.vifs[1], code)
 		vu.vu1_start(0)
 	}
@@ -772,7 +772,7 @@ stalls :: proc() {
 		for _ in 0 ..< l[1] - 2 {append(&code, NOP_L, NOP_U)}
 		append(&code, mfp(3), NOP_U, mfp(4), NOP_U, NOP_L, NOP_U | E, NOP_L, NOP_U)
 		call1(code[:])
-		if u.vf[3].f.x != 1 || u.vf[4].f.x != u.p || u.p == 1 || u.p_wait != 0 {
+		if u.vf[3].f.x != 1 || u.vf[4].f.x != u.p || u.p == 1 || u.pend != 0 {
 			fail("EFU %x latency %d: P at -1 %v, at it %v, end %v", l[0], l[1], u.vf[3].f.x, u.vf[4].f.x, u.p)
 		}
 	}
@@ -787,7 +787,65 @@ stalls :: proc() {
 	// the end.
 	code2 := [?]u32{ESQRT, NOP_U, ERCPR, NOP_U, mfp(6), NOP_U, NOP_L, NOP_U | E, NOP_L, NOP_U}
 	call1(code2[:])
-	if u.vf[6].f.x != f32(1.4142135) || u.p != 0.5 || u.p_wait != 0 {fail("EFU after EFU: MFP %v P %v wait %d, want 1.4142135 0.5 0", u.vf[6].f.x, u.p, u.p_wait)}
+	if u.vf[6].f.x != f32(1.4142135) || u.p != 0.5 || u.pend != 0 {fail("EFU after EFU: MFP %v P %v pend %d, want 1.4142135 0.5 0", u.vf[6].f.x, u.p, u.pend)}
+}
+
+// Q, P and status I and D read at every distance from their issue and
+// after a stall at every distance (vu_programs.qp_programs), on VU1 in the
+// interpreter from a fixed state: a hash of each program's vf, vi, Q, P,
+// MAC and status must be the one the countdown timing gave (main 20a209f,
+// before Q and P landed at their cycles). A mismatch prints the table.
+@(private = "file")
+qp_faithful :: proc() {
+	// Hashes from main 20a209f, which ticked q_wait/p_wait down each pair.
+	WANT := []u64{
+		0xa2d807d0139a427f, 0xbce94e42b91bc5cb, 0xbce94e42b91bc5cb, 0xbce94e42b91bc5cb,
+		0x030ed270c9b8fdab, 0x030ed270c9b8fdab, 0x030ed270c9b8fdab, 0x030ed270c9b8fdab,
+		0x030ed270c9b8fdab, 0xd43a84e687a21a38, 0x9dd01d918bb40f2d, 0x90009480daa435f5,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xaaaba556bdf88762, 0xef56e2d8d78ae1db,
+		0xf37c3769fba1431f, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x8e7262f318e88762,
+		0x0c71af7e4b688762, 0x8e7262f318e88762, 0x0c71af7e4b688762,
+	}
+	u := &vu.vu1
+	progs := vu_programs.qp_programs()
+	got := make([]u64, len(progs), context.temp_allocator)
+	for w, k in progs {
+		vu.vu_drain(u)
+		u.vf[0].f = {0, 0, 0, 1}
+		for r in 1 ..< 32 {u.vf[r].f = {f32(r) - 7.5, f32(r) * 0.25, -f32(r), f32(r) + 1}}
+		u.vf[1].f.x = 0 // DIV vf0.w / vf1.x: D; SQRT and RSQRT of vf1.y and vf1.w: neither
+		u.vf[1].f.y = -4 // SQRT of a negative: I
+		u.vi = {}
+		u.vi[2] = 0xffff
+		u.mac, u.status, u.clip = 0, 0, 0
+		u.old_mac, u.old_status, u.old_clip = {}, {}, {}
+		u.q, u.p = 3, 5
+		mpg(&vu.vifs[1], w)
+		vu.vu1_start(0)
+		h := u64(0xcbf29ce484222325)
+		mix :: proc(h: ^u64, x: u32) {h^ = (h^ ~ u64(x)) * 0x100000001b3}
+		for r in 0 ..< 32 {for l in 0 ..< 4 {mix(&h, u.vf[r].u[l])}}
+		for r in 0 ..< 16 {mix(&h, u32(u.vi[r]))}
+		mix(&h, transmute(u32)u.q)
+		mix(&h, transmute(u32)u.p)
+		mix(&h, u.mac)
+		mix(&h, u.status)
+		got[k] = h
+	}
+	if !slice.equal(got, WANT[:]) {
+		fmt.eprintln("qp_faithful got:")
+		for h in got {fmt.eprintf("0x%016x, ", h)}
+		fmt.eprintln()
+		fail("Q and P timing: %d programs, %d hashes wanted, the table above differs", len(got), len(WANT))
+	}
 }
 
 @(private = "file")
@@ -2444,6 +2502,7 @@ main :: proc() {
 	flag_delay()
 	q_latency()
 	stalls()
+	qp_faithful()
 	ibit()
 	vif_head()
 	tops_wrap()

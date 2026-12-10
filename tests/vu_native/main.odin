@@ -4,7 +4,7 @@
 // function of its own and loaded with the runtime's imports. From the same
 // random state, the native function and the interpreter must leave the same
 // vf, vi, ACC, Q, P, I, R, CLIP, MAC, the pending DIV's I and D bits
-// (q_flags, q_due), memory and stopping pc; status too on VU0, and on VU1
+// (q_flags), what is pending and when it lands (pend, q_at, p_at), memory and stopping pc; status too on VU0, and on VU1
 // in a program that reads it (FSEQ, FSAND, FSOR), as compiled code computes
 // it there. Every native run must end the program, no program may call
 // the interpreter but for its status reads, and a run from
@@ -77,9 +77,10 @@ random_state :: proc(init: ^vu.Vu, mem: []u32) {
 	init.vi[2] = 0xffff
 	init.i = transmute(f32)rnd()
 	init.q = transmute(f32)rnd()
-	init.q_next, init.q_wait = transmute(f32)rnd(), 0 // as a microprogram starts: no Q pending
-	init.q_flags, init.q_due = rand.uint32() & 0x30, 0 // a stale DIV's bits, none due
-	init.p_next, init.p_wait = transmute(f32)rnd(), 0 // nor P
+	init.q_next, init.pend = transmute(f32)rnd(), 0 // as a microprogram starts: nothing pending
+	init.q_flags = rand.uint32() & 0x30 // a stale DIV's bits
+	init.p_next = transmute(f32)rnd()
+	init.q_at, init.p_at = rand.uint32(), rand.uint32() // stale cycles
 	init.vih = {} // nor a pair run before it (the branch VI delay's history)
 	init.p = transmute(f32)rnd()
 	init.mac = rand.uint32() & 0xffff
@@ -103,10 +104,13 @@ same_regs :: proc(got, want: ^vu.Vu, status: u32) -> bool {
 	same := got.vi == want.vi && got.acc.u == want.acc.u
 	for r in 0 ..< 32 {same &&= got.vf[r].u == want.vf[r].u}
 	same &&= transmute(u32)got.q == transmute(u32)want.q && transmute(u32)got.p == transmute(u32)want.p
-	same &&= transmute(u32)got.q_next == transmute(u32)want.q_next && got.q_wait == want.q_wait
-	same &&= transmute(u32)got.p_next == transmute(u32)want.p_next && got.p_wait == want.p_wait
+	// A due cycle is state only while its value is pending, and counts
+	// from the cycle (a parked loop runs a different count of laps).
+	q_pend, p_pend := want.pend & (vu.VU_PEND_Q | vu.VU_PEND_FLAGS) != 0, want.pend & vu.VU_PEND_P != 0
+	same &&= transmute(u32)got.q_next == transmute(u32)want.q_next && (!q_pend || got.q_at - got.cycle == want.q_at - want.cycle)
+	same &&= transmute(u32)got.p_next == transmute(u32)want.p_next && (!p_pend || got.p_at - got.cycle == want.p_at - want.cycle)
 	same &&= transmute(u32)got.i == transmute(u32)want.i && got.r == want.r && got.clip == want.clip && got.mac == want.mac
-	same &&= got.q_flags == want.q_flags && got.q_due == want.q_due
+	same &&= got.q_flags == want.q_flags && got.pend == want.pend
 	return same && (got.status ~ want.status) & status == 0
 }
 
@@ -700,8 +704,8 @@ test_park :: proc(arch: native.Arch) -> (fails: int) {
 		v.acc.f = {}
 		v.vi = 1
 		v.vi[0] = 0
-		v.q, v.q_next, v.q_wait, v.q_flags, v.q_due = 5, 0, 0, 0, 0
-		v.p, v.p_next, v.p_wait = 0, 0, 0
+		v.q, v.q_next, v.q_flags, v.pend = 5, 0, 0, 0
+		v.p, v.p_next = 0, 0
 		v.vih = {}
 		v.mac, v.clip, v.status = 0xffff, 0, 0
 		v.old_mac, v.old_status, v.old_clip = v.mac, v.status, v.clip
@@ -733,9 +737,9 @@ test_park :: proc(arch: native.Arch) -> (fails: int) {
 		start(v)
 		nr.pc, nr.budget = vu_programs.PARK_DIV, BUDGET
 		run0()
-		if u32(nr.pc) != vu_programs.PARK_DIV_LOOP | PARK_BIT || nr.budget >= BUDGET - 1 || v.q_wait | v.p_wait | v.q_due != 0 || v.q != 2 {
-			fail(&fails, fmt.tprintf("a direct call with a DIV before the loop: pc %08x, budget %d, Q wait %d due %d, Q %v; want %08x, under %d, 0 0, 2",
-				u32(nr.pc), nr.budget, v.q_wait, v.q_due, v.q, u32(vu_programs.PARK_DIV_LOOP | PARK_BIT), BUDGET - 1))
+		if u32(nr.pc) != vu_programs.PARK_DIV_LOOP | PARK_BIT || nr.budget >= BUDGET - 1 || v.pend != 0 || v.q != 2 {
+			fail(&fails, fmt.tprintf("a direct call with a DIV before the loop: pc %08x, budget %d, pend %d, Q %v; want %08x, under %d, 0, 2",
+				u32(nr.pc), nr.budget, v.pend, v.q, u32(vu_programs.PARK_DIV_LOOP | PARK_BIT), BUDGET - 1))
 		}
 		v, nr = &vu.vu1, &vu.native_run[1]
 		start(v)
@@ -838,8 +842,7 @@ test_park :: proc(arch: native.Arch) -> (fails: int) {
 		}
 		if !same {
 			fail(&fails, fmt.tprintf("%s, native: parked %v, VPU-STAT %d, tpc %04x, older MAC %04x; interpreted: parked %v, VPU-STAT %d, tpc %04x, older MAC %04x; same registers %v",
-				NAMES[k], g.parked, g.stat, g.v.tpc, g.v.old_mac, w.parked, w.stat, w.v.tpc, w.v.old_mac, same_regs(&g.v, &w.v, vu.VU_STATUS_ALL)))
-		}
+				NAMES[k], g.parked, g.stat, g.v.tpc, g.v.old_mac, w.parked, w.stat, w.v.tpc, w.v.old_mac, same_regs(&g.v, &w.v, vu.VU_STATUS_ALL)))		}
 	}
 	return
 }

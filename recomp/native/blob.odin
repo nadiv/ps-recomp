@@ -48,7 +48,9 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // 16: the header ends with the fault table's length and RAM's outside
 // bits, the table after the pool; x86-64 SysV code made on Linux is arch 5
 // (blob_arch), its EE loads untested (Asm.fastmem).
-BLOB_VERSION :: 16
+// 17: VU code lands Q and P at their cycles (ps2/vu Vu.pend, q_at, p_at),
+// its readers first, not by a countdown each pair.
+BLOB_VERSION :: 17
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {

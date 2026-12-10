@@ -520,11 +520,11 @@ stall_waits :: proc(p: Pair, w: Waits) -> (after: Waits, stalls: u64) {
 	after = w
 	switch {
 	case q_waits(p):
-		// q_wait cycles, landing Q.
+		// Until Q's cycle (q_at), landing Q.
 		stalls = w.q
 		after.q = 1
 	case p_waits(p):
-		// p_wait - 1 cycles, leaving at most 1.
+		// Until one cycle before P's (p_at), leaving at most 1.
 		stalls = w.p >> 1 &~ 1 | u64(w.p & 3 != 0)
 		after.p = w.p & 1 | u64(w.p &~ 1 != 0) << 1
 		if p_issue(p) != 0 {after.p = 1} // lands the pending P
@@ -552,8 +552,8 @@ issue_waits :: proc(p: Pair, w: Waits) -> Waits {
 }
 
 // Whether pair p, starting with waits w, can find status I and D due from
-// the FDIV unit (vu.vu_q_due) once its stall is done: the last tick left
-// Q's wait at Q_FLAGS, or a stall can carry a longer wait down to it.
+// the FDIV unit (vu.vu_resolve) once its stall is done: Q's wait is at
+// Q_FLAGS, or a stall can carry a longer wait down to it.
 @(private)
 q_due :: proc(p: Pair, w: Waits) -> bool {
 	_, stalls := stall_waits(p, w)
@@ -561,7 +561,9 @@ q_due :: proc(p: Pair, w: Waits) -> bool {
 }
 
 // The waits after pair p, from those it starts with, w: vu_before, the
-// op, then vu_tick.
+// op, then a cycle on. A wait here is the cycles left until the value's
+// cycle (vu.Vu q_at, p_at), so these sets prove at compile time where it
+// has landed.
 @(private)
 waits_after :: proc(p: Pair, w: Waits) -> Waits {
 	mid, _ := stall_waits(p, w)

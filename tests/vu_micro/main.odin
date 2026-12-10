@@ -3,8 +3,8 @@
 // tests/vu_macro: this program generates cases/main.odin, one run_<n> per
 // program and unit, then runs it with `odin run`. Each program runs from
 // random state, once in the interpreter and once compiled, and must leave
-// vf, vi, ACC, MAC, Q, P, the pending DIV's I and D bits (q_flags, q_due)
-// and memory the same. Every program runs on VU1 and on VU0; status must
+// vf, vi, ACC, MAC, Q, P, the pending DIV's I and D bits (q_flags), what
+// is pending and when it lands (pend, q_at, p_at) and memory the same. Every program runs on VU1 and on VU0; status must
 // match too on VU0, and on VU1 in a program that reads it (FSEQ, FSAND,
 // FSOR), where compiled VU1 code computes it.
 // The seed is fixed, so a run is reproducible. cases/ is generated, not
@@ -234,9 +234,10 @@ main :: proc() {
 			init.vi[2] = 0xffff
 			init.i = transmute(f32)rnd()
 			init.q = transmute(f32)rnd()
-			init.q_next, init.q_wait = transmute(f32)rnd(), 0 // as a microprogram starts: no Q pending
-			init.q_flags, init.q_due = rand.uint32() & 0x30, 0 // a stale DIV's bits, none due
-			init.p_next, init.p_wait = transmute(f32)rnd(), 0 // nor P
+			init.q_next, init.pend = transmute(f32)rnd(), 0 // as a microprogram starts: nothing pending
+			init.q_flags = rand.uint32() & 0x30 // a stale DIV's bits
+			init.p_next = transmute(f32)rnd()
+			init.q_at, init.p_at = rand.uint32(), rand.uint32() // stale cycles
 			init.vih = {} // nor a pair run before it (the branch VI delay's history)
 			init.p = transmute(f32)rnd()
 			init.mac = rand.uint32() & 0xffff
@@ -274,9 +275,9 @@ main :: proc() {
 			if !c.vu0 && c.status & 0x30 != 0 && want.status & 0x30 != 0 {vu1_set += 1}
 			same := exit == want_exit && pc == want.tpc && got.vi == want.vi && got.acc.u == want.acc.u && got.mac == want.mac
 			same &&= transmute(u32)got.q == transmute(u32)want.q && transmute(u32)got.p == transmute(u32)want.p && slice.equal(mem, mem_want)
-			same &&= transmute(u32)got.q_next == transmute(u32)want.q_next && got.q_wait == want.q_wait
-			same &&= transmute(u32)got.p_next == transmute(u32)want.p_next && got.p_wait == want.p_wait
-			same &&= got.q_flags == want.q_flags && got.q_due == want.q_due
+			same &&= transmute(u32)got.q_next == transmute(u32)want.q_next && got.q_at == want.q_at
+			same &&= transmute(u32)got.p_next == transmute(u32)want.p_next && got.p_at == want.p_at
+			same &&= got.q_flags == want.q_flags && got.pend == want.pend
 			same &&= (got.status ~ want.status) & c.status == 0
 			for k in 0 ..< 32 {same &&= got.vf[k].u == want.vf[k].u}
 			same &&= !c.vu0 || vu_programs.vu1_same(&vu.vu1, &vu1_want)
@@ -359,8 +360,8 @@ park :: proc() -> (fails: int) {
 		for r in 1 ..< 32 {v.vf[r].f = {f32(r), f32(r) + 1, -f32(r), 0}}
 		v.vi = 1
 		v.vi[0] = 0
-		v.q, v.q_next, v.q_wait, v.q_flags, v.q_due = 5, 0, 0, 0, 0
-		v.p, v.p_next, v.p_wait = 0, 0, 0
+		v.q, v.q_next, v.q_flags, v.pend = 5, 0, 0, 0
+		v.p, v.p_next = 0, 0
 		v.vih = {}
 		v.mac, v.clip, v.status = 0xffff, 0, 0
 		v.old_mac, v.old_status, v.old_clip = v.mac, v.status, v.clip
@@ -388,9 +389,9 @@ park :: proc() -> (fails: int) {
 	start(v)
 	budget = 1000
 	pc, exit = PARK_VU0(vu_programs.PARK_DIV, &budget)
-	if exit != .Park || pc != vu_programs.PARK_DIV_LOOP || budget >= 999 || v.q_wait | v.p_wait | v.q_due != 0 || v.q != 2 {
-		bad(&fails, "a direct call with a DIV before the loop: exit %v, pc %04x, budget %d, Q wait %d due %d, Q %v; want Park, %04x, under 999, 0 0, 2",
-			exit, pc, budget, v.q_wait, v.q_due, v.q, vu_programs.PARK_DIV_LOOP)
+	if exit != .Park || pc != vu_programs.PARK_DIV_LOOP || budget >= 999 || v.pend != 0 || v.q != 2 {
+		bad(&fails, "a direct call with a DIV before the loop: exit %v, pc %04x, budget %d, pend %d, Q %v; want Park, %04x, under 999, 0, 2",
+			exit, pc, budget, v.pend, v.q, vu_programs.PARK_DIV_LOOP)
 	}
 	start(v)
 	v.vi[8] = 1

@@ -117,7 +117,9 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // 15: an EE GPR's field is the slot r5900.GPR_SLOT gives it.
 // 16: the header counts fault sites (Native_Fault) and gives their RAM
 // test; an x86-64 SysV blob made on Linux is arch 5 (fastmem.odin).
-NATIVE_VERSION :: 16
+// 17: VU code lands Q and P at their cycles (ps2/vu Vu.pend, q_at, p_at),
+// not by a countdown each pair.
+NATIVE_VERSION :: 17
 // Bytes of the header: magic, version, arch, then the counts and sizes.
 NATIVE_HEADER :: 56
 

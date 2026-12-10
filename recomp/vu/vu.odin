@@ -613,9 +613,9 @@ FLAG_NAME := [Flag]string {
 
 // Emit pair p at pc, without its branch. Counts the halves that call the
 // interpreter in slow, by opcode. known, when not nil, tracks the clamped
-// lanes past it. due: status I and D can be due from the FDIV unit, set
-// once the flag shift has taken the status the pair starts with, as
-// vu.vu_q_due; vu_pair does it for a Slow pair.
+// lanes past it. due: Q, P, and status I and D can be due, landed once the
+// flag shift has taken the status the pair starts with, as vu.vu_resolve;
+// vu_pair does it for a Slow pair.
 @(private = "file")
 emit_pair :: proc(sb: ^strings.Builder, p: Pair, pc: u32, unit: Unit, slow: ^map[string]int, known: ^Known, due: bool) {
 	// The keys outlive the temp allocator, which each program frees.
@@ -671,7 +671,7 @@ emit_pair :: proc(sb: ^strings.Builder, p: Pair, pc: u32, unit: Unit, slow: ^map
 		}
 	}
 	set_due :: proc(sb: ^strings.Builder, due: bool) {
-		if due {fmt.sbprintln(sb, "\t\t\tif v.q_due != 0 {v.status = (v.status &~ 0x30) | v.q_flags | v.q_flags << 6; v.q_due = 0}")}
+		if due {fmt.sbprintln(sb, "\t\t\tvu.vu_resolve(v)")}
 	}
 	if p.mode != .Slow && p.mode != .Lower_First {
 		shift(sb, p)
@@ -744,56 +744,42 @@ emit_branch :: proc(sb: ^strings.Builder, lw, pc, mask: u32, delayed: bool) {
 }
 
 // emit_pair, with the FDIV unit's and the EFU's latency around it for the
-// waits it starts with, w (demand_waits), as the runtime's vu_before and
-// vu_tick: before the pair a stall for a WAITQ, DIV-family op, WAITP or
-// EFU op (vu.vu_wait shifts the flags and moves Q and P on), and an EFU
-// op's landing of the pending P; after it, an issue starts its wait, a
-// pending one moves on, and a Q wait dropping to Q_FLAGS makes status I and
-// D due, for the next pair to set after its stall (emit_pair). vu_pair runs
-// all of it for a Slow pair.
+// waits it starts with, w (demand_waits), as the runtime's vu_before: a
+// stall for a WAITQ, DIV-family op, WAITP or EFU op (vu.vu_wait shifts the
+// flags), and an EFU op's landing of the pending P; in the pair, what is
+// due lands (emit_pair); after it, an issue starts its wait, as
+// vu.vu_q_issue and vu_p_issue. vu_pair runs all of it for a Slow pair.
+// Plain where native_program specializes: this code is a test's.
 @(private = "file")
 emit_wait_pair :: proc(sb: ^strings.Builder, p: Pair, pc: u32, unit: Unit, slow: ^map[string]int, known: ^Known, w: Waits) {
 	slow_pair := p.mode == .Slow && !p.ibit
 	// The pair's cycle, as the interpreter counts it (vu_interp), for the
-	// GIF's reads of a kicked packet (vu.vu1_kick_store).
-	if unit == .VU1 && kick_timed {fmt.sbprintln(sb, "\t\t\tv.cycle += 1")}
-	mid, stalls := stall_waits(p, w)
+	// GIF's reads of a kicked packet (vu.vu1_kick_store) and the cycles Q
+	// and P land at.
+	if (unit == .VU1 && kick_timed) || emit_issues {fmt.sbprintln(sb, "\t\t\tv.cycle += 1")}
+	_, stalls := stall_waits(p, w)
 	if !slow_pair && stalls &~ 1 != 0 {
 		known_stall := stalls & (stalls - 1) == 0
 		s := intrinsics.count_trailing_zeros(stalls)
 		switch {
 		case known_stall: fmt.sbprintfln(sb, "\t\t\tvu.vu_wait(v, %d)", s)
-		case q_waits(p): fmt.sbprintln(sb, "\t\t\tif v.q_wait != 0 {vu.vu_wait(v, v.q_wait)}")
-		case: fmt.sbprintln(sb, "\t\t\tif v.p_wait > 1 {vu.vu_wait(v, v.p_wait - 1)}")
+		case q_waits(p): fmt.sbprintln(sb, "\t\t\tif v.pend & 1 != 0 && i32(v.q_at - v.cycle) > 0 {vu.vu_wait(v, v.q_at - v.cycle)}")
+		case: fmt.sbprintln(sb, "\t\t\tif v.pend & 4 != 0 && i32(v.p_at - v.cycle) > 1 {vu.vu_wait(v, v.p_at - v.cycle - 1)}")
 		}
 	}
-	if !slow_pair && p_issue(p) != 0 && w.p != 1 {
-		fmt.sbprintln(sb, "\t\t\tif v.p_wait != 0 {v.p, v.p_wait = v.p_next, 0}")
+	if !slow_pair && p_issue(p) != 0 {
+		fmt.sbprintln(sb, "\t\t\tif v.pend & 4 != 0 {v.p = v.p_next; v.pend &~= 4}")
 	}
-	emit_pair(sb, p, pc, unit, slow, known, !slow_pair && q_due(p, w))
+	emit_pair(sb, p, pc, unit, slow, known, !slow_pair && emit_issues)
 	if slow_pair {return}
-	mid = issue_waits(p, mid)
-	tick :: proc(sb: ^strings.Builder, m: u64, wait, next, reg: string, flags: bool) {
-		if m == 1 {return} // none pending
-		if m & 1 == 0 && m & (m - 1) == 0 { // one wait, known
-			left := intrinsics.count_trailing_zeros(m) - 1
-			if left == 0 {
-				fmt.sbprintfln(sb, "\t\t\tv.%s, v.%s = v.%s, 0", reg, wait, next)
-				return
-			}
-			fmt.sbprintfln(sb, "\t\t\tv.%s = %d", wait, left)
-			if flags && left == Q_FLAGS {fmt.sbprintln(sb, "\t\t\tv.q_due = 1")}
-			return
-		}
-		fmt.sbprintf(sb, "\t\t\tif v.%s != 0 {{v.%s -= 1; if v.%s == 0 {{v.%s = v.%s}", wait, wait, wait, reg, next)
-		if flags && m & (u64(1) << (Q_FLAGS + 1)) != 0 {
-			fmt.sbprintf(sb, " else if v.%s == %d {{v.q_due = 1}", wait, Q_FLAGS)
-		}
-		fmt.sbprintln(sb, "}")
-	}
-	tick(sb, mid.q, "q_wait", "q_next", "q", true)
-	tick(sb, mid.p, "p_wait", "p_next", "p", false)
+	if l := q_issue(p); l != 0 {fmt.sbprintfln(sb, "\t\t\tv.q_at = v.cycle + %d; v.pend |= 3", l)}
+	if l := p_issue(p); l != 0 {fmt.sbprintfln(sb, "\t\t\tv.p_at = v.cycle + %d; v.pend |= 4", l)}
 }
+
+// Whether the program emit_program compiles issues a DIV-family or EFU op:
+// its pairs count Vu.cycle and land what is due.
+@(private = "file")
+emit_issues: bool
 
 @(private = "file")
 emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, entries: []u32, unit: Unit, status: u32, slow: ^map[string]int, timed: bool) {
@@ -804,6 +790,10 @@ emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, en
 	pairs, target := analyze(words, ext, entries, unit, status)
 	delayed, enter := delay_pairs(pairs, ext)
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
+	emit_issues = false
+	for p, i in pairs {
+		if in_ext(ext, i) && (q_issue(p) != 0 || p_issue(p) != 0) {emit_issues = true}
+	}
 	// A pair reached only by falling through from one whose known lanes
 	// are not KNOWN_NONE gets no case label, so the lanes carry into it.
 	// Without entries (emit_micro's default) every pair keeps its label.
@@ -855,7 +845,7 @@ emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, en
 			switch p.lap {
 			case .None:
 			case .Back:
-				fmt.sbprintfln(sb, "\t\t\t\tif lap == 0x%04x && v.q_wait | v.p_wait | v.q_due == 0 {{return 0x%04x, .Park}", p.head, p.head)
+				fmt.sbprintfln(sb, "\t\t\t\tif lap == 0x%04x && vu.vu_settled(v) {{return 0x%04x, .Park}", p.head, p.head)
 				fmt.sbprintfln(sb, "\t\t\t\tlap = 0x%04x", p.head)
 			case .Exit:
 				fmt.sbprintln(sb, "\t\t\t\tlap = ~u32(0)")
