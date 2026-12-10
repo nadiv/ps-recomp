@@ -1293,7 +1293,7 @@ divide :: proc(a: ^Asm, signed: bool, lo, hi: u32) {
 // comes back in A. The cached fields go to the state for it and come back
 // after.
 call :: proc(a: ^Asm, name: string, args: ..Reg) {
-	call_leave(a, "", name, ..args)
+	call_leave(a, nil, name, ..args)
 }
 
 // call, of a procedure that runs no float op that rounds (moves and
@@ -1302,13 +1302,13 @@ call :: proc(a: ^Asm, name: string, args: ..Reg) {
 call_no_float :: proc(a: ^Asm, name: string, args: ..Reg) {
 	saved := a.round_zero
 	a.round_zero = false
-	call_leave(a, "", name, ..args)
+	call_leave(a, nil, name, ..args)
 	a.round_zero = saved
 }
 
-// call; then, with leave not "", when the byte at import `leave` is set,
-// leave the function at once (call_after).
-call_leave :: proc(a: ^Asm, leave, name: string, args: ..Reg) {
+// call; then, with leave given, when the state byte at offset leave is
+// set, leave the function at once (call_after).
+call_leave :: proc(a: ^Asm, leave: Maybe(u32), name: string, args: ..Reg) {
 	assert(len(args) <= 3, "native: too many arguments")
 	cache_sync(a, true)
 	switch a.arch {
@@ -1345,7 +1345,7 @@ inline_jump :: proc(a: ^Asm, c: Wasm_Call, t: Reg) {
 // as the runtime's call table does, so the callee's prologue is entered the
 // same way. As call, the cached fields go to the state and come back after,
 // and leave is call_leave's.
-call_func :: proc(a: ^Asm, l: Label, leave := "") {
+call_func :: proc(a: ^Asm, l: Label, leave: Maybe(u32) = nil) {
 	cache_sync(a, true)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
@@ -1374,15 +1374,21 @@ tail_func :: proc(a: ^Asm, l: Label) {
 	}
 }
 
-// After a call: with leave not "", when the byte at import `leave` is set,
-// go to the epilogue past its write-back of the cached fields, which the
-// call already wrote and the callee may have changed since (an unwind
+// After a call: with leave given, when the state byte at that offset is
+// set, go to the epilogue past its write-back of the cached fields, which
+// the call already wrote and the callee may have changed since (an unwind
 // across native code, ps2 interp_call). Then the cached fields come back.
 @(private = "file")
-call_after :: proc(a: ^Asm, leave: string) {
-	if leave != "" {
-		assert(a.arch != .Wasm32, "native: call_leave on wasm32")
-		br_byte_clear(a, leave, "", a.leave, nonzero = true)
+call_after :: proc(a: ^Asm, leave: Maybe(u32)) {
+	if off, ok := leave.?; ok {
+		switch a.arch {
+		case .X64_SysV, .X64_Win:
+			x64_br_state_byte_set(a, off, a.leave)
+		case .Arm64:
+			a64_br_state_byte_set(a, off, a.leave)
+		case .Wasm32:
+			panic("native: call_leave on wasm32")
+		}
 	}
 	cache_sync(a, false)
 }
@@ -1782,6 +1788,18 @@ br_state64_below :: proc(a: ^Asm, off: u32, limit: string, l: Label) {
 		a64_br_state64_below(a, off, imp(a, limit), l)
 	case .Wasm32:
 		wasm_br_state64_below(a, off, imp(a, limit), l)
+	}
+}
+
+// Go to l when the 64-bit state field at off is below the one at limit.
+br_state64_below_field :: proc(a: ^Asm, off, limit: u32, l: Label) {
+	switch a.arch {
+	case .X64_SysV, .X64_Win:
+		x64_br_state64_below_field(a, off, limit, l)
+	case .Arm64:
+		a64_br_state64_below_field(a, off, limit, l)
+	case .Wasm32:
+		wasm_br_state64_below_field(a, off, limit, l)
 	}
 }
 

@@ -583,6 +583,18 @@ a64_br_state64_below :: proc(a: ^Asm, off: u32, limit: int, l: Label) {
 	branch(a, 0x54000000 | CC[.Ltu], .A64_B19, l) // b.lo
 }
 
+a64_br_state64_below_field :: proc(a: ^Asm, off, limit: u32, l: Label) {
+	ldst(a, 0xf9400000, T0, S, limit, 8)
+	ldst(a, 0xf9400000, T1, S, off, 8)
+	rrr(a, 0xeb00001f, 0, T1, T0) // cmp x13, x12
+	branch(a, 0x54000000 | CC[.Ltu], .A64_B19, l) // b.lo
+}
+
+a64_br_state_byte_set :: proc(a: ^Asm, off: u32, l: Label) {
+	ldst(a, 0x39400000, T0, S, off, 1) // ldrb w12, [state, #off]
+	branch(a, 0x35000000 | T0, .A64_B19, l) // cbnz
+}
+
 a64_br_byte_clear :: proc(a: ^Asm, addr, mask: int, l: Label, nonzero: bool) {
 	load_imp(a, T0, addr)
 	emit32(a, 0x39400000 | T0 << 5 | T0) // ldrb w12, [x12]

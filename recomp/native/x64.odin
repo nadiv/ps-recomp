@@ -930,6 +930,18 @@ x64_br_state64_below :: proc(a: ^Asm, off: u32, limit: int, l: Label) {
 	jump(a, 0x2, l) // jb
 }
 
+x64_br_state64_below_field :: proc(a: ^Asm, off, limit: u32, l: Label) {
+	op_state(a, true, 0x8b, RCX, limit) // mov rcx, [rbx+limit]
+	op_state(a, true, 0x39, RCX, off) // cmp [rbx+off], rcx
+	jump(a, 0x2, l) // jb
+}
+
+x64_br_state_byte_set :: proc(a: ^Asm, off: u32, l: Label) {
+	op_state(a, false, 0x80, 7, off) // cmp byte [rbx+off], 0
+	emit8(a, 0)
+	jump(a, 0x5, l) // jnz
+}
+
 x64_br_byte_clear :: proc(a: ^Asm, addr, mask: int, l: Label, nonzero: bool) {
 	op_imp(a, true, 0x8b, RCX, addr) // mov rcx, [slot]
 	emit8(a, 0x0f, 0xb6, 0x09) // movzx ecx, byte [rcx]

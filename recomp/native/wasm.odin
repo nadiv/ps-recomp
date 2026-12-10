@@ -662,6 +662,20 @@ wasm_br_state64_below :: proc(a: ^Asm, off: u32, limit: int, l: Label) {
 	wa_br_if(a, l)
 }
 
+wasm_br_state64_below_field :: proc(a: ^Asm, off, limit: u32, l: Label) {
+	wa_flush(a)
+	if off == a.cached64 {
+		wa_get(a, L_C64)
+	} else {
+		wa_state(a)
+		wa_mem(a, I64_LOAD, 3, off)
+	}
+	wa_state(a)
+	wa_mem(a, I64_LOAD, 3, limit)
+	emit8(a, I64_LT_U)
+	wa_br_if(a, l)
+}
+
 wasm_br_byte_clear :: proc(a: ^Asm, addr: int, mask: int, l: Label) {
 	wa_flush(a)
 	wa_global(a, addr)

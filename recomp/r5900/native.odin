@@ -23,6 +23,8 @@ import "../vu"
 @(private = "file")
 CYCLES :: 0
 @(private = "file")
+NEXT_EVENT :: 8
+@(private = "file")
 R0 :: 32
 @(private = "file")
 GPR :: 16 // bytes per register; the low word of r[n] is at R0 + GPR * n
@@ -177,7 +179,7 @@ get :: proc(a: ^native.Asm, dst: native.Reg, n: u8, high := false) {
 @(private = "file")
 events :: proc(a: ^native.Asm) {
 	skip := native.new_label(a)
-	native.br_state64_below(a, CYCLES, "cpu.next_event", skip)
+	native.br_state64_below_field(a, CYCLES, NEXT_EVENT, skip)
 	native.call(a, "kernel.run_events")
 	native.bind(a, skip)
 }
@@ -214,11 +216,12 @@ trace :: proc(a: ^native.Asm, entry: u32) {
 	native.bind(a, skip)
 }
 
-// The byte native code tests after each guest call (native.call_leave):
-// cpu.state.unwinding, set while an interpreted `jr $ra` unwinds to an outer call
-// (ps2 interp_call), so each native function between returns at once.
+// The state byte native code tests after each guest call
+// (native.call_leave): cpu.state.unwinding, set while an interpreted
+// `jr $ra` unwinds to an outer call (ps2 interp_call), so each native
+// function between returns at once.
 @(private = "file")
-UNWINDING :: "cpu.unwinding"
+UNWINDING :: u32(16)
 
 @(private = "file")
 call_imm :: proc(a: ^native.Asm, name: string, v: u32) {
@@ -1575,7 +1578,7 @@ WASM_CALL := native.Wasm_Call {
 @(private = "file")
 events_exit :: proc(a: ^native.Asm, t: native.Reg) {
 	skip := native.new_label(a)
-	native.br_state64_below(a, CYCLES, "cpu.next_event", skip)
+	native.br_state64_below_field(a, CYCLES, NEXT_EVENT, skip)
 	native.call(a, "kernel.events_in_place", .B)
 	native.br_zero(a, .A, skip, nonzero = true)
 	exit(a, .Events, t)

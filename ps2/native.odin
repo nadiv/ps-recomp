@@ -281,7 +281,6 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 	m["cpu.wasm_fall_depth"] = p(&cpu.wasm_fall_depth)
 	m["cpu.flat_returns"] = p(&cpu.flat_returns)
 	f(&m, types, "cpu.wasm_pend", cpu.wasm_pend)
-	m["cpu.unwinding"] = p(&cpu.state.unwinding)
 	f(&m, types, "cpu.call", cpu.call)
 	f(&m, types, "ps2.mod_call_original", mod_call_original)
 	f(&m, types, "ps2.learned_jr", learned_jr)
