@@ -1170,6 +1170,77 @@ build_early :: proc() {
 	native.state_store_imm(&a, slot, 2)
 }
 
+// A third function, which keeps import pinned in a register: on x86-64
+// that register points PIN_BIAS past it (Asm.pin_bias), and a disp8 from
+// it reaches offsets 416 to 671. Its loads take fields at both ends of
+// that reach and just outside it; its stores and vector copies move fields
+// in and out of it, which the host checks in pinned after each run.
+PIN_SLOT :: "pinned+544"
+PIN_BIAS :: 544
+PIN_LOADS := [?]u32{412, 416, 668, 672}
+pinned: [176]u32
+
+pin_word :: proc(o: u32) -> u32 {return o * 0x0100_0193 + 7}
+
+// The bytes of x86-64's mov r10d, [r15 + o - PIN_BIAS]: a disp8 in
+// reach, else a disp32.
+pin_load_size :: proc(o: u32) -> int {
+	d := int(o) - PIN_BIAS
+	return 4 if d >= -128 && d < 128 else 7
+}
+
+build_pinned :: proc() {
+	x64 := a.arch == .X64_SysV || a.arch == .X64_Win
+	loads := PIN_LOADS
+	for o in loads {
+		at := len(a.code)
+		native.imp_load(&a, .B, "pinned", o)
+		if x64 && len(a.code) - at != pin_load_size(o) {
+			fmt.eprintfln("pinned load at %d: %d bytes of code, want %d", o, len(a.code) - at, pin_load_size(o))
+			os.exit(1)
+		}
+		native.state_store(&a, add({kind = .Const, imm = pin_word(o)}), .B)
+	}
+	if x64 {
+		// The last byte of the reach, a disp8 of 127 (x86-64 loads it
+		// unaligned).
+		at := len(a.code)
+		native.imp_load(&a, .B, "pinned", 671)
+		if len(a.code) - at != 4 {
+			fmt.eprintfln("pinned load at 671: %d bytes of code, want 4", len(a.code) - at)
+			os.exit(1)
+		}
+		w := pin_word(668) >> 24 | pin_word(672) << 8
+		native.state_store(&a, add({kind = .Const, imm = w}), .B)
+	}
+	// Vector copies, out of reach to in and in to out, then through an
+	// index (vec_ldst_at).
+	native.vec_load(&a, .V1, 400, "pinned")
+	native.vec_store(&a, 656, .V1, "pinned")
+	native.vec_load(&a, .V2, 416, "pinned")
+	native.vec_store(&a, 688, .V2, "pinned")
+	native.mov_imm(&a, .A, 432)
+	native.vec_ldst_at(&a, .V1, "pinned", false)
+	native.mov_imm(&a, .A, 384)
+	native.vec_ldst_at(&a, .V1, "pinned", true)
+	native.mov_imm(&a, .A, 0xa1)
+	native.imp_store(&a, "pinned", .A, 412)
+	native.mov_imm(&a, .A, 0xa2)
+	native.imp_store(&a, "pinned", .A, 672)
+}
+
+// What pinned holds after build_pinned's function runs.
+pinned_want :: proc() -> (w: [176]u32) {
+	for &v, k in w {v = pin_word(u32(k) * 4)}
+	for k in 0 ..< 4 {
+		w[656 / 4 + k] = pin_word(400 + u32(k) * 4)
+		w[688 / 4 + k] = pin_word(416 + u32(k) * 4)
+		w[384 / 4 + k] = pin_word(432 + u32(k) * 4)
+	}
+	w[412 / 4], w[672 / 4] = 0xa1, 0xa2
+	return
+}
+
 CACHED := [?]u32{IN0, IN1, CA, CB}
 
 VECTORS := [?][2]u32 {
@@ -1197,6 +1268,11 @@ main :: proc() {
 	early_at := native.func_begin(&a, "state")
 	build_early()
 	native.func_end(&a)
+	native.pin_import(&a, PIN_SLOT)
+	pinned_at := native.func_begin(&a, "state")
+	build_pinned()
+	native.func_end(&a)
+	native.pin_import(&a, "")
 
 	ovl := native.Blob_Ovl{addr = 0x80100010, slot = 0x80100000, id = 0x1234, sig = {1, 2, 3, 4}, off = u32(early_at)}
 	// Two VU spans and a processor's over five ranges, four of them equal
@@ -1208,9 +1284,10 @@ main :: proc() {
 		{kind = .Vu0, off = u32(main_at), ranges = {{pc = 8, words = w1[:]}}},
 		{kind = .Psx, entry = 0x80100044, off = u32(main_at), ranges = {{pc = 0x80100040, words = w1[:]}}},
 	}
-	blob := native.make_blob(&a, {{addr = 0x80010000, off = u32(main_at)}}, {ovl}, spans[:])
+	blob := native.make_blob(&a, {{addr = 0x80010000, off = u32(main_at)}, {addr = 0x80010100, off = u32(pinned_at)}}, {ovl}, spans[:])
 	// finish shortens jumps (x86-64): the blob has the offsets it moved to.
 	main_at, early_at = native.code_offset(&a, main_at), native.code_offset(&a, early_at)
+	pinned_at = native.code_offset(&a, pinned_at)
 	ovl.off = u32(early_at)
 
 	p :: proc(v: rawptr) -> u64 {return u64(uintptr(v))}
@@ -1220,6 +1297,7 @@ main :: proc() {
 	imports["flags"] = p(&flags)
 	imports["imp_a"] = p(&imp_a)
 	imports["imp_b"] = p(&imp_b)
+	imports["pinned"] = p(&pinned)
 	imports["f0"] = p(rawptr(f0))
 	imports["f3"] = p(rawptr(f3))
 	imports["fc"] = p(rawptr(fc))
@@ -1248,7 +1326,8 @@ main :: proc() {
 		os.exit(1)
 	}
 	o := code.ovls[0]
-	if len(code.funcs) != 1 || code.funcs[0] != (core.Native_Func{0x80010000, u32(main_at)}) || len(code.ovls) != 1 ||
+	if len(code.funcs) != 2 || code.funcs[0] != (core.Native_Func{0x80010000, u32(main_at)}) ||
+	   code.funcs[1] != (core.Native_Func{0x80010100, u32(pinned_at)}) || len(code.ovls) != 1 ||
 	   o.addr != ovl.addr || o.slot != ovl.slot || o.id != ovl.id || o.sig != ovl.sig || o.off != ovl.off {
 		fmt.eprintln("blob tables do not round-trip:", code.funcs, code.ovls)
 		os.exit(1)
@@ -1267,6 +1346,8 @@ main :: proc() {
 	bad_blobs(blob, imports)
 	run_main := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
 	run_early := cast(proc())rawptr(code.base + uintptr(code.ovls[0].off))
+	run_pinned := cast(proc())rawptr(code.base + uintptr(code.funcs[1].off))
+	pin_want := pinned_want()
 
 	failed := 0
 	for v in VECTORS {
@@ -1287,8 +1368,14 @@ main :: proc() {
 		far_wide = FAR_WIDE
 		seen_ctx = 0
 		context.user_index = 77
+		for &v, k in pinned {v = pin_word(u32(k) * 4)}
 		run_main()
 		run_early()
+		run_pinned()
+		if pinned != pin_want {
+			fmt.eprintfln("%08x %08x: pinned import after its function: %x, want %x", x, y, pinned, pin_want)
+			failed += 1
+		}
 		// The end of a function writes the cached fields back.
 		if state.w[IN0 / 4] != x || state.w[IN1 / 4] != y || state.w[CA / 4] != x || state.w[CB / 4] != 0xbeef {
 			fmt.eprintfln("%08x %08x: cached fields not written back: %x", x, y, state.w[4:8])

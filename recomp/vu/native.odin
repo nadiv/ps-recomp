@@ -116,6 +116,15 @@ VU_Q_NEXT, VU_Q_WAIT, VU_P_NEXT, VU_P_WAIT, VU_Q_FLAGS, VU_Q_DUE :: 624, 628, 63
 VU_VIH :: 648
 @(private = "file")
 VU_CYCLE, VU_KICK :: 664, 668
+
+// The slot of import vf that a microprogram's register holds, on x86-64
+// its address plus 544 (Asm.pin_bias): vf26 to vf31 and every field from
+// VU_VI to VU_KICK (offsets 416 to 671) in a disp8's reach.
+@(private = "file", rodata)
+VF_PIN := [Unit]string {
+	.VU0 = "vu.vf+544",
+	.VU1 = "vu1.vf+544",
+}
 // Each flag's three older values (old_mac and the rest), as [Flag].
 @(private = "file", rodata)
 VU_OLD := [Flag]u32 {
@@ -1762,8 +1771,9 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	// The code makes no RAM access, so the vf import's address stays in
 	// RAM's register: the slot never changes, and the interpreter calls
 	// keep the register, callee-saved on every host.
-	a.pin = IMPORTS[u][.Vf]
-	defer a.pin = ""
+	native.pin_import(a, VF_PIN[u])
+	defer native.pin_import(a, "")
+	assert(a.pin == IMPORTS[u][.Vf], "vu: pin slot of another import")
 	// As emit_program: a pair reached only by falling through from one
 	// whose known lanes are not KNOWN_NONE gets no label, and the dispatch
 	// misses it, so the lanes carry into it. Without entries every pair

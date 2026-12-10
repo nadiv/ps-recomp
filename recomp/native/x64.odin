@@ -4,7 +4,7 @@
 // pointer; T and LD live in r13d and r14d, which both ABIs keep across
 // calls. With guest RAM, r15 holds its address and rbp that of its page
 // bytes; in a function with a pinned import, r15 holds that import's
-// address instead, which both ABIs keep across calls too. A, B and C are
+// address plus Asm.pin_bias instead, which both ABIs keep across calls too. A, B and C are
 // eax, r10d and r11d: none is an argument register in either ABI, so moving
 // arguments never overwrites one. rcx and rdx are temporaries inside one
 // operation. The cached state fields live in esi, edi, r8d and r9d (on a
@@ -83,12 +83,17 @@ op_rr :: proc(a: ^Asm, w: bool, op: u32, reg, rm: u8) {
 
 // op with a register and [base + off], the state at rbx by default; base
 // is not rsp or r12, which need a SIB byte. rbx points Asm.rbx_bias past
-// the state, so its displacement is off less the bias.
+// the state and r15 Asm.pin_bias past the pinned import, so the
+// displacement is off less the bias.
 @(private = "file")
 op_state :: proc(a: ^Asm, w: bool, op: u32, reg: u8, off: u32, base: u8 = RBX) {
 	assert(base & 7 != 4, "native: state base register")
 	d := i64(off)
 	if base == RBX {d -= i64(a.rbx_bias)}
+	if base == R15 {
+		assert(a.pin != "", "native: r15 as a field base with no pinned import")
+		d -= i64(a.pin_bias)
+	}
 	rex(a, w, reg, base)
 	opcode(a, op)
 	if d >= -128 && d < 128 {
@@ -166,8 +171,11 @@ x64_prologue :: proc(a: ^Asm, state: int) {
 	op_rr(a, true, 0x89, args[0], R12) // mov r12, ctx
 	op_imp(a, true, 0x8b, RBX, state) // mov rbx, [state]
 	if a.pin != "" {
-		op_imp(a, true, 0x8b, R15, imp(a, a.pin)) // mov r15, [pin]
+		assert((a.pin_bias == 0) == (a.pin_slot == ""), "native: pin bias without its slot")
+		op_imp(a, true, 0x8b, R15, imp(a, a.pin_slot if a.pin_bias != 0 else a.pin)) // mov r15, [pin]
 	} else if a.ram.base != "" {
+		// RAM's address as is: op_ram indexes r15 with no displacement
+		assert(a.pin_bias == 0, "native: a pin bias on RAM's register")
 		op_imp(a, true, 0x8b, R15, imp(a, a.ram.base))
 		op_imp(a, true, 0x8b, RBP, imp(a, a.ram.pages))
 	}
@@ -677,7 +685,18 @@ x64_vec_funnel8 :: proc(a: ^Asm, dst, lo, hi: u32, buf: int) {
 x64_vec_ldst_at :: proc(a: ^Asm, v: Vreg, base: string, store: bool) {
 	assert(X64_REG[.A] == 0 && u8(v) < 8, "native: vector index register")
 	if base == a.pin {
-		emit8(a, 0xf3, 0x41, 0x0f, 0x7f if store else 0x6f, 0x04 | u8(v) << 3, 0x07) // movdqu [r15 + rax]
+		// movdqu [r15 + rax - pin_bias]
+		emit8(a, 0xf3, 0x41, 0x0f, 0x7f if store else 0x6f)
+		d := -i64(a.pin_bias)
+		switch {
+		case d == 0:
+			emit8(a, 0x04 | u8(v) << 3, 0x07)
+		case d >= -128:
+			emit8(a, 0x44 | u8(v) << 3, 0x07, u8(i8(d)))
+		case:
+			emit8(a, 0x84 | u8(v) << 3, 0x07)
+			emit32(a, u32(i32(d)))
+		}
 		return
 	}
 	x64_dx(a, base)

@@ -258,6 +258,12 @@ Asm :: struct {
 	// function that makes no RAM access, whose slot nothing changes while
 	// it runs.
 	pin:       string,
+	// x86-64: the register holds pin's address plus pin_bias, from the
+	// slot pin_slot, "<pin>+<bias>" (state_bias's form), which puts more
+	// of the import's fields in a disp8's reach. 0 and "": none. Set with
+	// pin by pin_import; RAM's register never has a bias.
+	pin_slot:  string,
+	pin_bias:  u32,
 	// A guest access's runtime call runs with the 64-bit state field at
 	// charge_at raised by charge, undone after it (access_call): the
 	// cycles of the instructions since the counter was last charged, the
@@ -333,6 +339,20 @@ state_bias :: proc(a: ^Asm, slot: string) {
 	a.bias_state = slot[:i]
 	a.bias_slot = slot
 	a.bias = u32(bias)
+}
+
+// Asm.pin from slot: an import's name, "" for none, or on x86-64
+// "<import>+<bias>" with the bias in decimal, as state_bias reads it; the
+// other hosts pin the import as is. A constant, it outlives the Asm.
+pin_import :: proc(a: ^Asm, slot: string) {
+	a.pin, a.pin_slot, a.pin_bias = slot, "", 0
+	i := strings.last_index_byte(slot, '+')
+	if i < 0 {return}
+	a.pin = slot[:i]
+	if a.arch != .X64_SysV && a.arch != .X64_Win {return}
+	bias, ok := strconv.parse_uint(slot[i + 1:], 10)
+	assert(i > 0 && ok && bias > 0 && bias < 0x8000_0000, "native: pin bias")
+	a.pin_slot, a.pin_bias = slot, u32(bias)
 }
 
 // The import slot the x86-64 prologue loads rbx from for a function of
