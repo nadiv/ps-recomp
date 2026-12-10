@@ -735,7 +735,7 @@ fileio_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
 		copy(mem.ram_slice(w[4], u32(got)), tmp[:got])
 		gd_file_load(.Ee, f.file, pos, w[4], tmp[:got])
 		result = i32(got)
-		if f.rom == nil {hold = cd_read_ee(u32((got + DISC_SECTOR - 1) / DISC_SECTOR))}
+		if f.rom == nil {hold = CD_READ_EE}
 	case 3: // WRITE {hdr, fd, buffer, size, unaligned size, data...}: read-only disc
 		result = -EBADF
 	case 4: // SEEK {hdr, fd, offset, whence, slot}
@@ -1340,7 +1340,7 @@ disc_sectors :: proc(lsn: u32, buf: []u8) {
 
 // cdvdfsv N-commands. The EE library sends them without waiting and learns
 // of completion from the RPC end callback. A read's data lands at once, but
-// its RPC_END waits for the drive's read time (cd_read_ee): a game that
+// its RPC_END waits a read's time (CD_READ_EE): a game that
 // starts a read and then records what it started must see the end after.
 @(private)
 cdvd_ncmd_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
@@ -1353,7 +1353,7 @@ cdvd_ncmd_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
 		}
 		if cpu.debug >= 1 {fmt.eprintfln("cdvd: read lsn %x sectors %d -> %08x", w[0], w[1], w[2])}
 		disc_read(w[0], w[1], w[2])
-		sif.call_hold = cd_read_ee(w[1])
+		sif.call_hold = CD_READ_EE
 		// The data went straight to the buffer: no unaligned head or tail
 		// for the end callback to copy out of {size1, size2, dest1, dest2}.
 		if w[4] != 0 {
@@ -1376,7 +1376,7 @@ cdvd_ncmd_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
 			disc_sectors(w[0] + k, sector[:])
 			copy(iop_ram_at(w[2] + k * DISC_SECTOR, DISC_SECTOR), sector[:])
 		}
-		sif.call_hold = cd_read_ee(w[1])
+		sif.call_hold = CD_READ_EE
 		w[0] = 1
 	case 0x0e: w[0] = 2 // DiskReady (non-blocking): 2 is ready, 6 not ready
 	case: return false

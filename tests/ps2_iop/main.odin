@@ -2903,10 +2903,6 @@ test_reply_due :: proc() {
 	check(len(iop.sif.held) == 4 && cid(3) == 0x26 && iop.sif.held[3].due == 13000, "reply held: a server's answer after its read's due is due now")
 	drop_replies()
 	check(len(iop.sif.held) == 0 && iop.sif_next_ee() == max(u64), "reply held: dropped with the queue")
-	// The read time: 1 ms at least; a DVD at 4x reads 2705 sectors in about a second.
-	d := iop.cd_read_ee(2705)
-	check(iop.cd_read_ee(0) == iop.CD_READ_MIN_EE, "reply held: no sectors take the least read time")
-	check(iop.cd_disk_type() == iop.CD_DISK_PS2_DVD && d > cpu.EE_CLOCK * 99 / 100 && d < cpu.EE_CLOCK * 101 / 100, "reply held: 2705 DVD sectors take about 1 s")
 	fresh()
 }
 
@@ -5752,7 +5748,7 @@ test_fileio_getstat :: proc() {
 	hold := iop.sif.call_hold
 	iop.sif.call_hold = 0 // the RPC dispatcher's, which this direct call skips
 	cmd := len(iop.sif.held) == 1 ? ([^]u32)(raw_data(iop.sif.held[0].p))[2] : 0
-	check(cmd == iop.FILEIO_REPLY && iop.sif.held[0].due == now + iop.cd_read_ee(3), "disc read: the reply is held the drive's time for 3 sectors")
+	check(cmd == iop.FILEIO_REPLY && iop.sif.held[0].due == now + iop.CD_READ_EE, "disc read: the reply is held the drive's time for 3 sectors")
 	check(len(iop.sif.replies) == 0 && hold == iop.CD_ST_READ_EE, "disc read: none sent at once, the RPC_END held its round trip after")
 	drop_replies()
 }
@@ -5829,13 +5825,13 @@ test_cdvd_search_server :: proc() {
 	rw := ([^]u32)(raw_data(rbuf[:]))
 	rw[0], rw[1], rw[2] = 23, 2, READ_DEST
 	check(ncmd(1, rbuf[:], 0x18), "stream: a Read to compare against")
-	check(iop.sif.call_hold == iop.cd_read_ee(2), "stream: the Read holds its RPC_END for the drive's time")
+	check(iop.sif.call_hold == iop.CD_READ_EE, "stream: the Read holds its RPC_END for the drive's time")
 	iop.sif.call_hold = 0
 	// ReadIOPm (N-command 0x0d) reads the same sectors into IOP memory.
 	IOP_DEST :: 0x00100000
 	rw[0], rw[1], rw[2] = 23, 2, IOP_DEST
 	check(ncmd(0x0d, rbuf[:], 0x18) && rw[0] == 1, "ReadIOPm: answers 1")
-	check(iop.sif.call_hold == iop.cd_read_ee(2), "ReadIOPm: holds its RPC_END for the drive's time")
+	check(iop.sif.call_hold == iop.CD_READ_EE, "ReadIOPm: holds its RPC_END for the drive's time")
 	iop.sif.call_hold = 0
 	same_iop := true
 	for i in u32(0) ..< 2 * 2048 {same_iop &&= iop.iop_ram[IOP_DEST + i] == mem.ram_slice(READ_DEST + i, 1)[0]}
@@ -5871,7 +5867,7 @@ test_cdvd_search_server :: proc() {
 	nw[0], nw[1], nw[2], nw[3] = 0, 0, 0, 6
 	send_pkt(iop.SIF_CMD_RPC_CALL, 41, 0, 0, 0, 9, 0x14, 0, 0, 0, nsd)
 	held_word :: proc(i, w: int) -> u32 {return ([^]u32)(raw_data(iop.sif.held[i].p))[w]}
-	read_due := 1000 + iop.cd_read_ee(2)
+	read_due: u64 = 1000 + iop.CD_READ_EE
 	check(nsd != 0 && len(iop.sif.replies) == 0 && len(iop.sif.held) == 2, "stream: a Read and the stream call after it are both held")
 	check(held_word(0, 4) == 40 && held_word(1, 4) == 41 && iop.sif.held[0].due == read_due && iop.sif.held[1].due == read_due, "stream: the stream call is due with the Read, after it")
 	ee_buf := iop.sif.ee_buf
