@@ -1405,7 +1405,7 @@ gif_tte :: proc() {
 	r := gs.state.regs
 	if r[0x40] != 0x1111 || r[0x41] != 0x2222 {fail("GIF chain with TTE: GS 40 %x 41 %x, want 1111 2222", r[0x40], r[0x41])}
 	// The same chain into scratchpad: each whole tag goes ahead of its data.
-	mem.spr = {}
+	mem.spr^ = {}
 	mem.dma_reg(mem.DMA_TO_SPR, 0x00)^ = 0x145
 	mem.dma_reg(mem.DMA_TO_SPR, 0x20)^ = 0
 	mem.dma_reg(mem.DMA_TO_SPR, 0x30)^ = 0x1000

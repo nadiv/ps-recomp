@@ -15,7 +15,10 @@ SPR_BASE :: 0x70000000
 SPR_SIZE :: 16 << 10
 
 ram: []u8
-spr: [SPR_SIZE]u8
+// The scratchpad, spr_mem: a pointer, so it can live elsewhere.
+spr: ^[SPR_SIZE]u8 = &spr_mem
+@(private)
+spr_mem: [SPR_SIZE]u8
 
 // Base of `ram` and the bound below which an address is plain RAM, for the
 // fast path each recompiled file inlines (FAST_HELPERS in tools/recomp). The
@@ -283,5 +286,5 @@ SDR :: proc(a: u32, rt: u64) {
 
 // Emulated state, saved and restored by snapshots (snap.odin).
 mem_snap :: proc() {
-	core.snap_add(&spr)
+	core.snap_add(spr, "&spr")
 }

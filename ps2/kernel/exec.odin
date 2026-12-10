@@ -287,7 +287,7 @@ exec_reset :: proc(what: string) {
 	k.next_handler = 1
 	k.next_alarm = 1
 	k.heap_end = 0
-	mem.spr = {}
+	mem.spr^ = {}
 	update_next_event()
 }
 

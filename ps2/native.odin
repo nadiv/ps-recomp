@@ -254,7 +254,7 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 	vu_k[35] = {0x81ffffff, 0x81ffffff, 0x81ffffff, 0x81ffffff}
 	m["mem.ram"] = p(mem.ram_base)
 	m["mem.code_pages"] = p(&mem.code_pages)
-	m["mem.spr"] = p(&mem.spr)
+	m["mem.spr"] = p(mem.spr)
 	m["ps2.funnel"] = p(&funnel)
 	m["mem.watch_on"] = p(&mem.watch_on)
 	f(&m, types, "ps2.rd8", rd8)

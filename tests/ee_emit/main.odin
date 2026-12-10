@@ -356,7 +356,7 @@ main :: proc() {
 			// copies of the scratchpad, static and by mem_copy: as values
 			// they would be 16K aggregates to the compiler
 			@(static) spr, got_spr: [mem.SPR_SIZE]u8
-			if unaligned {runtime.mem_copy_non_overlapping(&spr, &mem.spr, mem.SPR_SIZE)}
+			if unaligned {runtime.mem_copy_non_overlapping(&spr, mem.spr, mem.SPR_SIZE)}
 			// VU0's registers all random (the memories are not used here)
 			v0: vu.Vu
 			for k in 1 ..< 32 {v0.vf[k].q = rand.uint128()}
@@ -387,8 +387,8 @@ main :: proc() {
 				}
 			}
 			if unaligned {
-				runtime.mem_copy_non_overlapping(&got_spr, &mem.spr, mem.SPR_SIZE)
-				runtime.mem_copy_non_overlapping(&mem.spr, &spr, mem.SPR_SIZE)
+				runtime.mem_copy_non_overlapping(&got_spr, mem.spr, mem.SPR_SIZE)
+				runtime.mem_copy_non_overlapping(mem.spr, &spr, mem.SPR_SIZE)
 			}
 			cpu.state = init
 			vu.vu0 = v0
@@ -403,7 +403,7 @@ main :: proc() {
 				if fails < 10 {fmt.eprintfln("FAIL ee_emit %08x: trap %v, emitted %v at %08x, interp %v at %08x", c.w, taken, got_trapped, got_pc, trapped, trapped_pc)}
 				break
 			}
-			if runtime.memory_compare(&got, &cpu.state, size_of(cpu.Cpu)) != 0 || runtime.memory_compare(&got_vu0, &vu.vu0, size_of(vu.Vu)) != 0 || (unaligned && runtime.memory_compare(&got_spr, &mem.spr, mem.SPR_SIZE) != 0) {
+			if runtime.memory_compare(&got, &cpu.state, size_of(cpu.Cpu)) != 0 || runtime.memory_compare(&got_vu0, &vu.vu0, size_of(vu.Vu)) != 0 || (unaligned && runtime.memory_compare(&got_spr, mem.spr, mem.SPR_SIZE) != 0) {
 				fails += 1
 				if fails < 10 {
 					fmt.eprintfln("FAIL ee_emit %08x: got r3 %32x hi %32x lo %32x f3 %08x, want r3 %32x hi %32x lo %32x f3 %08x",
