@@ -1001,6 +1001,7 @@ platform_frame :: proc() {
 		if !failed {thumb_save()}
 		platform_shutdown()
 		when cpu.FALLBACK_COUNT {cpu.fallback_dump()}
+		cpu.unmapped_print()
 		when core.FLAT {cpu.flat_print()} else {cpu.interp_print()}
 		if quit_hook != nil {quit_hook()}
 		core.learn_report()
