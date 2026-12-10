@@ -1658,8 +1658,11 @@ jump_out :: proc(a: ^native.Asm, learned: bool) {
 // lower f for it: f is interpreted.
 native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow: ^map[string]int, funcs: map[u32]native.Label = nil, mods := false, learned := false) -> []native.Blob_Func {
 	wasm := a.arch == .Wasm32
-	steps := lower(f, cycles, quiet = true, exact = wasm, each = true, learned = learned) // emit_func warned
+	steps := lower(f, cycles, quiet = true, exact = wasm, each = true, learned = learned, access_seen = true) // emit_func warned
 	if steps == nil {return nil}
+	// An access's runtime call sees the cycles still pending (Step.seen).
+	a.charge_at = CYCLES
+	defer a.charge = 0
 	labels := make(map[u32]native.Label, context.temp_allocator)
 	pcs := make([dynamic]u32, context.temp_allocator)
 	for s in steps {
@@ -1729,7 +1732,11 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 		case .Op:
 			if wasm && s.i.op == .SYSCALL {
 				sys_exit(a, s.i.pc)
-			} else if op(a, s.i) {count_slow(slow, s.i)}
+			} else {
+				a.charge = s.seen
+				if op(a, s.i) {count_slow(slow, s.i)}
+				a.charge = 0
+			}
 		case .Cycles:
 			native.state_add64(a, CYCLES, s.n)
 		case .Return:

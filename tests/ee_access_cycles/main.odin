@@ -9,7 +9,11 @@
 // A loop runs three times and stores each read into BUF: interpreted, then
 // as a learned function (native code from the same words). Both stores and
 // the cycles after the call match. A second function, run the same two ways,
-// writes Count after instructions that batch, and reads it 3 cycles on.
+// writes Count after instructions that batch, and reads it 3 cycles on. A
+// third (H) writes timer 0's count and reads it back, each after
+// instructions that batch: a hardware access's runtime call sees the
+// cycles up to it, which native code leaves pending past a RAM access
+// (lower's access_seen, Step.seen).
 //
 // Run it on the host (not FLAT: no learned code runs there) and built for
 // wasi_wasm32 (run.mjs), whose learned function is wasm32 code, the one
@@ -57,6 +61,37 @@ W_CODE := [?]u32 {
 	0x01095021, // addu t2, t0, t1
 	0x01495821, // addu t3, t2, t1
 	0x40024800, // mfc0 v0, Count        3 cycles on
+	0x03e00008, // jr ra
+	0x00000000, // nop
+}
+
+// H: timer 0's count set to 0, then read 10 cycles on, each access after
+// instructions whose cycles wait.
+@(private = "file")
+H :: u32(0x00100300)
+
+@(private = "file")
+TIMER0 :: u32(0x10000000)
+
+@(rodata, private = "file")
+H_CODE := [?]u32 {
+	0x24080001, // addiu t0, zero, 1
+	0x24090002, // addiu t1, zero, 2
+	0x240a0003, // addiu t2, zero, 3
+	0x240b0004, // addiu t3, zero, 4
+	0x240c0005, // addiu t4, zero, 5
+	0x240d0006, // addiu t5, zero, 6
+	0xac800000, // sw zero, 0(a0)        T0_COUNT = 0
+	0x24080007, // addiu t0, zero, 7
+	0x24090008, // addiu t1, zero, 8
+	0x240a0009, // addiu t2, zero, 9
+	0x240b000a, // addiu t3, zero, 10
+	0x240c000b, // addiu t4, zero, 11
+	0x240d000c, // addiu t5, zero, 12
+	0x240e000d, // addiu t6, zero, 13
+	0x240f000e, // addiu t7, zero, 14
+	0x2418000f, // addiu t8, zero, 15
+	0x8c820000, // lw v0, 0(a0)          10 cycles on: 5 bus clocks
 	0x03e00008, // jr ra
 	0x00000000, // nop
 }
@@ -146,11 +181,24 @@ run_write :: proc() -> (got: u32, ran: bool) {
 	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
 }
 
+// Call H with a0 = TIMER0 from the host: the count it read, and whether
+// learned code ran.
+@(private = "file")
+run_timer :: proc() -> (got: u32, ran: bool) {
+	cpu.state.r = {}
+	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
+	cpu.state.r[4].d[0] = u64(TIMER0)
+	calls := cpu.learned_calls
+	cpu.call(H)
+	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
+}
+
 // The checks, run as the game's coroutine on the host (as tests/ee_learned)
 // and from main on wasm32.
 @(private = "file")
 game :: proc(_: rawptr) {
-	code, f_code, w_code := CODE, F_CODE, W_CODE
+	code, f_code, w_code, h_code := CODE, F_CODE, W_CODE, H_CODE
+	for w, k in h_code {mem.wr32(H + 4 * u32(k), w)}
 	for w, k in code {mem.wr32(T + 4 * u32(k), w)}
 	for w, k in f_code {mem.wr32(F + 4 * u32(k), w)}
 	for w, k in w_code {mem.wr32(W + 4 * u32(k), w)}
@@ -164,8 +212,11 @@ game :: proc(_: rawptr) {
 	wrote, wrote_ran := run_write()
 	check(!wrote_ran, "a learned W ran before any was loaded")
 	check(wrote == want, fmt.tprintf("interpreted read %08x after the write, want %08x", wrote, want))
+	ticks, ticks_ran := run_timer()
+	check(!ticks_ran, "a learned H ran before any was loaded")
+	check(ticks == 5, fmt.tprintf("interpreted timer read %d, want 5", ticks))
 
-	blob, skipped := r5900.learned_blob({{T, T, code[:]}, {W, W, w_code[:]}}, native.Arch(core.NATIVE_ARCH))
+	blob, skipped := r5900.learned_blob({{T, T, code[:]}, {W, W, w_code[:]}, {H, H, h_code[:]}}, native.Arch(core.NATIVE_ARCH))
 	check(skipped == 0, fmt.tprintf("%d runs not lowered", skipped))
 	check(ps2.load_learned_blob(blob, "learned"), "load the blob")
 	learned, learned_took, learned_ran := run()
@@ -175,10 +226,13 @@ game :: proc(_: rawptr) {
 	wrote, wrote_ran = run_write()
 	check(wrote_ran, "the learned W did not run")
 	check(wrote == want, fmt.tprintf("learned read %08x after the write, want %08x", wrote, want))
+	ticks, ticks_ran = run_timer()
+	check(ticks_ran, "the learned H did not run")
+	check(ticks == 5, fmt.tprintf("learned timer read %d, want 5", ticks))
 	if failed != 0 {
 		os.exit(1)
 	}
-	fmt.printfln("ok ee_access_cycles: a COP0 Count read sees the cycles up to it and its own, after a fallthrough label, batched instructions and a call's return, in a delay slot, a branch-likely's and one that is a branch target, and counts from what was written to it, interpreted and learned alike (%v)", interp)
+	fmt.printfln("ok ee_access_cycles: a COP0 Count read sees the cycles up to it and its own, after a fallthrough label, batched instructions and a call's return, in a delay slot, a branch-likely's and one that is a branch target, and counts from what was written to it, and a timer's count write and read see the cycles up to them, interpreted and learned alike (%v)", interp)
 	os.exit(0)
 }
 
