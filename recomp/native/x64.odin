@@ -14,6 +14,8 @@
 // with cached fields saves them.
 package native
 
+import "core:slice"
+
 @(private = "file", rodata)
 X64_REG := [Reg]u8{
 	.A  = 0,
@@ -1524,6 +1526,7 @@ x64_stack_charge :: proc(a: ^Asm, off: u32, sub: bool) {
 // of reach goes long, and that repeats until none is out of reach: jumps
 // only ever go long, so it ends. Labels, imports and the jumps left long
 // move with the code; Asm.moves keeps the shift for code_offset.
+// It also drops jumps that need not be there (x64_relax_drops).
 @(private)
 x64_relax :: proc(a: ^Asm) {
 	n := len(a.jumps)
@@ -1536,19 +1539,28 @@ x64_relax :: proc(a: ^Asm) {
 	for p, i in a.aligns {
 		assert(i == 0 || a.aligns[i - 1] <= p, "native: aligns out of order")
 	}
+	drop := x64_relax_drops(a)
+	defer delete(drop)
+	for d, i in drop {
+		if d {short[i] = false}
+	}
 	// A jump's instruction: it starts before its field (e9, or 0f 8x) and
 	// ends with it.
 	start :: proc(f: Fixup) -> int {return f.at - (1 if f.kind == .X64_Jmp else 2)}
 	// The moves for the current short set, merging jumps and aligns by
 	// position: a short jump saves 3 (jmp) or 4 (jcc) bytes from its end;
 	// an align's pad is what the new start needs, from its old end.
-	layout :: proc(a: ^Asm, short: []bool) {
+	// A dropped jmp saves all its 5 bytes.
+	layout :: proc(a: ^Asm, short, drop: []bool) {
 		clear(&a.moves)
 		d, j, k := 0, 0, 0
 		for j < len(a.jumps) || k < len(a.aligns) {
 			if k == len(a.aligns) || j < len(a.jumps) && start(a.jumps[j]) < a.aligns[k] {
 				f := a.jumps[j]
-				if short[j] {
+				if drop[j] {
+					d += 5
+					x64_move(a, f.at + 4, d)
+				} else if short[j] {
 					d += 3 if f.kind == .X64_Jmp else 4
 					x64_move(a, f.at + 4, d)
 				}
@@ -1564,7 +1576,7 @@ x64_relax :: proc(a: ^Asm) {
 		}
 	}
 	for {
-		layout(a, short)
+		layout(a, short, drop)
 		changed := false
 		m := 0
 		for f, i in a.jumps {
@@ -1586,7 +1598,11 @@ x64_relax :: proc(a: ^Asm) {
 	for j < len(a.jumps) || k < len(a.aligns) {
 		if k == len(a.aligns) || j < len(a.jumps) && start(a.jumps[j]) < a.aligns[k] {
 			f := &a.jumps[j]
-			if short[j] {
+			if drop[j] {
+				s := start(f^)
+				append(&code, ..a.code[at:s])
+				at = s + 5
+			} else if short[j] {
 				s := start(f^)
 				append(&code, ..a.code[at:s])
 				op := u8(0xeb) if f.kind == .X64_Jmp else 0x70 | a.code[s + 1] & 0xf
@@ -1614,6 +1630,53 @@ x64_relax :: proc(a: ^Asm) {
 	for &f in a.imp_refs {f.at = code_offset(a, f.at)}
 	delete(a.code)
 	a.code = code
+	kept := 0
+	for f, i in a.jumps {
+		if drop[i] {continue}
+		a.jumps[kept] = f
+		kept += 1
+	}
+	resize(&a.jumps, kept)
+}
+
+// The label jumps x64_relax drops, each a jmp (e9 rel32): one to its own
+// end, and one right after a jcc to its end, the jcc then taking the jmp's
+// target with its condition inverted (jcc L1; jmp L2; L1: is jncc L2). An
+// align at the jmp's end, which could put a pad between, keeps it; so does
+// a label at the jmp of a jcc's, as a jump there must still reach L2.
+// The code_offset of an offset inside a dropped jmp is the code after it.
+@(private = "file")
+x64_relax_drops :: proc(a: ^Asm) -> []bool {
+	drop := make([]bool, len(a.jumps))
+	aligned :: proc(a: ^Asm, at: int) -> bool {
+		_, found := slice.binary_search(a.aligns[:], at)
+		return found
+	}
+	// The jmps after a jcc, by where they start: those a label is at stay.
+	inverts := make(map[int]int)
+	defer delete(inverts)
+	for f, i in a.jumps {
+		if f.kind != .X64_Jmp || aligned(a, f.at + 4) {continue}
+		if a.labels[f.target] == f.at + 4 {
+			drop[i] = true
+			continue
+		}
+		if i == 0 {continue}
+		c := a.jumps[i - 1]
+		if c.kind == .X64_Jcc && c.at + 4 == f.at - 1 && a.labels[c.target] == f.at + 4 && !aligned(a, f.at - 1) {
+			inverts[f.at - 1] = i
+		}
+	}
+	for l in a.labels {
+		if l >= 0 && l in inverts {delete_key(&inverts, l)}
+	}
+	for _, i in inverts {
+		c := &a.jumps[i - 1]
+		a.code[c.at - 1] ~= 1 // 0f 8x: x's low bit inverts the condition
+		c.target = a.jumps[i].target
+		drop[i] = true
+	}
+	return drop
 }
 
 // code_offset for offsets in rising order: m, from 0, carries the walk.

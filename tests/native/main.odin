@@ -947,6 +947,38 @@ build_main :: proc() {
 		native.bind(&a, skip)
 		native.state_store(&a, add(c), f)
 	}
+	// The same as a jump over a jmp (jcc L1; jmp L2; L1:), which x64_relax
+	// makes one inverted jump to L2, and then a jmp to its own end, which it
+	// drops.
+	for c in brs {
+		f: native.Reg = .LD if c.d != .LD else .T
+		load_vals()
+		native.state_load(&a, c.d, IN0)
+		taken, past, next := native.new_label(&a), native.new_label(&a), native.new_label(&a)
+		native.mov_imm(&a, f, 1)
+		branch(c, taken)
+		native.jmp(&a, past)
+		native.bind(&a, taken)
+		native.mov_imm(&a, f, 0)
+		native.bind(&a, past)
+		native.jmp(&a, next)
+		native.bind(&a, next)
+		native.state_store(&a, add(c), f)
+	}
+	// A label at the jmp after a jump keeps both as they are: a jump to that
+	// label goes on to the jmp's target.
+	{
+		inside, over, past := native.new_label(&a), native.new_label(&a), native.new_label(&a)
+		native.mov_imm(&a, .B, 4)
+		native.jmp(&a, inside)
+		native.br_zero(&a, .T, over) // never runs
+		native.bind(&a, inside)
+		native.jmp(&a, past)
+		native.bind(&a, over)
+		native.mov_imm(&a, .B, 9) // never runs
+		native.bind(&a, past)
+		native.state_store(&a, add({kind = .Const, imm = 4}), .B)
+	}
 	// Taken or not, a branch changes no register.
 	for c in brs {
 		load_vals()
