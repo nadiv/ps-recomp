@@ -12,7 +12,6 @@ package ps2
 import "base:intrinsics"
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:strings"
 
 import "ps:core"
@@ -422,12 +421,12 @@ load_native :: proc(path: string, hooked: u64 = 0) -> bool {
 		fmt.eprintln("native: load_native comes after init, which maps RAM")
 		return false
 	}
-	blob, err := os.read_entire_file(path, context.allocator)
+	blob, err := core.blob_read(path)
 	if err != nil {
 		fmt.eprintfln("native: %s: %v", path, err)
 		return false
 	}
-	defer delete(blob)
+	defer core.blob_free(blob)
 	if e := native_hooked_check(blob, hooked); e != "" {
 		fmt.eprintfln("native: %s: %s", path, e)
 		return false

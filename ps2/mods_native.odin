@@ -14,7 +14,6 @@
 package ps2
 
 import "core:fmt"
-import "core:os"
 
 import "ps:core"
 import cpu "cpu"
@@ -35,11 +34,11 @@ load_mods :: proc(path: string) -> (why: string) {
 	if mem.mod_ram == nil {
 		return fmt.tprintf("mods: %s: no mods in the region (load_mods comes after mods_load)", path)
 	}
-	blob, err := os.read_entire_file(path, context.allocator)
+	blob, err := core.blob_read(path)
 	if err != nil {
 		return fmt.tprintf("mods: %s: %v", path, err)
 	}
-	defer delete(blob)
+	defer core.blob_free(blob)
 	code, msg := core.native_load(blob, native_imports())
 	if msg == "" && (len(code.funcs) != 0 || len(code.ovls) != 0) {
 		msg = "not a mods blob"

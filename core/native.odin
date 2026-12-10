@@ -6,9 +6,41 @@
 package core
 
 import "core:fmt"
+@(require) import "core:mem/virtual" // unused on wasi
 import "core:os"
 import "core:slice"
 import "core:strings"
+
+// The blob file at path, in pages of its own that blob_free gives back to
+// the system: a blob is read once, copied out by native_load and freed,
+// and from the heap one of tens of MB stayed resident after its free
+// (glibc keeps a freed chunk under 32 MiB in the heap: Nicktoons' 31.8 MiB
+// blob held about 50 MiB of RSS). On WASI, from context.allocator.
+blob_read :: proc(path: string) -> (blob: []u8, err: os.Error) {
+	when ODIN_OS == .WASI {
+		return os.read_entire_file(path, context.allocator)
+	} else {
+		f := os.open(path) or_return
+		defer os.close(f)
+		size := os.file_size(f) or_return
+		if size <= 0 {return nil, nil}
+		data := virtual.reserve_and_commit(uint(size)) or_return
+		if _, err = os.read_full(f, data); err != nil {
+			virtual.release(raw_data(data), uint(len(data)))
+			return nil, err
+		}
+		return data, nil
+	}
+}
+
+// Free a blob_read blob.
+blob_free :: proc(blob: []u8) {
+	when ODIN_OS == .WASI {
+		delete(blob)
+	} else {
+		if blob != nil {virtual.release(raw_data(blob), uint(len(blob)))}
+	}
+}
 
 Native_Func :: struct {
 	addr, off: u32,
