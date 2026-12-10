@@ -1235,15 +1235,20 @@ quad_addr :: proc(a: ^native.Asm, u: Unit, n, off: u32) -> Window {
 }
 
 // ILW and ILWR (store false) from the quadword at byte A: vi[it] = the
-// last dest lane; ISW and ISWR: the dest lanes = vi[it]. Through the
-// scratch quadword, as A cannot index a lane. Uses A, B, C and V0.
+// last dest lane, through the scratch quadword, as A cannot index a lane.
+// ISW and ISWR: the dest lanes = vi[it], vi[it] spread to every lane of a
+// register (through one scratch word) and merged with the quadword as SQ
+// does. Not by storing words into a scratch copy of the quadword and
+// loading it whole: that load cannot take its bytes from the stores
+// before it, and waited for them (NT's VU1 programs, card 89). Uses A, B,
+// C and V0-V2.
 @(private = "file")
 ilw_isw :: proc(a: ^native.Asm, u: Unit, store: bool, dest, it: u32) {
-	scratch := IMPORTS[u][.Scratch]
+	scratch, mem := IMPORTS[u][.Scratch], IMPORTS[u][.Mem]
 	if dest == 0 || (!store && it == 0) {return}
-	native.vec_ldst_at(a, .V0, IMPORTS[u][.Mem], false)
-	native.vec_store(a, SCR_QUAD, .V0, scratch)
 	if !store {
+		native.vec_ldst_at(a, .V0, mem, false)
+		native.vec_store(a, SCR_QUAD, .V0, scratch)
 		k := u32(3)
 		for dest & (8 >> k) == 0 {k -= 1}
 		native.imp_load(a, .A, scratch, SCR_QUAD + 4 * k)
@@ -1252,11 +1257,13 @@ ilw_isw :: proc(a: ^native.Asm, u: Unit, store: bool, dest, it: u32) {
 	}
 	kick_check(a, u)
 	vi_get(a, u, .B, it)
-	for k in u32(0) ..< 4 {
-		if dest & (8 >> k) != 0 {native.imp_store(a, scratch, .B, SCR_QUAD + 4 * k)}
+	native.imp_store(a, scratch, .B, SCR_QUAD)
+	native.vec_splat_load(a, .V0, scratch, SCR_QUAD)
+	if dest != 15 {
+		native.vec_ldst_at(a, .V1, mem, false)
+		merge_dest(a, dest)
 	}
-	native.vec_load(a, .V0, SCR_QUAD, scratch)
-	native.vec_ldst_at(a, .V0, IMPORTS[u][.Mem], true)
+	native.vec_ldst_at(a, .V0, mem, true)
 }
 
 // vi[it] = A c imm as 0 or 1, for the flag tests. Loses A and C.
