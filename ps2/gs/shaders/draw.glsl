@@ -4,12 +4,12 @@
 struct Vert {
 	float x, y, zf; // window-relative GS pixels; z as a float for interpolation
 	uint zi;        // z exactly, used when the primitive's z is constant
-	vec4 c;         // r, g, b, a in 0..255
+	uint c;         // r, g, b, a in 0..255, a byte each from the low (RGBA8)
 	float s, t, q;  // STQ, or U, V (texels) when FST
 	float fog;
 	uint state;     // Hw_State index; bit 31: constant z
 	float smin, tmin, smax, tmax; // texel range uv_clamp keeps U, V in
-	uint pad0, pad1, pad2;
+	uint pad0, pad1;
 };
 
 struct State {

@@ -15,6 +15,7 @@ import "core:fmt"
 import "core:math"
 import "core:math/linalg"
 import "core:mem"
+import "core:simd"
 import sdl "vendor:sdl2"
 import vk "vendor:vulkan"
 import "ps:core"
@@ -77,18 +78,18 @@ DEC_FIRST :: 16 // offset 0 means no decoded texture
 Hw_Vert :: struct {
 	x, y, zf:    f32,
 	zi:          u32,
-	c:           [4]f32,
+	c:           u32, // RGBA8 (rgba8)
 	s, t, q, fog: f32,
 	state:       u32,
 	st_min:      [2]f32, // texels: see uv_clamp; open when it doesn't apply
 	st_max:      [2]f32,
-	_:           [3]u32,
+	_:           [2]u32,
 }
-#assert(size_of(Hw_Vert) == 80)
+#assert(size_of(Hw_Vert) == 64)
 
-// A Hw_Vert as its five 16 B lanes, in field order.
+// A Hw_Vert as its four 16 B lanes, in field order.
 @(private)
-Hw_Lanes :: [5]#simd[4]u32
+Hw_Lanes :: [4]#simd[4]u32
 #assert(size_of(Hw_Lanes) == size_of(Hw_Vert))
 
 @(private)
@@ -2216,7 +2217,7 @@ hw_vert :: #force_inline proc(v: ^Vertex, fst: bool, state: u32) -> Hw_Vert {
 		y     = v.y,
 		zf    = f32(v.z),
 		zi    = u32(min(v.z, 4294967295)),
-		c     = v.c,
+		c     = rgba8(v.c),
 		s     = v.s,
 		t     = v.t,
 		q     = v.q,
@@ -2240,11 +2241,18 @@ hw_lanes :: #force_inline proc "contextless" (xv, yv, zv: ^Vertex, fst: bool, st
 	s, t := fst ? xv.u : xv.s, fst ? yv.v : yv.t
 	return {
 		{transmute(u32)xv.x, transmute(u32)yv.y, transmute(u32)f32(zv.z), u32(min(zv.z, 4294967295))},
-		transmute(#simd[4]u32)c,
-		{transmute(u32)s, transmute(u32)t, transmute(u32)zv.q, transmute(u32)zv.fog},
-		{state, NEG_MAX, NEG_MAX, MAX},
-		{MAX, 0, 0, 0},
+		{rgba8(c), transmute(u32)s, transmute(u32)t, transmute(u32)zv.q},
+		{transmute(u32)zv.fog, state, NEG_MAX, NEG_MAX},
+		{MAX, MAX, 0, 0},
 	}
+}
+
+// A colour of whole 0..255 components (the hardware path's: RGBAQ's bytes)
+// as RGBA8, red in the low byte.
+@(private)
+rgba8 :: #force_inline proc "contextless" (c: [4]f32) -> u32 {
+	i := transmute(#simd[4]u32)cast(#simd[4]i32)transmute(#simd[4]f32)c
+	return simd.reduce_or(simd.shl(i, #simd[4]u32{0, 8, 16, 24}))
 }
 
 // Upscaled, a pixel just inside a primitive's edge samples nearer that edge
@@ -2433,7 +2441,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	// 16 B at a time, volatile so it stays that (not a memmove call, whose
 	// wider loads straddle two stores and cannot be forwarded).
 	src, dst := ([^]#simd[4]u32)(lanes), ([^]#simd[4]u32)(&([^]Hw_Vert)(s.verts.ptr)[s.nverts])
-	for i in 0 ..< n * 5 {intrinsics.volatile_store(&dst[i], intrinsics.volatile_load(&src[i]))}
+	for i in 0 ..< n * len(Hw_Lanes) {intrinsics.volatile_store(&dst[i], intrinsics.volatile_load(&src[i]))}
 	s.nverts += n
 	hw.clip = {min(hw.clip[0], c.sx0), min(hw.clip[1], c.sy0), max(hw.clip[2], c.sx1), max(hw.clip[3], c.sy1)}
 }
