@@ -186,7 +186,12 @@ snap_add_bytes :: proc(b: []u8, name: string, elem: ^runtime.Type_Info = nil) {
 
 // Map `n` bytes (a multiple of the page size) of zeroed emulated memory.
 snap_area :: proc(n: int, name: string) -> []u8 {
-	b := snap_map(n)
+	return snap_area_add(snap_map(n), name)
+}
+
+// Register b, page-aligned memory mapped by the caller (the fastmem
+// window's RAM), as snap_area memory.
+snap_area_add :: proc(b: []u8, name: string) -> []u8 {
 	append(&snap_areas, b)
 	append(&snap_area_names, name)
 	return b

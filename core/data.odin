@@ -193,7 +193,7 @@ blob_valid :: proc(blob: []u8) -> bool {
 	word :: proc(b: []u8) -> u32 {
 		return u32(b[0]) | u32(b[1]) << 8 | u32(b[2]) << 16 | u32(b[3]) << 24
 	}
-	return word(blob[0:]) == NATIVE_MAGIC && word(blob[4:]) == NATIVE_VERSION && word(blob[8:]) == NATIVE_ARCH
+	return word(blob[0:]) == NATIVE_MAGIC && word(blob[4:]) == NATIVE_VERSION && word(blob[8:]) == NATIVE_BLOB_ARCH
 }
 
 // Store a blob in the disc directory with its key (blob_cached). The old

@@ -45,7 +45,10 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // 14: x86-64 VU code's vf register points past vf (Asm.pin_bias); a wide
 // load goes straight into a cached field's register (load_field).
 // 15: an EE GPR's field is the slot ps2/r5900 GPR_SLOT gives it.
-BLOB_VERSION :: 15
+// 16: the header ends with the fault table's length and RAM's outside
+// bits, the table after the pool; x86-64 SysV code made on Linux is arch 5
+// (blob_arch), its EE loads untested (Asm.fastmem).
+BLOB_VERSION :: 16
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {
@@ -103,7 +106,8 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 	put :: proc(b: ^[dynamic]u8, v: u32) {
 		append(b, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
 	}
-	for v in ([?]u32{BLOB_MAGIC, BLOB_VERSION, u32(a.arch), u32(len(a.imports)), u32(len(funcs)), u32(len(ovls)), u32(len(interp)), u32(len(spans)), u32(n_ranges), u32(len(pool)), u32(len(code)), u32(imports_at)}) {
+	outside := a.ram.outside if len(a.faults) > 0 else 0
+	for v in ([?]u32{BLOB_MAGIC, BLOB_VERSION, blob_arch(a.arch), u32(len(a.imports)), u32(len(funcs)), u32(len(ovls)), u32(len(interp)), u32(len(spans)), u32(n_ranges), u32(len(pool)), u32(len(code)), u32(imports_at), u32(len(a.faults)), outside}) {
 		put(&b, v)
 	}
 	for name in a.imports {
@@ -143,8 +147,23 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 		}
 	}
 	for w in pool {put(&b, w)}
+	// The fault table (Asm.faults): site, slow routine, and done less site.
+	for f in a.faults {
+		site := code_offset(a, f.site)
+		put(&b, u32(site))
+		put(&b, u32(a.labels[f.slow]))
+		put(&b, u32(code_offset(a, f.done) - site))
+	}
 	append(&b, ..code)
 	return b[:]
+}
+
+// A blob's arch word: x86-64 SysV code made on Linux is for core's fastmem
+// host (core.NATIVE_ARCH_FASTMEM), its EE loads fault sites or not; the
+// recompiler runs on the host that loads its blobs.
+@(private)
+blob_arch :: proc(arch: Arch) -> u32 {
+	return 5 if arch == .X64_SysV && ODIN_OS == .Linux else u32(arch)
 }
 
 // The pool, and each range's word in it keyed by the range's bytes. A range

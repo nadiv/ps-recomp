@@ -1283,16 +1283,35 @@ br_outside :: proc(a: ^Asm, far: Label) {
 	jump(a, 0x5, far) // jnz
 }
 
-// op with a register and RAM at [r15 + index]; w: 64-bit.
+// op with a register and RAM at [r15 + index]; w: 64-bit. pad: five bytes
+// whatever op is, a one-byte op taking a zero disp8, so a fastmem site has
+// room for the jmp rel32 core/fastmem_linux.odin fm_patch writes over it.
 @(private = "file")
-op_ram :: proc(a: ^Asm, op: u32, reg, index: u8, w := false) {
+op_ram :: proc(a: ^Asm, op: u32, reg, index: u8, w := false, pad := false) {
+	start := len(a.code)
 	v := u8(0x41)
 	if w {v |= 8}
 	if reg >= 8 {v |= 4}
 	if index >= 8 {v |= 2}
 	emit8(a, v)
 	opcode(a, op)
-	emit8(a, (reg & 7) << 3 | 4, (index & 7) << 3 | R15 & 7)
+	disp8 := pad && op <= 0xff
+	emit8(a, (reg & 7) << 3 | 4 | (0x40 if disp8 else 0), (index & 7) << 3 | R15 & 7)
+	if disp8 {emit8(a, 0)}
+	assert(!pad || len(a.code) - start == 5, "native: a fastmem load not five bytes")
+}
+
+// x64_load's load with no test of the address (Asm.fastmem): a fault site
+// for the blob's table (Fault_Site), done after the whole sequence load_at
+// emits. The slow routine a fault calls loses rdx, as the cold path's call
+// does at its done.
+@(private)
+x64_fastmem_load :: proc(a: ^Asm, s: Slow) {
+	assert(a.arch == .X64_SysV && mask_exact(a.ram), "native: fastmem off x86-64 SysV or with RAM mirrors")
+	site := len(a.code)
+	load_at(a, s, true)
+	a.dx = 0
+	append(&a.faults, Fault_Site{site = site, done = len(a.code), slow = slow_path(a, s)})
 }
 
 // B64 and B128 copy into the field at s.off, through rcx or xmm0.
@@ -1316,9 +1335,9 @@ mask_exact :: proc(r: Ram) -> bool {
 }
 
 // The load from [r15 + rax], into rax or, with s.dst, the cached field's
-// register.
+// register. pad: op_ram's, for a fastmem site.
 @(private = "file")
-load_at :: proc(a: ^Asm, s: Slow) {
+load_at :: proc(a: ^Asm, s: Slow, pad := false) {
 	OPS :: [Width][2]u32 {
 		.B8   = {0x0fb6, 0x0fbe}, // movzx, movsx
 		.B16  = {0x0fb7, 0x0fbf},
@@ -1334,19 +1353,19 @@ load_at :: proc(a: ^Asm, s: Slow) {
 	case .B8, .B16:
 		// The 32-bit forms zero the high word: only a wide signed one
 		// needs REX.W (movsx rax).
-		op_ram(a, ops[s.w][1 if s.signed else 0], d, ra, s.wide && s.signed)
+		op_ram(a, ops[s.w][1 if s.signed else 0], d, ra, s.wide && s.signed, pad)
 	case .B32:
 		if s.wide && s.signed {
-			op_ram(a, 0x63, d, ra, true) // movsxd d, [r15 + rax]
+			op_ram(a, 0x63, d, ra, true, pad) // movsxd d, [r15 + rax]
 		} else {
-			op_ram(a, 0x8b, d, ra)
+			op_ram(a, 0x8b, d, ra, false, pad)
 		}
 	case .B64:
-		op_ram(a, 0x8b, RCX, ra, true) // mov rcx, [r15 + rax]
+		op_ram(a, 0x8b, RCX, ra, true, pad) // mov rcx, [r15 + rax]
 		op_state(a, true, 0x89, RCX, s.off)
 	case .B128:
 		emit8(a, 0xf3)
-		op_ram(a, 0x0f6f, 0, ra) // movdqu xmm0, [r15 + rax]
+		op_ram(a, 0x0f6f, 0, ra, false, pad) // movdqu xmm0, [r15 + rax]
 		x64_vec_ldst(a, .V0, s.off, true, s.base)
 	}
 }

@@ -227,6 +227,11 @@ Asm :: struct {
 	leave:     Label, // its epilogue past the write-back of the cached fields
 	ram:       Ram,
 	cold:      [dynamic]Cold, // of the function being emitted
+	// x86-64 SysV, Linux (core.FASTMEM's host): a load in RAM's fast path
+	// tests no address; a non-RAM one faults (core/fastmem.odin), and
+	// faults lists each such load for the blob's fault table.
+	fastmem:   bool,
+	faults:    [dynamic]Fault_Site,
 	slow:      [dynamic]Slow,
 	shared:    [dynamic]Shared, // x86-64 SysV: call_shared's routines
 	// x86-64: the entries into the shared routines that pass a charge
@@ -391,6 +396,16 @@ Sig :: struct {
 Cold :: struct {
 	far, done, slow: Label,
 	body:            proc(a: ^Asm), // set: emitted at far instead of a call of slow
+}
+
+// A fastmem load (Asm.fastmem): its instruction at code offset site, as
+// emitted, the end of its sequence at done, and slow, the routine the
+// checked form's cold path calls; a fault at site calls slow and goes on
+// at done, as that cold path does.
+@(private)
+Fault_Site :: struct {
+	site, done: int,
+	slow:       Label,
 }
 
 // x86-64 SysV: a routine call_shared emits once per Asm for every call
@@ -1762,6 +1777,11 @@ load_field :: proc(a: ^Asm, w: Width, signed: bool, slow: string, off: u32) {
 // load's access of RAM in place, and the cold path into s's slow routine.
 @(private = "file")
 load_ram :: proc(a: ^Asm, s: Slow) {
+	if a.fastmem {
+		cold_check(a)
+		x64_fastmem_load(a, s)
+		return
+	}
 	far, done := new_label(a), new_label(a)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
@@ -1794,6 +1814,12 @@ load_state :: proc(a: ^Asm, w: Width, off, n: u32, slow: string, base := "") {
 		wasm_load(a, s)
 		return
 	}
+	cold_check(a)
+	if a.fastmem {
+		x64_fastmem_load(a, s)
+		if base == "" {cache_spill(a, off, w == .B64 ? 8 : 16, false)}
+		return
+	}
 	far, done := new_label(a), new_label(a)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
@@ -1805,7 +1831,6 @@ load_state :: proc(a: ^Asm, w: Width, off, n: u32, slow: string, base := "") {
 	}
 	bind(a, done)
 	if base == "" {cache_spill(a, off, w == .B64 ? 8 : 16, false)}
-	cold_check(a)
 	append(&a.cold, Cold{far = far, done = done, slow = slow_path(a, s)})
 }
 

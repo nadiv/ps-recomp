@@ -1212,6 +1212,7 @@ main :: proc() {
 	failed += check_slow_cache(arch, full = true)
 	failed += check_fpu_rare(arch)
 	failed += check_load_ext(arch)
+	failed += check_fastmem(arch)
 	checks += 10 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
@@ -1597,6 +1598,77 @@ check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
 				}
 			}
 		}
+	}
+	return
+}
+
+// Every load width from r1 at RAM, the scratchpad, kseg0, a RAM mirror,
+// an MMIO register (INTC_MASK) and an unmapped address, each run twice in
+// native code, then RAM again. Under fastmem the first run of a site off
+// the window faults and patches it to a thunk; the second runs the thunk,
+// and the last RAM run takes the thunk's in-range load. Each register must
+// match the interpreter's.
+@(private = "file")
+check_fastmem :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200c00)
+	JR_RA :: 0x03e00008
+	OPS := [8]u32{32, 33, 35, 36, 37, 39, 55, 30} // LB, LH, LW, LBU, LHU, LWU, LD, LQ
+	words: [dynamic]u32
+	defer delete(words)
+	for op, n in OPS {append(&words, op << 26 | 1 << 21 | (4 + u32(n)) << 16)}
+	append(&words, JR_RA, 0)
+	data := make([]u8, 4 * len(words))
+	defer delete(data)
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + u32(len(data)))
+	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
+	funcs := [1]native.Blob_Func{r5900.native_func(&a, f, {}, 1, &slow)[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	faults := core.fastmem_faults
+	mem.hw_read, mem.hw_read128, mem.vu_mem_addr = ps2.hw_read, ps2.hw_read128, vu.vu_mem_addr
+	mem.intc_mask = 0x8765
+	for at in ([?]u32{0x00180000, 0x70000100, 0x80010010, 0x20004560, 0x1000f010, 0x04000000, 0x00180000}) {
+		if at != 0x1000f010 && at != 0x04000000 {
+			mem.wr64(at, 0x8584_8382_81ff_fe80)
+			mem.wr64(at + 8, 0x7f7e_7d7c_7b7a_797f)
+		}
+		for turn in 0 ..< 2 {
+			start := cpu.Cpu{next_event = max(u64)}
+			cpu.reg(&start.r, 1).d[0] = u64(at)
+			for r in 4 ..< 12 {cpu.reg(&start.r, r)^ = {d = {u64(r) << 12 | 0xabcd_0000_0000, 0x1111}}}
+			got: [2]cpu.Cpu
+			for interp in 0 ..< 2 {
+				cpu.state = start
+				if interp == 0 {
+					run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+					run()
+				} else {
+					for w, n in words[:len(words) - 2] {ps2.exec_insn(r5900.decode(AT + 4 * u32(n), w))}
+				}
+				got[interp] = cpu.state
+			}
+			for r in 4 ..< 12 {
+				n, i := cpu.reg(&got[0].r, r)^, cpu.reg(&got[1].r, r)^
+				if n.d != i.d {
+					failed += 1
+					fmt.eprintfln("FAIL fastmem at %08x turn %d: r%d native %x interp %x", at, turn, r, n.d, i.d)
+				}
+			}
+		}
+	}
+	if core.FASTMEM && arch == .X64_SysV && (core.fastmem_faults == faults || core.fastmem_patched == 0) {
+		failed += 1
+		fmt.eprintln("FAIL fastmem: no load faulted or none was patched:", core.fastmem_faults - faults, core.fastmem_patched)
 	}
 	return
 }

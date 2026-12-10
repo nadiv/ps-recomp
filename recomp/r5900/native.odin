@@ -176,6 +176,9 @@ native_asm :: proc(arch: native.Arch) -> native.Asm {
 	// x86-64 SysV: each function keeps its most used GPRs, all 64 bits of
 	// them, in host registers (native_func, cache_choice).
 	a.wide = arch == .X64_SysV
+	// Linux x86-64: loads test no address, a non-RAM one faults into
+	// core/fastmem_linux.odin's handler (Asm.fastmem).
+	a.fastmem = arch == .X64_SysV && ODIN_OS == .Linux
 	// wasm32 calls the runtime by these; every EE Asm (a disc's, learned
 	// runs', mods') makes the same calls.
 	a.sigs = EE_SIGS[:]

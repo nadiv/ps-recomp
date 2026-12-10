@@ -622,10 +622,11 @@ test_bad_blob :: proc(path, dir: string) {
 	b: [core.NATIVE_HEADER]u8
 	endian.put_u32(b[0:], .Little, core.NATIVE_MAGIC)
 	endian.put_u32(b[4:], .Little, core.NATIVE_VERSION)
-	endian.put_u32(b[8:], .Little, core.NATIVE_ARCH)
-	// The header ends with the code's size and where its import slots start.
-	endian.put_u32(b[core.NATIVE_HEADER - 8:], .Little, 64)
-	endian.put_u32(b[core.NATIVE_HEADER - 4:], .Little, 64)
+	endian.put_u32(b[8:], .Little, core.NATIVE_BLOB_ARCH)
+	// The code's size and where its import slots start, the header's
+	// eleventh and twelfth words.
+	endian.put_u32(b[40:], .Little, 64)
+	endian.put_u32(b[44:], .Little, 64)
 	if !core.blob_valid(b[:]) || !core.blob_store(dir, b[:]) || !core.blob_cached(dir) {
 		check("bad_blob", false, "cannot store the blob")
 		return
@@ -826,7 +827,7 @@ test_vu_captures :: proc() {
 	b: [core.NATIVE_HEADER]u8
 	endian.put_u32(b[0:], .Little, core.NATIVE_MAGIC)
 	endian.put_u32(b[4:], .Little, core.NATIVE_VERSION)
-	endian.put_u32(b[8:], .Little, core.NATIVE_ARCH)
+	endian.put_u32(b[8:], .Little, core.NATIVE_BLOB_ARCH)
 	store :: proc(dir: string, b: []u8) -> bool {
 		set, _, _ := play.native_captures(dir, true)
 		return core.blob_store(dir, b, core.COMMIT, .Native, set)
