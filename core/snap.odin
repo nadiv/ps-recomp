@@ -337,7 +337,9 @@ snap_serve :: proc() {
 	case .Commit: rb_commit()
 	case .Rewind: rb_rewind(rb_back)
 	case .State_Save: state_save(state_path)
-	case .State_Load: state_load(state_path)
+	case .State_Load:
+		state_load(state_path)
+		heap_trim()
 	}
 	snap_op = .None
 }
