@@ -1206,8 +1206,9 @@ main :: proc() {
 	failed += check_calls(arch)
 	failed += check_jalr(arch)
 	failed += check_tail(arch)
+	failed += check_entry(arch)
 	failed += check_branch(arch)
-	checks += 3 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
+	checks += 6 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
 		os.exit(1)
@@ -1242,6 +1243,12 @@ count_spin_check :: proc(c: Case, by: string) -> int {
 	return 1
 }
 
+// check_calls' BACK: the host entry of its IN, which BACK, an Odin
+// function, calls back into, so a host call from a near frame (x86-64
+// SysV's call_func) enters the blob again and returns into that frame.
+@(private = "file")
+calls_in: proc()
+
 // A jal to a function in the blob is a direct call to its native code, one
 // to a function outside it goes through cpu.call. The function in the blob
 // is registered too, as an Odin function adding something else, so a call
@@ -1249,6 +1256,7 @@ count_spin_check :: proc(c: Case, by: string) -> int {
 @(private = "file")
 check_calls :: proc(arch: native.Arch) -> (failed: int) {
 	IN, OUT, CALL_IN, CALL_OUT :: u32(0x00200000), u32(0x00200100), u32(0x00200200), u32(0x00200300)
+	BACK, CALL_BACK :: u32(0x00200180), u32(0x00200380)
 	jal :: proc(t: u32) -> u32 {return 0x03 << 26 | (t >> 2) & 0x3ffffff}
 	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
 	JR_RA :: 0x03e00008
@@ -1262,6 +1270,7 @@ check_calls :: proc(arch: native.Arch) -> (failed: int) {
 		{IN, {addiu(3, 3, 1), JR_RA, 0, 0, 0}},
 		{CALL_IN, {jal(IN), addiu(2, 0, 5), addiu(3, 3, 0x10), JR_RA, 0}},
 		{CALL_OUT, {jal(OUT), addiu(2, 0, 6), addiu(3, 3, 0x10), JR_RA, 0}},
+		{CALL_BACK, {jal(BACK), addiu(2, 0, 7), addiu(3, 3, 0x10), JR_RA, 0}},
 	}
 	a := r5900.native_asm(arch)
 	labels := make(map[u32]native.Label)
@@ -1285,18 +1294,70 @@ check_calls :: proc(arch: native.Arch) -> (failed: int) {
 		fmt.eprintln("native_load:", err)
 		os.exit(1)
 	}
-	cpu.text_range(IN, CALL_OUT + 0x100)
+	cpu.text_range(IN, CALL_BACK + 0x100)
 	cpu.register(IN, proc() {cpu.state.r[3].d[0] += 0x1000})
 	cpu.register(OUT, proc() {cpu.state.r[3].d[0] += 0x100})
+	calls_in = cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+	cpu.register(BACK, proc() {
+		cpu.state.r[3].d[0] += 0x100
+		calls_in()
+	})
+	defer calls_in = nil
 	for k in 1 ..< len(progs) {
 		cpu.state = {}
 		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
 		run()
-		want := [3]u64{k == 1 ? 0x11 : 0x110, u64(4 + k), u64(progs[k].at + 8)}
+		r3 := [?]u64{0, 0x11, 0x110, 0x111}
+		want := [3]u64{r3[k], u64(4 + k), u64(progs[k].at + 8)}
 		got := [3]u64{cpu.state.r[3].d[0], cpu.state.r[2].d[0], cpu.state.r[31].d[0]}
 		if got != want {
 			failed += 1
 			fmt.eprintfln("FAIL jal %08x: r3 r2 ra %x, want %x", progs[k].words[0], got, want)
+		}
+	}
+	return
+}
+
+// A function with an interior entry, run from the host at its start and at
+// the entry. The entry is emitted after the function's end and jumps into
+// its body, so on x86-64 SysV it must take the near form: its body's exit
+// pops the near entry's frame (an entry with the full prologue left the
+// stack 48 bytes off and returned to garbage).
+@(private = "file")
+check_entry :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200600)
+	ENTRY :: AT + 4
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	words := [?]u32{addiu(3, 3, 1), addiu(3, 3, 0x10), JR_RA, 0}
+	data: [len(words) * 4]u8
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + len(data))
+	mips.discover(r5900.RULES, {base = AT, data = data[:]}, f, {ENTRY})
+	fs := r5900.native_func(&a, f, {ENTRY}, 1, &slow)
+	if len(fs) != 2 || fs[1].addr != ENTRY {
+		fmt.eprintfln("FAIL entry: functions %v, want the start and %08x", fs, ENTRY)
+		return 1
+	}
+	funcs := [2]native.Blob_Func{fs[0], fs[1]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for want, k in ([2]u64{0x11, 0x10}) {
+		cpu.state = {}
+		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
+		run()
+		if got := cpu.state.r[3].d[0]; got != want {
+			failed += 1
+			fmt.eprintfln("FAIL entry %08x: r3 %x, want %x", funcs[k].addr, got, want)
 		}
 	}
 	return

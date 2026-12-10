@@ -144,13 +144,19 @@ CC := [Cond]u8{
 }
 
 x64_prologue :: proc(a: ^Asm, state: int) {
+	pushes := 4
 	emit8(a, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56) // push rbx r12 r13 r14
 	if a.ram.base != "" || a.pin != "" {
 		emit8(a, 0x41, 0x57, 0x55) // push r15 rbp
+		pushes += 2
 	}
 	if win_cache(a) {
 		emit8(a, 0x56, 0x57) // push rsi rdi
+		pushes += 2
 	}
+	// The return address, the pushes and the frame: calls from the body
+	// find rsp 16-aligned.
+	assert((8 + 8 * pushes + int(frame(a))) % 16 == 0, "native: prologue leaves rsp unaligned")
 	emit8(a, 0x48, 0x83, 0xec, frame(a)) // sub rsp, frame
 	args := SYSV_ARGS if a.arch == .X64_SysV else WIN_ARGS
 	op_rr(a, true, 0x89, args[0], R12) // mov r12, ctx
@@ -196,7 +202,54 @@ x64_mxcsr_check :: proc(a: ^Asm) {
 	emit8(a, 0x74, 0x02, 0x0f, 0x0b)
 }
 
+// The trampoline every host entry of a near function calls (Asm.near_state),
+// emitted once per Asm. A host entry is `call tramp; ret` with its near
+// entry right after, so [rsp] here is the ret's address and the near entry
+// is one past it. The trampoline does the prologue's invariant part, calls
+// the near entry and returns to that ret, which returns to the host: each
+// return goes where its call came from (the return stack predicts both).
+// rsp: 16-aligned here (the host's call and this call), 16-aligned after
+// the four pushes, and the near entry's call leaves it 8 off, as a
+// function's entry finds it.
+x64_tramp :: proc(a: ^Asm, state: int) {
+	emit8(a, 0x53, 0x41, 0x54, 0x41, 0x57, 0x55) // push rbx r12 r15 rbp
+	op_rr(a, true, 0x89, SYSV_ARGS[0], R12) // mov r12, ctx
+	op_imp(a, true, 0x8b, RBX, state) // mov rbx, [state]
+	op_imp(a, true, 0x8b, R15, imp(a, a.ram.base))
+	op_imp(a, true, 0x8b, RBP, imp(a, a.ram.pages))
+	emit8(a, 0x48, 0x8b, 0x44, 0x24, 0x20) // mov rax, [rsp + 32]: the ret
+	emit8(a, 0x48, 0xff, 0xc0) // inc rax: the near entry
+	emit8(a, 0xff, 0xd0) // call rax
+	emit8(a, 0x5d, 0x41, 0x5f, 0x41, 0x5c, 0x5b) // pop rbp r15 r12 rbx
+	emit8(a, 0xc3)
+	a.dx = 0
+}
+
+// A near function's entry: the host entry (call tramp; ret), then the near
+// entry, which pushes the callee-saved registers the body changes beyond
+// the trampoline's, r13 and r14, and rax to keep rsp 16-aligned. Returns
+// the near entry's offset.
+x64_near_entry :: proc(a: ^Asm) -> int {
+	assert(a.has_tramp, "native: a near entry without the trampoline")
+	emit8(a, 0xe8)
+	append(&a.jumps, Fixup{at = len(a.code), target = int(a.tramp), kind = .Rel32})
+	emit32(a, 0)
+	emit8(a, 0xc3)
+	at := len(a.code)
+	// The return address and three pushes: calls from the body find rsp
+	// 16-aligned.
+	#assert((8 + 8 * 3) % 16 == 0)
+	emit8(a, 0x41, 0x55, 0x41, 0x56, 0x50) // push r13 r14 rax
+	a.dx = 0
+	return at
+}
+
 x64_epilogue :: proc(a: ^Asm, ret := true) {
+	if a.near_fn {
+		emit8(a, 0x59, 0x41, 0x5e, 0x41, 0x5d) // pop rcx r14 r13
+		if ret {emit8(a, 0xc3)}
+		return
+	}
 	if a.round_zero && a.near == 0 {x64_mxcsr(a, MXCSR_RN)}
 	emit8(a, 0x48, 0x83, 0xc4, frame(a)) // add rsp, frame
 	if win_cache(a) {
@@ -893,18 +946,21 @@ x64_mxcsr :: proc(a: ^Asm, v: u32) {
 }
 
 // x64_call's sequence with no arguments, to a label in the code.
+// From a near function (Asm.near_fn), l is a near entry, which takes the
+// context in r12 as it is.
 x64_call_func :: proc(a: ^Asm, l: Label) {
 	regs := SYSV_ARGS if a.arch == .X64_SysV else WIN_ARGS
-	op_rr(a, true, 0x89, R12, regs[0]) // the context
+	if !a.near_fn {op_rr(a, true, 0x89, R12, regs[0])} // the context
 	x64_call_label(a, l)
 }
 
 // x64_call_func's tail form: the context goes in first, as the epilogue
 // restores r12, then the frame goes and the jump leaves the return address
-// on the stack for the callee.
+// on the stack for the callee. A near function's exit keeps rbx, r12, r15
+// and rbp, and its jump goes to a near entry.
 x64_tail_func :: proc(a: ^Asm, l: Label) {
 	regs := SYSV_ARGS if a.arch == .X64_SysV else WIN_ARGS
-	op_rr(a, true, 0x89, R12, regs[0]) // the context
+	if !a.near_fn {op_rr(a, true, 0x89, R12, regs[0])} // the context
 	x64_epilogue(a, ret = false)
 	x64_jmp(a, l)
 }

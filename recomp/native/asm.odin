@@ -264,6 +264,16 @@ Asm :: struct {
 	bias_slot:  string,
 	bias:       u32,
 	rbx_bias:   u32,
+	// x86-64 SysV: functions of state import near_state ("": none) have a
+	// near entry (func_near), which call_func and tail_func reach with the
+	// prologue's invariant part already done: rbx, r12, r15 and rbp as the
+	// trampoline (tramp) set them, which a host entry calls. near_fn: the
+	// function being emitted is one; near_at: its near entry.
+	near_state: string,
+	tramp:      Label,
+	has_tramp:  bool,
+	near_fn:    bool,
+	near_at:    int,
 	wa:        Wasm, // wasm32 only
 }
 
@@ -537,14 +547,35 @@ func_begin :: proc(a: ^Asm, state: string, round_zero := false, consts: []u32 = 
 		}
 		a.kregs = len(consts)
 	}
+	// A near function's entries leave rbx, r12, r15 and rbp to the
+	// trampoline, which holds them for every function of near_state: one
+	// with MXCSR, kreg or pin set at its entry could not share it.
+	a.near_fn = a.near_state != "" && state == a.near_state
+	if a.near_fn {
+		assert(a.arch == .X64_SysV, "native: a near entry off x86-64 SysV")
+		assert(!round_zero && a.kregs == 0 && a.pin == "" && a.ram.base != "", "native: a near function with per-function entry state")
+		if !a.has_tramp {
+			align_code(a)
+			a.tramp = new_label(a)
+			a.has_tramp = true
+			bind(a, a.tramp)
+			x64_tramp(a, x64_state_slot(a, state))
+		}
+	}
 	align_code(a)
 	at := len(a.code)
+	a.near_at = at
 	a.epilogue = new_label(a)
 	a.leave = new_label(a)
 	a.state = state
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
-		x64_prologue(a, x64_state_slot(a, state))
+		x64_state := x64_state_slot(a, state)
+		if a.near_fn {
+			a.near_at = x64_near_entry(a)
+		} else {
+			x64_prologue(a, x64_state)
+		}
 	case .Arm64:
 		a64_prologue(a, imp(a, state))
 	case .Wasm32:
@@ -561,7 +592,14 @@ entry_pc :: proc(a: ^Asm, dst: Reg) {
 	wasm_entry_pc(a, dst)
 }
 
-// Bind l to off, a func_begin or func_entry result, for call_func.
+// The entry of the function func_begin last started that call_func and
+// tail_func take: its near entry (Asm.near_state), else func_begin's
+// result. Host callers take func_begin's result, never this.
+func_near :: proc(a: ^Asm) -> int {
+	return a.near_at
+}
+
+// Bind l to off, a func_near result, for call_func.
 bind_at :: proc(a: ^Asm, l: Label, off: int) {
 	assert(a.labels[l] == -1, "native: label bound twice")
 	a.labels[l] = off
@@ -576,7 +614,15 @@ func_entry :: proc(a: ^Asm, state: string) -> int {
 	at := len(a.code)
 	switch a.arch {
 	case .X64_SysV, .X64_Win:
-		x64_prologue(a, x64_state_slot(a, state))
+		x64_state := x64_state_slot(a, state)
+		// By the state, as func_begin chose, not by Asm.near_fn: interior
+		// entries come after func_end, and each jumps into a near body,
+		// whose near exits need the near entry's frame.
+		if a.near_state != "" && state == a.near_state {
+			x64_near_entry(a)
+		} else {
+			x64_prologue(a, x64_state)
+		}
 	case .Arm64:
 		a64_prologue(a, imp(a, state))
 	case .Wasm32:
@@ -656,6 +702,7 @@ func_end :: proc(a: ^Asm, left := "") {
 	}
 	clear(&a.cold)
 	assert(a.near == 0, "native: a near region left open")
+	a.near_fn = false
 	a.round_zero = false
 	a.kregs = 0
 }

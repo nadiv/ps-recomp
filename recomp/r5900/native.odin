@@ -160,6 +160,10 @@ native_ram :: proc() -> native.Ram {
 native_asm :: proc(arch: native.Arch) -> native.Asm {
 	a := native.make_asm(arch, native_ram(), cached64 = CYCLES)
 	native.state_bias(&a, STATE_SLOT)
+	// x86-64 SysV: near entries for calls between EE functions, host
+	// entries through the trampoline. Not Win64, whose callee-saved rsi,
+	// rdi and xmm6-15 the trampoline does not hold.
+	if arch == .X64_SysV {a.near_state = "cpu.state"}
 	// wasm32 calls the runtime by these; every EE Asm (a disc's, learned
 	// runs', mods') makes the same calls.
 	a.sigs = EE_SIGS[:]
@@ -1717,7 +1721,7 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 			native.jmp(a, lookup)
 		}
 	} else {
-		if l, ok := funcs[f.entry]; ok {native.bind_at(a, l, int(at))}
+		if l, ok := funcs[f.entry]; ok {native.bind_at(a, l, native.func_near(a))}
 		trace(a, f.entry)
 		events(a)
 		go(a, f, labels, f.entry, f.entry, learned)

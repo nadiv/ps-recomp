@@ -101,7 +101,9 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // on at that call's link (recomp/r3000 local_links).
 // 8: an EE state's header (cycles, next_event, unwinding) is before r
 // (ps2/cpu Cpu).
-NATIVE_VERSION :: 8
+// 9: x86-64 SysV EE functions have a near entry their calls between them
+// take; a host entry is a call of one shared trampoline.
+NATIVE_VERSION :: 9
 // Bytes of the header: magic, version, arch, then the counts and sizes.
 NATIVE_HEADER :: 48
 

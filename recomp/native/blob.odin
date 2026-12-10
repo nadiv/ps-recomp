@@ -36,8 +36,10 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // (ps2/cpu count_read). 7: a PS1 `jr $ra` in a function that calls a
 // routine in its own code goes on at that call's link (recomp/r3000
 // local_links). 8: an EE state's header (cycles, next_event, unwinding) is
-// before r (ps2/cpu Cpu).
-BLOB_VERSION :: 8
+// before r (ps2/cpu Cpu). 9: x86-64 SysV EE functions have a near entry
+// their calls between them take; a host entry is a call of one shared
+// trampoline.
+BLOB_VERSION :: 9
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {
