@@ -324,6 +324,12 @@ hw: struct {
 	owner:               [PAGES]u32,
 	fb_key, z_key:       u32,
 	fb_marked:           bool, // the current state's frame/depth pages are in dirty
+	// The frame and depth spans and keys the last pages_mark_owner pair
+	// marked, valid (own_ok) until dirty is cleared: marking the same again
+	// changes neither dirty nor owner, as only that pair writes them.
+	own_fb, own_z:       [2]u32,
+	own_fbk, own_zk:     u32,
+	own_ok:              bool,
 	// Pages textures read straight from local memory since the last barrier.
 	// Fragments of different primitives at different pixels run in no fixed
 	// order, so a primitive writing one of them could land before an earlier
@@ -570,7 +576,7 @@ hw_barrier :: proc(cmd: vk.CommandBuffer) {
 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
 	hw.pw_live = false
 	hw.z_low, hw.z_w32 = {}, {}
-	hw.fb_marked, hw.tex_ok = false, false
+	hw.fb_marked, hw.tex_ok, hw.own_ok = false, false, false
 	hw.op_due = false
 }
 
@@ -862,7 +868,7 @@ hw_split :: proc() {
 	hw.wblk_on, hw.dread, hw.snap_rd = {}, {}, {}
 	hw.pw_live = false
 	hw.z_low, hw.z_w32 = {}, {}
-	hw.fb_marked, hw.tex_ok = false, false
+	hw.fb_marked, hw.tex_ok, hw.own_ok = false, false, false
 }
 
 // Record a dispatch after the open pass: an op behind a barrier only if it
@@ -2326,8 +2332,13 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		hw.tex_ok = true
 	}
 	if !hw.fb_marked {
-		pages_mark_owner(hw.fb_pages, hw.fb_key)
-		pages_mark_owner(hw.z_pages, hw.z_key)
+		// A new state with the frame and depth buffers of the last marked
+		// one (most states change only the texture or blend) marks nothing new.
+		if !hw.own_ok || hw.own_fb != hw.fb_pages || hw.own_fbk != hw.fb_key || hw.own_z != hw.z_pages || hw.own_zk != hw.z_key {
+			pages_mark_owner(hw.fb_pages, hw.fb_key)
+			pages_mark_owner(hw.z_pages, hw.z_key)
+			hw.own_fb, hw.own_fbk, hw.own_z, hw.own_zk, hw.own_ok = hw.fb_pages, hw.fb_key, hw.z_pages, hw.z_key, true
+		}
 		for l in hw.tex_reads[:hw.tex_nreads] {pages_mark(&hw.tex_read, l)}
 		pages_mark(&hw.z_read, hw.zr_pages)
 		hw.fb_marked, hw.tex_ok = true, false
