@@ -1206,7 +1206,8 @@ main :: proc() {
 	failed += check_calls(arch)
 	failed += check_jalr(arch)
 	failed += check_tail(arch)
-	checks += 3 + JALR_CHECKS
+	failed += check_branch(arch)
+	checks += 3 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
 		os.exit(1)
@@ -1347,6 +1348,73 @@ check_tail :: proc(arch: native.Arch) -> (failed: int) {
 	if got := cpu.state.r[3].d[0]; got != max(u64) {
 		failed += 1
 		fmt.eprintfln("FAIL tail branch loop: r3 %x, want %x", got, max(u64))
+	}
+	return
+}
+
+// BEQ, BNE, BLEZ and BGTZ compare all 64 bits of their registers: over
+// every pair of VALS, some equal in one half alone, as rs or rt, and $zero
+// on either side. Each function branches over an ori r3, $zero, 1 to its
+// jr ra, so r3 is 1 when the branch is not taken.
+@(private = "file")
+BRANCH_CHECKS :: 7
+
+@(private = "file")
+check_branch :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200600)
+	JR_RA :: 0x03e00008
+	ORI_R3 :: 0x0d << 26 | 3 << 16 | 1 // ori r3, $zero, 1
+	Br :: struct {
+		op, rs, rt: u32,
+	}
+	brs := [BRANCH_CHECKS]Br{{0x04, 1, 2}, {0x05, 1, 2}, {0x04, 1, 0}, {0x05, 0, 2}, {0x04, 0, 0}, {0x06, 1, 0}, {0x07, 1, 0}}
+	a := r5900.native_asm(arch)
+	funcs: [len(brs)]native.Blob_Func
+	slow: map[string]int
+	defer delete(slow)
+	for b, k in brs {
+		at := AT + 0x20 * u32(k)
+		// The offset 2 reaches the jr ra past the delay slot and the ori.
+		words := [?]u32{b.op << 26 | b.rs << 21 | b.rt << 16 | 2, 0, ORI_R3, JR_RA, 0}
+		data: [len(words) * 4]u8
+		for w, n in words {
+			data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+		}
+		f := mips.func_make(at, at + len(data))
+		mips.discover(r5900.RULES, {base = at, data = data[:]}, f, {})
+		funcs[k] = {at, r5900.native_func(&a, f, {}, 1, &slow)[0].off}
+		free_all(context.temp_allocator)
+	}
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for b, k in brs {
+		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
+		for x in VALS {
+			for y in VALS {
+				reg := [3]u64{0, x, y}
+				s, t := reg[b.rs], reg[b.rt]
+				taken: bool
+				switch b.op {
+				case 0x04: taken = s == t
+				case 0x05: taken = s != t
+				case 0x06: taken = i64(s) <= 0
+				case 0x07: taken = i64(s) > 0
+				}
+				cpu.state = {}
+				cpu.state.r[1].d = {x, ~x}
+				cpu.state.r[2].d = {y, ~y}
+				run()
+				want := u64(0) if taken else 1
+				if got := cpu.state.r[3].d[0]; got != want {
+					failed += 1
+					if failed > 20 {continue}
+					fmt.eprintfln("FAIL branch %02x rs %d rt %d: rs %016x rt %016x, r3 %x, want %x", b.op, b.rs, b.rt, x, y, got, want)
+				}
+			}
+		}
 	}
 	return
 }

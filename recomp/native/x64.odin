@@ -236,6 +236,20 @@ x64_state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 	op_state(a, false, 0x89, X64_REG[src], off)
 }
 
+// dst is cleared before the compare, since xor sets the flags; rcx holds x.
+x64_state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero: bool) {
+	d := X64_REG[dst]
+	op_rr(a, false, 0x31, d, d) // xor dst, dst
+	if zero {
+		op_state(a, true, 0x83, 7, x) // cmp qword [rbx + x], 0
+		emit8(a, 0)
+	} else {
+		op_state(a, true, 0x8b, RCX, x) // mov rcx, [rbx + x]
+		op_state(a, true, 0x3b, RCX, y) // cmp rcx, [rbx + y]
+	}
+	op_rr(a, false, 0x0f90 | u32(CC[c]), 0, d) // setcc dst8
+}
+
 x64_state_store_imm :: proc(a: ^Asm, off: u32, v: u32) {
 	op_state(a, false, 0xc7, 0, off)
 	emit32(a, v)

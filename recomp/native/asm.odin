@@ -674,6 +674,23 @@ state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 	}
 }
 
+// dst = 1 when the 64-bit state field at x, signed, is c the one at y (or
+// 0, with zero), else 0. Neither field may be cached. Changes no other Reg.
+state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero := false) {
+	uncached :: proc(a: ^Asm, off: u32) -> bool {
+		return cache_index(a, off) < 0 && cache_index(a, off + 4) < 0 && !in_cached64(a, off) && !in_cached64(a, off + 4)
+	}
+	assert(uncached(a, x) && (zero || uncached(a, y)), "native: 64-bit compare of a cached field")
+	switch a.arch {
+	case .X64_SysV, .X64_Win:
+		x64_state64_cond(a, c, dst, x, y, zero)
+	case .Arm64:
+		a64_state64_cond(a, c, dst, x, y, zero)
+	case .Wasm32:
+		wasm_state64_cond(a, c, dst, x, y, zero)
+	}
+}
+
 // The 32-bit state field at off = v. May change C.
 state_store_imm :: proc(a: ^Asm, off: u32, v: u32) {
 	assert(!in_cached64(a, off), "native: 32-bit store into the cached 64-bit field")

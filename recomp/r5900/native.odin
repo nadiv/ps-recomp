@@ -1453,32 +1453,24 @@ branch_cond :: proc(a: ^native.Asm, i: Insn) {
 		native.mov_imm(a, .T, 1)
 		return
 	}
-	// T = 1 when rs as a signed doubleword is <= 0
-	le_zero :: proc(a: ^native.Asm, rs: u8) {
-		get(a, .B, rs)
-		get(a, .C, rs, high = true)
-		native.alu(a, .Or, .B, .C)
-		native.set_cond_imm(a, .Eq, .B, 0)
-		get(a, .T, rs, high = true)
-		native.set_cond_imm(a, .Lt, .T, 0)
-		native.alu(a, .Or, .T, .B)
+	// T = rs c rt as signed doublewords, rt 0 for $zero; rs is not $zero
+	// unless rt is, when the answer is c's of 0 with 0.
+	cmp64 :: proc(a: ^native.Asm, c: native.Cond, rs, rt: u8) {
+		if rs == 0 && rt == 0 {
+			native.mov_imm(a, .T, 1 if c == .Eq || c == .Le else 0)
+			return
+		}
+		native.state64_cond(a, c, .T, GPR * u32(rs), GPR * u32(rt), zero = rt == 0)
 	}
 	rs, rt := i.rs, i.rt
 	#partial switch i.op {
 	case .BEQ, .BEQL, .BNE, .BNEL:
-		get(a, .T, rs)
-		get(a, .B, rt)
-		native.alu(a, .Xor, .T, .B)
-		get(a, .B, rs, high = true)
-		get(a, .C, rt, high = true)
-		native.alu(a, .Xor, .B, .C)
-		native.alu(a, .Or, .T, .B)
-		native.set_cond_imm(a, .Eq if i.op == .BEQ || i.op == .BEQL else .Ne, .T, 0)
+		if rs == 0 {rs, rt = rt, rs} // equality is symmetric
+		cmp64(a, .Eq if i.op == .BEQ || i.op == .BEQL else .Ne, rs, rt)
 	case .BLEZ, .BLEZL:
-		le_zero(a, rs)
+		cmp64(a, .Le, rs, 0)
 	case .BGTZ, .BGTZL:
-		le_zero(a, rs)
-		native.alu_imm(a, .Xor, .T, 1)
+		cmp64(a, .Gt, rs, 0)
 	case .BLTZ, .BLTZL, .BLTZAL, .BLTZALL:
 		get(a, .T, rs, high = true)
 		native.set_cond_imm(a, .Lt, .T, 0)

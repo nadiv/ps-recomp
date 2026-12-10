@@ -769,6 +769,19 @@ wasm_state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 	wa_mem(a, I32_STORE, 2, off)
 }
 
+wasm_state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero: bool) {
+	wa_state(a)
+	wa_mem(a, I64_LOAD, 3, x)
+	if zero {
+		wa_i64(a, 0)
+	} else {
+		wa_state(a)
+		wa_mem(a, I64_LOAD, 3, y)
+	}
+	emit8(a, COND_OP[c] + 0x0b) // the i64 compare: each sits 0x0b past its i32 one
+	wa_set(a, wa_reg(dst))
+}
+
 wasm_state_add64 :: proc(a: ^Asm, off, v: u32, sub: bool) {
 	if off == a.cached64 {
 		wa_get(a, L_C64)

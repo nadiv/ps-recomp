@@ -143,6 +143,17 @@ a64_state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 	ldst(a, 0xb9000000, A64_REG[src], S, off, 4)
 }
 
+a64_state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero: bool) {
+	ldst(a, 0xf9400000, T0, S, x, 8) // ldr x12
+	if zero {
+		rrr(a, 0xeb00001f, 0, T0, ZR) // cmp x12, xzr
+	} else {
+		ldst(a, 0xf9400000, T1, S, y, 8) // ldr x13
+		rrr(a, 0xeb00001f, 0, T0, T1) // cmp x12, x13
+	}
+	emit32(a, 0x1a9f07e0 | (CC[c] ~ 1) << 12 | A64_REG[dst]) // cset wd, c
+}
+
 a64_state_add64 :: proc(a: ^Asm, off: u32, v: u32, sub: bool) {
 	ldst(a, 0xf9400000, T0, S, off, 8)
 	if v < 4096 {
