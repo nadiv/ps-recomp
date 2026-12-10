@@ -446,6 +446,9 @@ VOP_SIMPLE := [Vop]u32 {
 	.Narrow   = 0,
 	.Fmul64   = V_F64_MUL,
 	.Lt64f    = V_F64_LT,
+	.Andf     = V_AND,
+	.Orf      = V_OR,
+	.Xorf     = V_XOR,
 }
 
 // ---------------------------------------------------------------- encoding

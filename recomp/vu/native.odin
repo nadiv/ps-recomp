@@ -787,24 +787,23 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	// outside a near region Min32p (minps) reads x with DAZ (MXCSR_RZ) and
 	// so gives a denormal lane as zero, and the exponent-zero mask is left
 	// out: 4 ALU ops in place of 7, the same bits (tests/vu_native
-	// MACC_GUARD, tests/vu_rz den_pair). Loses t1, t2 and t3.
+	// MACC_GUARD, tests/vu_rz den_pair). The sign and largest-finite masks
+	// are the ops' operands (vec_op_field), not loads. Loses t1, t2 and t3.
 	clamp :: proc(a: ^native.Asm, x, t1, t2, t3: native.Vreg) {
-		native.vec_load(a, t1, VU_SIGN, K)
-		native.vec_op(a, .And, t1, x)
-		native.vec_op(a, .Xor, x, t1) // the magnitude
+		native.vec_copy(a, t1, x)
+		native.vec_op_field(a, .Andf, t1, t3, VU_SIGN, K)
+		native.vec_op(a, .Xorf, x, t1) // the magnitude
 		if round_zero(a) {
-			native.vec_load(a, t3, VU_MAX, K)
-			native.vec_op(a, .Min32p, x, t3)
-			native.vec_op(a, .Or, x, t1)
+			native.vec_op_field(a, .Min32p, x, t3, VU_MAX, K)
+			native.vec_op(a, .Orf, x, t1)
 			return
 		}
 		native.vec_load(a, t2, VU_NORM, K)
 		native.vec_op(a, .Gt32, t2, x) // exponent zero
-		native.vec_load(a, t3, VU_MAX, K)
-		native.vec_op(a, .Min32p, x, t3)
-		native.vec_op(a, .And, t2, x)
-		native.vec_op(a, .Xor, x, t2)
-		native.vec_op(a, .Or, x, t1)
+		native.vec_op_field(a, .Min32p, x, t3, VU_MAX, K)
+		native.vec_op(a, .Andf, t2, x)
+		native.vec_op(a, .Xorf, x, t2)
+		native.vec_op(a, .Orf, x, t1)
 	}
 	// The rare path of a round_zero sum: clamp V0.
 	clamp_sum :: proc(a: ^native.Asm) {clamp(a, .V0, .V1, .V2, .V3)}

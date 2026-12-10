@@ -770,6 +770,9 @@ x64_vec_op :: proc(a: ^Asm, op: Vop, dst, src: Vreg) {
 		.Narrow   = 0x0f5a, // cvtpd2ps of each, then movlhps
 		.Fmul64   = 0x0f59, // mulpd
 		.Lt64f    = 0x0fc2, // cmppd 1
+		.Andf     = 0x0f54, // andps
+		.Orf      = 0x0f56, // orps
+		.Xorf     = 0x0f57, // xorps
 	}
 	ops := OPS
 	sse :: proc(a: ^Asm, op: u32, dst, src: Vreg, ps := false) {
@@ -896,7 +899,7 @@ x64_vec_op :: proc(a: ^Asm, op: Vop, dst, src: Vreg) {
 		return
 	}
 	if op == .Ftoi {emit8(a, 0xf3)}
-	sse(a, ops[op], dst, src, op == .Fadd || op == .Fsub || op == .Fmul || op == .Fdiv || op == .Itof || op == .Ftoi || op == .Min32p || op == .Widen_Lo)
+	sse(a, ops[op], dst, src, op == .Fadd || op == .Fsub || op == .Fmul || op == .Fdiv || op == .Itof || op == .Ftoi || op == .Min32p || op == .Widen_Lo || op == .Andf || op == .Orf || op == .Xorf)
 	if op == .Nor {
 		sse(a, 0x0f76, .V2, .V2) // pcmpeqd: all ones
 		sse(a, 0x0fef, dst, .V2) // pxor
@@ -1019,6 +1022,30 @@ x64_float_to_int :: proc(a: ^Asm, r: Reg) {
 	op_rr(a, false, 0x0f6e, u8(Vreg.V0), X64_REG[r]) // movd
 	emit8(a, 0xf3)
 	op_rr(a, false, 0x0f2c, X64_REG[r], u8(Vreg.V0)) // cvttss2si
+}
+
+// dst = dst op the field at off (vec_op_field): its kreg, or the field in
+// memory as x64_vec_ldst finds it; the ops have no 0x66 prefix.
+x64_vec_op_field :: proc(a: ^Asm, op: Vop, dst: Vreg, off: u32, base: string) {
+	OPS :: #partial [Vop]u32 {
+		.Andf   = 0x0f54, // andps
+		.Orf    = 0x0f56, // orps
+		.Xorf   = 0x0f57, // xorps
+		.Min32p = 0x0f5d, // minps
+	}
+	ops := OPS
+	for n in 0 ..< a.kregs {
+		if base != "" || a.kreg[n] != off {continue}
+		op_rr(a, false, ops[op], u8(dst), XMM_K + u8(n))
+		return
+	}
+	reg: u8 = RBX
+	if base != "" && base == a.pin {
+		reg = R15
+	} else if base != "" {
+		reg = x64_dx(a, base)
+	}
+	op_state(a, false, ops[op], u8(dst), off, reg)
 }
 
 x64_vec_copy :: proc(a: ^Asm, dst, src: Vreg) {

@@ -308,6 +308,9 @@ a64_vec_op :: proc(a: ^Asm, op: Vop, dst, src: Vreg) {
 		.Narrow   = 0x0e616800, // fcvtn .2s, .2d, then fcvtn2 .4s, .2d
 		.Fmul64   = 0x6e60dc00, // fmul .2d
 		.Lt64f    = 0x6ee0e400, // fcmgt .2d, of src and dst
+		.Andf     = 0x4e201c00, // and .16b
+		.Orf      = 0x4ea01c00, // orr .16b
+		.Xorf     = 0x6e201c00, // eor .16b
 	}
 	ops := OPS
 	if op == .Narrow {

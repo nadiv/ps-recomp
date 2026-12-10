@@ -222,9 +222,15 @@ exec_op :: proc(pc, w, op: u32) {
 // 1.0, and in f64 lanes the mask of the bits above the low 29, the
 // magnitude and the bits of 2^-126; then ITOF's lane range test in a
 // round_zero function: 2^24 + 2^31 to add, and 2^25 - 1 + 2^31 to compare
-// with as signed.
+// with as signed. 16-byte aligned: x86-64 native code takes a mask as the
+// memory operand of a legacy SSE op (native.vec_op_field), which faults on
+// an unaligned one.
 @(private = "file")
-vu_k: [5 + 16 + 15][4]u32
+Vu_K :: struct #align (16) {
+	k: [5 + 16 + 15][4]u32,
+}
+@(private = "file")
+vu_k: Vu_K
 
 // The runtime procedures and variables native code imports, by name; with
 // types, each procedure's type too, for the signatures wasm32 calls with.
@@ -235,23 +241,23 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 		if types != nil {types[name] = T}
 	}
 	m := make(map[string]u64, context.temp_allocator)
-	vu_k[0], vu_k[1], vu_k[2], vu_k[3] = 0x7f800000, 0x80000000, 0x7f7fffff, 0x7fffffff
+	vu_k.k[0], vu_k.k[1], vu_k.k[2], vu_k.k[3] = 0x7f800000, 0x80000000, 0x7f7fffff, 0x7fffffff
 	for d in u32(0) ..< 16 {
-		for k in u32(0) ..< 4 {vu_k[5 + d][k] = d & (8 >> k) != 0 ? max(u32) : 0}
+		for k in u32(0) ..< 4 {vu_k.k[5 + d][k] = d & (8 >> k) != 0 ? max(u32) : 0}
 	}
 	for x, n in ([6]f32{1.0 / 16, 1.0 / 4096, 1.0 / 32768, 16, 4096, 32768}) {
 		u := transmute(u32)x
-		vu_k[21 + n] = {u, u, u, u}
+		vu_k.k[21 + n] = {u, u, u, u}
 	}
-	vu_k[27] = {0x4effffff, 0x4effffff, 0x4effffff, 0x4effffff}
-	vu_k[28] = {0x00800000, 0x00800000, 0x00800000, 0x00800000}
-	vu_k[29] = {23, 23, 23, 23}
-	vu_k[30] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000}
-	vu_k[31] = {0xe0000000, 0xffffffff, 0xe0000000, 0xffffffff}
-	vu_k[32] = {0xffffffff, 0x7fffffff, 0xffffffff, 0x7fffffff}
-	vu_k[33] = {0, 0x38100000, 0, 0x38100000}
-	vu_k[34] = {0x81000000, 0x81000000, 0x81000000, 0x81000000}
-	vu_k[35] = {0x81ffffff, 0x81ffffff, 0x81ffffff, 0x81ffffff}
+	vu_k.k[27] = {0x4effffff, 0x4effffff, 0x4effffff, 0x4effffff}
+	vu_k.k[28] = {0x00800000, 0x00800000, 0x00800000, 0x00800000}
+	vu_k.k[29] = {23, 23, 23, 23}
+	vu_k.k[30] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000}
+	vu_k.k[31] = {0xe0000000, 0xffffffff, 0xe0000000, 0xffffffff}
+	vu_k.k[32] = {0xffffffff, 0x7fffffff, 0xffffffff, 0x7fffffff}
+	vu_k.k[33] = {0, 0x38100000, 0, 0x38100000}
+	vu_k.k[34] = {0x81000000, 0x81000000, 0x81000000, 0x81000000}
+	vu_k.k[35] = {0x81ffffff, 0x81ffffff, 0x81ffffff, 0x81ffffff}
 	m["mem.ram"] = p(mem.ram_base)
 	m["mem.code_pages"] = p(&mem.code_pages)
 	m["mem.spr"] = p(mem.spr)

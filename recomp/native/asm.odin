@@ -175,6 +175,11 @@ Vop :: enum u8 {
 	Narrow,
 	Fmul64, // f64 lanes, rounded to nearest
 	Lt64f, // all ones in each 64-bit lane where dst < src as f64
+	// the bits of And, Or and Xor; x64 takes the float forms (andps, orps,
+	// xorps), a byte shorter, for a value an f32 op made or takes
+	Andf,
+	Orf,
+	Xorf,
 }
 
 Label :: distinct i32
@@ -1261,6 +1266,27 @@ vec_op :: proc(a: ^Asm, op: Vop, dst, src: Vreg) {
 		a64_vec_op(a, op, dst, src)
 	case .Wasm32:
 		wasm_vec_op(a, op, dst, src)
+	}
+}
+
+// dst = dst op the 16-byte field at off, which vec_load would load; op is
+// Andf, Orf, Xorf or Min32p. x86-64 takes the field as the op's operand: its
+// kreg, or memory, which must be 16-byte aligned (a legacy SSE operand);
+// elsewhere the field is loaded into tmp first.
+vec_op_field :: proc(a: ^Asm, op: Vop, dst, tmp: Vreg, off: u32, base := "") {
+	assert(op == .Andf || op == .Orf || op == .Xorf || op == .Min32p, "native: vec_op_field op")
+	switch a.arch {
+	case .X64_SysV, .X64_Win:
+		base := base
+		if base == a.state {base = ""}
+		if base == "" {
+			vec_check(a, off)
+			cache_spill(a, off, 16, true)
+		}
+		x64_vec_op_field(a, op, dst, off, base)
+	case .Arm64, .Wasm32:
+		vec_load(a, tmp, off, base)
+		vec_op(a, op, dst, tmp)
 	}
 }
 

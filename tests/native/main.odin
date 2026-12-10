@@ -345,11 +345,11 @@ vec_ref :: proc(op: native.Vop, d, s: [4]u32) -> [4]u32 {
 	rh: [8]i16
 	r4: [4]u32
 	switch op {
-	case .Or:
+	case .Or, .Orf:
 		return d | s
 	case .Nor:
 		return ~(d | s)
-	case .And:
+	case .And, .Andf:
 		return d & s
 	case .Andn:
 		return s &~ d
@@ -378,7 +378,7 @@ vec_ref :: proc(op: native.Vop, d, s: [4]u32) -> [4]u32 {
 	case .Gt32:
 		for k in 0 ..< 4 {r4[k] = max(u32) if i32(d[k]) > i32(s[k]) else 0}
 		return r4
-	case .Xor:
+	case .Xor, .Xorf:
 		return d ~ s
 	case .Gt16:
 		for k in 0 ..< 8 {rh[k] = -1 if dh[k] > sh[k] else 0}
@@ -1103,6 +1103,12 @@ build_vec :: proc() {
 		if op == .Min32p {continue}
 		run(op, .V0, .V1, p, q)
 		run(op, .V1, .V0, p, q)
+	}
+	// vec_op_field: the field at q as the op's operand (x64: in memory).
+	for op in ([?]native.Vop{.Andf, .Orf, .Xorf}) {
+		native.vec_load(&a, .V0, p)
+		native.vec_op_field(&a, op, .V0, .V1, q)
+		native.vec_store(&a, add_vec({kind = .Vec, v = op}), .V0)
 	}
 	// Min32p, of the vectors min32p_in gives, src with itself too.
 	for n in u32(0) ..< 2 {
