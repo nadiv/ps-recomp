@@ -2140,6 +2140,13 @@ br_zero :: proc(a: ^Asm, r: Reg, l: Label, nonzero := false) {
 	}
 }
 
+// r += r (32 bits), then go to l when r is 0: one add and its flags, no
+// test. x86-64 only.
+br_double_zero :: proc(a: ^Asm, r: Reg, l: Label) {
+	assert(a.arch == .X64_SysV || a.arch == .X64_Win, "native: br_double_zero is x86-64")
+	x64_br_double_zero(a, r, l)
+}
+
 // Go to l when r c v.
 br_cmp_imm :: proc(a: ^Asm, c: Cond, r: Reg, v: u32, l: Label) {
 	switch a.arch {

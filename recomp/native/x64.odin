@@ -1203,6 +1203,11 @@ x64_br_zero :: proc(a: ^Asm, r: Reg, l: Label, nonzero: bool) {
 	jump(a, 0x5 if nonzero else 0x4, l)
 }
 
+x64_br_double_zero :: proc(a: ^Asm, r: Reg, l: Label) {
+	op_rr(a, false, 0x01, X64_REG[r], X64_REG[r]) // add r32, r32
+	jump(a, 0x4, l) // jz
+}
+
 x64_br_cmp_imm :: proc(a: ^Asm, c: Cond, r: Reg, v: u32, l: Label) {
 	op_imm(a, 7, X64_REG[r], v)
 	jump(a, int(CC[c]), l)

@@ -1350,10 +1350,24 @@ fpu_root :: proc(a: ^native.Asm) {
 
 // Go to l when the f32 bits in r have exponent 0 or 255 and are not +-0, as
 // cpu.fspecial; uses C.
+//
+// A wide Asm (x86-64 SysV) tests 2t, t the bits less the sign, in place of
+// t, with no mask: add C, C drops the sign and sets ZF when t is 0, as the
+// and's test did. With x = t - 0x00800000 (mod 2^32), 2t - 0x01000000 is
+// 2x (mod 2^32). For t >= 0x00800000, x is at most 0x7f7fffff, so 2x does
+// not wrap and x >= 0x7f000000 when 2x >= 0xfe000000. For t below it, x is
+// 0xff800000 or more and 2x (mod 2^32) 0xff000000 or more: both special.
 @(private = "file")
 br_fspecial :: proc(a: ^native.Asm, r: native.Reg, l: native.Label) {
 	ok := native.new_label(a)
 	native.mov(a, .C, r)
+	if a.wide {
+		native.br_double_zero(a, .C, ok)
+		native.alu_imm(a, .Sub, .C, 0x01000000)
+		native.br_cmp_imm(a, .Geu, .C, 0xfe000000, l)
+		native.bind(a, ok)
+		return
+	}
 	native.alu_imm(a, .And, .C, 0x7fffffff)
 	native.br_zero(a, .C, ok)
 	native.alu_imm(a, .Sub, .C, 0x00800000)
