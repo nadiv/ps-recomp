@@ -1210,7 +1210,8 @@ main :: proc() {
 	failed += check_branch(arch)
 	failed += check_slow_cache(arch)
 	failed += check_slow_cache(arch, full = true)
-	checks += 8 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
+	failed += check_fpu_rare(arch)
+	checks += 9 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
 		os.exit(1)
@@ -1435,6 +1436,85 @@ check_slow_cache :: proc(arch: native.Arch, full := false) -> (failed: int) {
 	if got != want {
 		failed += 1
 		fmt.eprintfln("FAIL slow cache: r3-r7 and the word %x, want %x", got, want)
+	}
+	return
+}
+
+// FPU ops whose operands take fpu_calc's special path, in a function that
+// caches r4-r7: on x86-64 SysV that path is a routine all sites share
+// (call_shared), one per op, whose host call keeps the cached registers on
+// the stack. The FPU results and r3-r7 must match the interpreter's.
+@(private = "file")
+check_fpu_rare :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200800)
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	addu :: proc(rd, rs, rt: u32) -> u32 {return rs << 21 | rt << 16 | rd << 11 | 0x21}
+	words: [dynamic]u32
+	defer delete(words)
+	for k in u32(1) ..= 3 {
+		for r in u32(4) ..< 8 {append(&words, addiu(r, r, 0x10 * k + r))}
+	}
+	append(&words, cop1(0x00, fd = 3)) // ADD.S f3 = f1 + f2, denormal f1: cpu.fpu_slow
+	append(&words, cop1(0x02, fd = 4)) // MUL.S f4
+	append(&words, cop1(0x03, fd = 5)) // DIV.S f5
+	append(&words, cop1(0x00, fd = 6)) // ADD.S again: the same routine
+	append(&words, cop1(0x01, fd = 7, fs = 8)) // SUB.S f7 = f8 - f2, an infinity: fpu_wide
+	append(&words, addu(3, 4, 5), addu(3, 3, 6), addu(3, 3, 7), JR_RA, 0)
+	data := make([]u8, 4 * len(words))
+	defer delete(data)
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + u32(len(data)))
+	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
+	fs := r5900.native_func(&a, f, {}, 1, &slow)
+	if arch == .X64_SysV && len(a.shared) != 4 {
+		failed += 1
+		fmt.eprintfln("FAIL fpu rare: %d shared routines, want 4 (add, mul, div, sub)", len(a.shared))
+	}
+	if a.wide && len(a.sets) < 2 {
+		failed += 1
+		fmt.eprintln("FAIL fpu rare: the function caches no register")
+	}
+	funcs := [1]native.Blob_Func{fs[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for x in ([?]u32{0x00400000, 0x80000001, 0x7f7fffff, 0x3f800000}) {
+		start := cpu.Cpu{next_event = max(u64)}
+		for r in 4 ..< 8 {start.r[r].d[0] = u64(r) << 12 | 0xabcd_0000_0000}
+		start.f[1].u, start.f[2].u, start.f[8].u = x, 0x3f800000, 0x7f800000
+		start.fcr31 = 0x01000001
+		got: [2]cpu.Cpu
+		for interp in 0 ..< 2 {
+			cpu.state = start
+			if interp == 0 {
+				run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+				run()
+			} else {
+				for w, n in words[:len(words) - 2] {ps2.exec_insn(r5900.decode(AT + 4 * u32(n), w))}
+			}
+			got[interp] = cpu.state
+		}
+		for r in 3 ..< 8 {
+			if got[0].r[r].d[0] != got[1].r[r].d[0] {
+				failed += 1
+				fmt.eprintfln("FAIL fpu rare f1 %08x: r%d native %x interp %x", x, r, got[0].r[r].d[0], got[1].r[r].d[0])
+			}
+		}
+		for n in 3 ..< 8 {
+			if got[0].f[n].u != got[1].f[n].u {
+				failed += 1
+				fmt.eprintfln("FAIL fpu rare f1 %08x: f%d native %08x interp %08x", x, n, got[0].f[n].u, got[1].f[n].u)
+			}
+		}
 	}
 	return
 }

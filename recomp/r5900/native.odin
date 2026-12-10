@@ -1361,7 +1361,8 @@ br_fspecial :: proc(a: ^native.Asm, r: native.Reg, l: native.Label) {
 // with a divisor of nonzero exponent: the host's result unless an operand
 // or the result is special, then cpu.fpu_slow's, which a Mul has inline
 // (fpu_mul_special) and an Add or Sub too when an operand or the result
-// has exponent 255 (fpu_wide). Uses B, C and LD.
+// has exponent 255 (fpu_wide). Uses B, C and LD. On x86-64 SysV that
+// special path is one routine per op that every site calls (call_shared).
 @(private = "file")
 fpu_calc :: proc(a: ^native.Asm, v: native.Vop, op: Fpu_Op) {
 	slow, done := native.new_label(a), native.new_label(a)
@@ -1373,10 +1374,39 @@ fpu_calc :: proc(a: ^native.Asm, v: native.Vop, op: Fpu_Op) {
 	native.mov(a, .A, .LD)
 	native.jmp(a, done)
 	native.bind(a, slow)
+	if a.arch == .X64_SysV {
+		body: proc(a: ^native.Asm, done: native.Label)
+		switch op {
+		case .Add: body = fpu_rare_add
+		case .Sub: body = fpu_rare_sub
+		case .Mul: body = fpu_rare_mul
+		case .Div: body = fpu_rare_div
+		case .Sqrt: panic("r5900: fpu_calc of a root")
+		}
+		native.call_shared(a, body, host = op != .Mul)
+	} else {
+		fpu_rare(a, op, done)
+	}
+	native.bind(a, done)
+}
+
+@(private = "file")
+fpu_rare_add :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Add, done)}
+@(private = "file")
+fpu_rare_sub :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Sub, done)}
+@(private = "file")
+fpu_rare_mul :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Mul, done)}
+@(private = "file")
+fpu_rare_div :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Div, done)}
+
+// fpu_calc's path for a special operand or result, from A, B and the
+// host's result in LD: A = cpu.fpu_slow's result, then on to done, or
+// falling through to it.
+@(private = "file")
+fpu_rare :: proc(a: ^native.Asm, op: Fpu_Op, done: native.Label) {
 	switch op {
 	case .Mul:
 		fpu_mul_special(a, done)
-		native.bind(a, done)
 		return
 	case .Add, .Sub:
 		wide, call := native.new_label(a), native.new_label(a)
@@ -1394,7 +1424,6 @@ fpu_calc :: proc(a: ^native.Asm, v: native.Vop, op: Fpu_Op) {
 	}
 	native.mov_imm(a, .C, u32(op))
 	native.call(a, "cpu.fpu_slow", .A, .B, .C)
-	native.bind(a, done)
 }
 
 // A = cpu.fpu_wide of A and B, B negated first for a Sub: the host sum of

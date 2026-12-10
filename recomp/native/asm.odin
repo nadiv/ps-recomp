@@ -228,6 +228,7 @@ Asm :: struct {
 	ram:       Ram,
 	cold:      [dynamic]Cold, // of the function being emitted
 	slow:      [dynamic]Slow,
+	shared:    [dynamic]Shared, // x86-64 SysV: call_shared's routines
 	// x86-64: the entries into the shared routines that pass a charge
 	// (Slow_Entry), one per routine and charge, and their labels by the
 	// routine's index in slow and the charge.
@@ -366,6 +367,21 @@ Sig :: struct {
 Cold :: struct {
 	far, done, slow: Label,
 	body:            proc(a: ^Asm), // set: emitted at far instead of a call of slow
+}
+
+// x86-64 SysV: a routine call_shared emits once per Asm for every call
+// of body under the same entry state, which finish places after the slow
+// routines. Only a host-calling one (host) keeps that state: the MXCSR
+// swap its host call makes (swap), the rbx bias and the kregs it reloads.
+@(private)
+Shared :: struct {
+	body:  proc(a: ^Asm, done: Label),
+	host:  bool,
+	swap:  bool,
+	bias:  u32,
+	kregs: int,
+	kreg:  [4]u32,
+	at:    Label,
 }
 
 // A shared routine that does a load (signed: sign-extended) or store of
@@ -1837,6 +1853,59 @@ out_of_line :: proc(a: ^Asm, body: proc(a: ^Asm)) -> (far, done: Label) {
 	return
 }
 
+// x86-64 SysV: a rare path shared by its sites: a call of the routine that
+// runs body, which ends at done (bound before its return), in place of
+// body inline. The call leaves MXCSR as it is, so body runs in the
+// rounding of the site. A host body (one that makes a host call, call)
+// runs with the cached registers saved on the stack instead of in the
+// state, as no Asm.cached set is in force there: its callee must read and
+// write no state field a function caches. The call loses rcx and rdx as a
+// host call does.
+call_shared :: proc(a: ^Asm, body: proc(a: ^Asm, done: Label), host: bool) {
+	assert(a.arch == .X64_SysV, "native: call_shared is x86-64 SysV's")
+	key := Shared{body = body, host = host}
+	if host {
+		key.swap, key.bias, key.kregs, key.kreg = a.round_zero && a.near == 0, a.rbx_bias, a.kregs, a.kreg
+	}
+	at, found := Label(0), false
+	for s in a.shared {
+		k := key
+		k.at = s.at
+		if s == k {
+			at, found = s.at, true
+			break
+		}
+	}
+	if !found {
+		at = new_label(a)
+		key.at = at
+		append(&a.shared, key)
+	}
+	emit8(a, 0xe8) // call rel32
+	append(&a.jumps, Fixup{at = len(a.code), target = int(at), kind = .Rel32})
+	emit32(a, 0)
+	if host {a.dx = 0}
+}
+
+// call_shared's routines. A host one saves the cached registers rsi, rdi,
+// r8 and r9 and rcx too, for the 16-byte alignment of its host call.
+@(private = "file")
+emit_shared :: proc(a: ^Asm) {
+	#assert(CACHE_MAX == 4) // x64.odin's X64_CACHE: rsi, rdi, r8, r9
+	cached, rz, near, bias, kregs, kreg := a.cached, a.round_zero, a.near, a.rbx_bias, a.kregs, a.kreg
+	for s in a.shared {
+		bind(a, s.at)
+		a.cached, a.round_zero, a.near, a.rbx_bias, a.kregs, a.kreg = nil, s.swap, 0, s.bias, s.kregs, s.kreg
+		if s.host {emit8(a, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x51)} // push rsi, rdi, r8, r9, rcx
+		done := new_label(a)
+		s.body(a, done)
+		bind(a, done)
+		if s.host {emit8(a, 0x59, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e)} // pop rcx, r9, r8, rdi, rsi
+		emit8(a, 0xc3) // ret
+	}
+	a.cached, a.round_zero, a.near, a.rbx_bias, a.kregs, a.kreg = cached, rz, near, bias, kregs, kreg
+}
+
 // A cold path is emitted at func_end, outside every near region, so it
 // runs in the rounding of the function, not of a region: none starts in one.
 @(private)
@@ -2141,6 +2210,7 @@ finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 			emit_slow_entries(a, i)
 		}
 	}
+	if len(a.shared) > 0 {emit_shared(a)}
 	if len(a.sets) > 0 {x64_cache_stubs(a)}
 	if a.arch != .Arm64 {x64_relax(a)}
 	for len(a.code) % 16 != 0 {
