@@ -100,6 +100,9 @@ main :: proc() {
 	case "r3000":
 		r3000.generate(o)
 	case "r5900":
+		// A game repository's blob keeps the TRACE check: its build has
+		// no key to tell a traced blob from an untraced one.
+		r5900.trace_entries = true
 		r5900.generate(o)
 	case:
 		mips.fail("%s: unknown backend %s", o.path, b)

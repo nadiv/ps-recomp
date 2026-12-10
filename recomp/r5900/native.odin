@@ -190,8 +190,15 @@ spin :: proc(a: ^native.Asm, pc: u32) {
 	native.bind(a, skip)
 }
 
+// Whether native code checks kernel.trace_on at each function entry: set
+// by the caller when TRACE names EE functions (play's ee_trace), so a blob
+// for an untraced run carries no check, and the blob's key says which
+// (play's ee_key).
+trace_entries: bool
+
 @(private = "file")
 trace :: proc(a: ^native.Asm, entry: u32) {
+	if !trace_entries {return}
 	skip := native.new_label(a)
 	native.br_byte_clear(a, "kernel.trace_on", "", skip)
 	call_imm(a, "kernel.trace_call", entry)
