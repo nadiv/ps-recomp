@@ -11,6 +11,10 @@ map_code :: proc(code: []u8, slots: []u64 = nil, slots_at := 0) -> rawptr {
 	n := uint(code_size(len(code)))
 	page, err := linux.mmap(0, n, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
 	ensure(err == .NONE, "code memory")
+	// Huge pages for code a run jumps all over (a game's blob is tens of
+	// MB), also when the process keeps them to memory that asks (play's
+	// thp_advised_only). A kernel without THP refuses it; pages stay small.
+	_ = linux.madvise(page, n, .HUGEPAGE)
 	copy(([^]u8)(page)[:len(code)], code)
 	code_slots(([^]u8)(page)[:len(code)], slots, slots_at)
 	ensure(linux.mprotect(page, n, {.READ, .EXEC}) == .NONE, "code memory")
