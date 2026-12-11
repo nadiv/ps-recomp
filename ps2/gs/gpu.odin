@@ -140,7 +140,8 @@ direct_mut: int
 // hoists. 4: an op waits for no op that wrote a page it reads (hw_op_waits).
 @(private)
 snap_mut: int = #config(SNAP_MUT, 0)
-// The mutant of prim_write's skip to run: 1 skips with pw_live ended.
+// The mutant of prim_write's skip to run: 1 skips with pw_live ended, 2
+// takes the frame block past pw_px's right edge as marked.
 @(private)
 pw_mut: int = #config(PW_MUT, 0)
 @(private)
@@ -367,20 +368,25 @@ hw: struct {
 	// page of its span has been written since it was decoded.
 	seq:                 u64,
 	page_seq:            [PAGES]u64,
-	// prim_write's last marks, while pw_live: the buffers, word bits and
-	// box_visit path (pw_key) and the box in blocks of the frame and depth
-	// buffer (pw_lo, pw_hi) it last visited. A primitive of the same key
-	// whose blocks lie inside those marks no page, block or word bit that
-	// visit did not, so it skips the visit: its pages keep that visit's seq
-	// L where they would take a later one. Every page_seq comparison is
-	// against a seq taken before L (a dec_map entry, a CLUT load, an
-	// upload), and a page at L or later compares the same with one: so
-	// pw_live ends wherever a seq is taken, page_seq read (pages_seq), a page
-	// marked otherwise (pages_write) or a mark cleared (hw_split, hw_barrier,
-	// hw_snap).
+	// prim_write's last marks, while pw_live: the buffers and word bits
+	// (pw_key, write_key), whether it wrote depth (pw_zw) and took
+	// box_visit's full-width path (pw_full), and the pixels whose blocks
+	// lie inside the blocks of the box it last visited, in the frame and,
+	// with depth, the depth buffer (pw_px: x0, y0, x1, y1). A primitive of
+	// the same key whose box lies inside pw_px marks no page, block or word
+	// bit that visit did not, so it skips the visit: its pages keep that
+	// visit's seq L where they would take a later one. Every page_seq
+	// comparison is against a seq taken before L (a dec_map entry, a CLUT
+	// load, an upload), and a page at L or later compares the same with
+	// one: so pw_live ends wherever a seq is taken, page_seq read
+	// (pages_seq), a page marked otherwise (pages_write) or a mark cleared
+	// (hw_split, hw_barrier, hw_snap). pw_ctx is the ctx_key pw_key was last
+	// found at: one context gives one key, so at pw_ctx it holds unbuilt.
 	pw_live:             bool,
-	pw_key:              [7]u32,
-	pw_lo, pw_hi:        [4]u32,
+	pw_zw, pw_full:      bool,
+	pw_key:              [6]u32,
+	pw_ctx:              [2]u64,
+	pw_px:               [4]u32,
 	// Decoded textures, allocated upward from DEC_FIRST in dec and all
 	// dropped when it fills. Writes to them are ordered by the same barriers
 	// as local memory, so an entry is rewritten in place.
@@ -1605,22 +1611,34 @@ prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
 	if !ok {return}
 	zw := hw.z_pages[1] != 0
 	full := b[2] >= c.fbw * 64
-	key := [7]u32{c.fpsm, c.fbp, c.fbw, frame_wbits(c.fpsm, c.fbmsk), zw ? c.zpsm : ~u32(0), zw ? c.zbp : 0, u32(full)}
-	// The box in blocks of the frame and of the depth buffer: box_visit
-	// marks whole blocks, so only these bound what it marks.
-	f, z := page_geo[c.fpsm & 63], page_geo[c.zpsm & 63]
-	blo := [4]u32{b[0] >> f.cws, b[1] >> f.chs, b[0] >> z.cws, b[1] >> z.chs}
-	bhi := [4]u32{b[2] >> f.cws, b[3] >> f.chs, b[2] >> z.cws, b[3] >> z.chs}
-	if (hw.pw_live || pw_mut == 1) && key == hw.pw_key && box_inside(blo, bhi, hw.pw_lo, hw.pw_hi) {return}
-	hw.pw_live, hw.pw_key, hw.pw_lo, hw.pw_hi = true, key, blo, bhi
+	px := hw.pw_px
+	if (hw.pw_live || pw_mut == 1) && b[0] >= px[0] && b[1] >= px[1] && b[2] <= px[2] && b[3] <= px[3] && zw == hw.pw_zw && full == hw.pw_full {
+		if ctx_key == hw.pw_ctx {return}
+		if write_key(c, zw) == hw.pw_key {
+			hw.pw_ctx = ctx_key
+			return
+		}
+	}
+	// box_visit marks whole blocks: the pixels of the box's blocks, in the
+	// frame and with depth in the depth buffer, bound what it marks.
+	f := page_geo[c.fpsm & 63]
+	px = {b[0] >> f.cws << f.cws, b[1] >> f.chs << f.chs, ((b[2] >> f.cws + 1) << f.cws) - 1, ((b[3] >> f.chs + 1) << f.chs) - 1}
+	if pw_mut == 2 {px[2] += 1 << f.cws}
+	if zw {
+		z := page_geo[c.zpsm & 63]
+		px[0], px[1] = max(px[0], b[0] >> z.cws << z.cws), max(px[1], b[1] >> z.chs << z.chs)
+		px[2], px[3] = min(px[2], ((b[2] >> z.cws + 1) << z.cws) - 1), min(px[3], ((b[3] >> z.chs + 1) << z.chs) - 1)
+	}
+	hw.pw_live, hw.pw_zw, hw.pw_full, hw.pw_key, hw.pw_ctx, hw.pw_px = true, zw, full, write_key(c, zw), ctx_key, px
 	box_visit(c.fpsm, c.fbp, c.fbw, b[0], b[1], b[2], b[3], frame_wbits(c.fpsm, c.fbmsk))
 	if zw {box_visit(c.zpsm, c.zbp, c.fbw, b[0], b[1], b[2], b[3], depth_wbits(c.zpsm))}
 }
 
-// Whether the box lo..hi lies inside the box llo..lhi, lane by lane.
+// The buffers and word bits prim_write marks under context c, zw when it
+// writes depth.
 @(private)
-box_inside :: #force_inline proc "contextless" (lo, hi, llo, lhi: [4]u32) -> bool {
-	return lo[0] >= llo[0] && lo[1] >= llo[1] && lo[2] >= llo[2] && lo[3] >= llo[3] && hi[0] <= lhi[0] && hi[1] <= lhi[1] && hi[2] <= lhi[2] && hi[3] <= lhi[3]
+write_key :: #force_inline proc(c: ^Ctx, zw: bool) -> [6]u32 {
+	return {c.fpsm, c.fbp, c.fbw, frame_wbits(c.fpsm, c.fbmsk), zw ? c.zpsm : ~u32(0), zw ? c.zbp : 0}
 }
 
 // The box lo - 1 to hi + far, out to whole pixels, inside the scissor, as
@@ -1687,11 +1705,30 @@ pages_seq :: proc(span: [2]u32) -> (seq: u64) {
 	return
 }
 
+// The pages of span (a run of span[1] from span[0], wrapping past the last
+// page) a word of a Page_Set at a time: word w of the set, mask m. Pass the
+// returned state back until n is 0.
+@(private)
+Span_Walk :: struct {
+	p, n: u32,
+}
+
+@(private)
+span_next :: #force_inline proc "contextless" (s: ^Span_Walk) -> (w: u32, m: u64) {
+	o := s.p % 64
+	k := min(s.n, 64 - o)
+	m = (k == 64 ? ~u64(0) : u64(1) << k - 1) << o
+	w = s.p / 64
+	s.p, s.n = (s.p + k) % PAGES, s.n - k
+	return
+}
+
 @(private)
 pages_mark :: proc(set: ^Page_Set, span: [2]u32) {
-	for i in 0 ..< span[1] {
-		p := (span[0] + i) % PAGES
-		set[p / 64] |= 1 << (p % 64)
+	s := Span_Walk{span[0] % PAGES, span[1]}
+	for s.n > 0 {
+		w, m := span_next(&s)
+		set[w] |= m
 	}
 }
 
@@ -1704,9 +1741,12 @@ pages_mark_owner :: proc(span: [2]u32, key: u32) {
 // A page of span is dirty from a buffer laid out other than key.
 @(private)
 pages_alias :: proc(span: [2]u32, key: u32) -> bool {
-	for i in 0 ..< span[1] {
-		p := (span[0] + i) % PAGES
-		if hw.dirty[p / 64] & (1 << (p % 64)) != 0 && hw.owner[p] != key {return true}
+	s := Span_Walk{span[0] % PAGES, span[1]}
+	for s.n > 0 {
+		w, m := span_next(&s)
+		for d := hw.dirty[w] & m; d != 0; d &= d - 1 {
+			if hw.owner[w * 64 + u32(intrinsics.count_trailing_zeros(d))] != key {return true}
+		}
 	}
 	return false
 }
@@ -1721,9 +1761,10 @@ layout_key :: proc(psm, bp, bw: u32) -> u32 {
 
 @(private)
 pages_hit :: proc(set: ^Page_Set, span: [2]u32) -> bool {
-	for i in 0 ..< span[1] {
-		p := (span[0] + i) % PAGES
-		if set[p / 64] & (1 << (p % 64)) != 0 {return true}
+	s := Span_Walk{span[0] % PAGES, span[1]}
+	for s.n > 0 {
+		w, m := span_next(&s)
+		if set[w] & m != 0 {return true}
 	}
 	return false
 }

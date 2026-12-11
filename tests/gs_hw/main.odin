@@ -56,6 +56,8 @@
 // blocks apart from those it writes on the same page (read in place, no
 // copy), blocks it writes (copied), and blocks apart that a later sprite of
 // the pass writes (read in place, and the pass split before that sprite).
+// One draws sprites inside one page, then one a block past them onto the
+// next page, and samples that page (copied again each pass).
 // One draws triangle strips on the frame, each pixel sampling its own
 // position, which the GPU GS reads in place with no copy; it is drawn
 // again through the copies and every layer compared (own_vs_snap); two
@@ -170,6 +172,7 @@ CASES := [?]Case {
 	{"box blocks split", box_blocks_split},
 	{"box blocks held", box_blocks_held},
 	{"box blocks again", box_blocks_again},
+	{"box page edge", box_page_edge},
 	{"snap hoist blocks", snap_hoist_blocks},
 	{"snap hoist upload", snap_hoist_upload},
 	{"lazy op", lazy_op},
@@ -848,6 +851,31 @@ box_blocks_again_pass :: proc(p: u64) {
 	box_blocks_pass(p)
 	blocks_read(p, 8, 0, 0)
 	blocks_cover(p)
+}
+
+// Box page edge, every read through hw.snap: per pass sprites inside page 0
+// (pixels 0..61 x 0..15, then 8..39 x 4..11 inside the first's blocks), a
+// sprite over pixels 56..65 x 0..7, whose last two columns lie on page 1,
+// then a read of texels 56..71 x 0..7. prim_write skips a primitive inside
+// the blocks it last marked: the third reaches a block past them and must
+// mark page 1, or the read's copy keeps page 1 from before the pass.
+@(private = "file")
+box_page_edge :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_page_edge_pass(p)}
+}
+
+@(private = "file")
+box_page_edge_pass :: proc(p: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	for s in ([3][5]u64{{0, 0, 62, 16, 7}, {8, 4, 40, 12, 8}, {56, 0, 66, 8, 9}}) {
+		gs.gs_write(0x01, box_rgba(p, s[4]))
+		gs.gs_write(0x05, s[0] << 4 | (s[1] << 4) << 16 | p << 32)
+		gs.gs_write(0x05, s[2] << 4 | (s[3] << 4) << 16 | p << 32)
+	}
+	blocks_read(p, 56, 0, 64)
 }
 
 // The snap hoist cases (gs/gpu.odin hw_snap), every read through hw.snap
