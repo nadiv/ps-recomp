@@ -37,6 +37,7 @@ import "core:slice"
 import "core:strings"
 import "ps:core"
 import "ps:ps2"
+import "ps:tests/capture"
 import cpu "ps:ps2/cpu"
 import kernel "ps:ps2/kernel"
 import "ps:ps2/mem"
@@ -206,7 +207,7 @@ write :: proc(dir, name: string, b: []u8) {
 
 have_tools :: proc(tools: []string) -> bool {
 	for tool in tools {
-		state, _, _, err := os.process_exec({command = {tool, "--version"}}, context.temp_allocator)
+		state, _, _, err := capture.exec({command = {tool, "--version"}}, context.temp_allocator)
 		if err != nil || !state.exited || state.exit_code != 0 {
 			fmt.printfln("ps2_mod_elf: skip build: no %s", tool)
 			return false
@@ -240,7 +241,7 @@ api_and_build :: proc(elf: []u8, update: bool) {
 	if !have_tools({"clang", "ld.lld", "llvm-nm", "llvm-objdump", "sh"}) {return}
 	src, _ := os.read_entire_file(DIR + "/mods/abi/mod.c", context.temp_allocator)
 	write(join({tmp, "abi"}), "mod.c", src)
-	state, _, errs, perr := os.process_exec({command = {"sh", "mods/build.sh", DIR + "/api", join({tmp, "abi"})}}, context.temp_allocator)
+	state, _, errs, perr := capture.exec({command = {"sh", "mods/build.sh", DIR + "/api", join({tmp, "abi"})}}, context.temp_allocator)
 	if perr != nil || !state.exited || state.exit_code != 0 {
 		check(false, fmt.tprintf("build: %v exit %d: %s", perr, state.exit_code, string(errs)))
 		return
@@ -262,7 +263,7 @@ api_and_build :: proc(elf: []u8, update: bool) {
 
 // clang's major version, from `clang --version` ("... clang version 23.1.4 ...").
 clang_major :: proc() -> string {
-	_, out, _, _ := os.process_exec({command = {"clang", "--version"}}, context.temp_allocator)
+	_, out, _, _ := capture.exec({command = {"clang", "--version"}}, context.temp_allocator)
 	s := string(out)
 	k := strings.index(s, "clang version ")
 	if k < 0 {return "?"}
@@ -278,8 +279,8 @@ fn_add8 :: proc() {
 	add8_calls += 1
 	r := &cpu.state.r
 	sum: u32
-	for k in 4 ..= 11 {sum += r[k].w[0]}
-	r[V0].d[0] = u64(i64(i32(sum)))
+	for k in 4 ..= 11 {sum += cpu.reg(r, k).w[0]}
+	cpu.reg(r, V0).d[0] = u64(i64(i32(sum)))
 }
 
 native: bool
@@ -332,14 +333,14 @@ hooks_keep_cop0 :: proc() {
 	ran := 0
 	for h in hooks {
 		if h.kind == .Replace {continue}
-		cop0, sp, next := cpu.state.cop0, cpu.state.r[29], cpu.next_event
-		cpu.state.r[29].q = u128(mem.mod_sp)
-		cpu.next_event = max(u64)
+		cop0, sp, next := cpu.state.cop0, cpu.reg(&cpu.state.r, 29)^, cpu.state.next_event
+		cpu.reg(&cpu.state.r, 29).q = u128(mem.mod_sp)
+		cpu.state.next_event = max(u64)
 		cpu.mod_depth += 1
 		cpu.call(h.fn)
 		cpu.mod_depth -= 1
 		check(cpu.state.cop0 == cop0, fmt.tprintf("the hook at %08x changed cop0", h.fn))
-		cpu.state.r[29], cpu.next_event = sp, next
+		cpu.reg(&cpu.state.r, 29)^, cpu.state.next_event = sp, next
 		ran += 1
 	}
 	check(ran == 3, fmt.tprintf("%d before and after hooks run on their own", ran))

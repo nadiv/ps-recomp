@@ -12,7 +12,12 @@
 // its frame and then writes over the texture with another draw in the same
 // pass; two draw over a texture and then sample it with another state, one
 // read from local memory and one decoded (earlier draw below is the same
-// for a texture on its frame, read from a copy). The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
+// for a texture on its frame, read from a copy). Two upload between the
+// draws of one pass, which the GPU GS runs ahead of the pass's queued draws
+// when none of them touches its pages: over a texture a queued draw
+// samples (it must wait), beside a queued draw then over its frame (the
+// first goes ahead, the second must wait), and over a depth buffer a queued
+// draw tests and does not write (it must wait). The clut cases repeat a CLUT load, CSM1 and CT16 CSM2, with
 // nothing, an upload, a draw, a depth-only draw,
 // or a partial load of another key between (the GPU GS skips a repeat
 // whose source pages nobody wrote), and draw with no load after a save
@@ -22,7 +27,16 @@
 // ring overflow, hits over each other replayed in order, a hit whose source
 // is written before a draw reading past it, a hit wrapping past entry 511,
 // 17 hits in a row (one more than a dispatch replays), and a TEX0_2 hit
-// before a context 1 draw. One case checks that a state's own frame and
+// before a context 1 draw. The clut pass cases keep loads in one render
+// pass, which the GPU GS runs ahead of the pass's draws: loads of new keys
+// each drawn, loads with no draw between that build on each other (CSM2,
+// PSMT4 at 16..31 and 32..47), a load whose source a draw of the pass wrote,
+// and loads queued and hits pending at a snapshot save, a state file save
+// and a frame's end. The clut run cases keep loads in one run, whose tables
+// the GPU GS resolves on the host: a hit on a copy made in the run, loads
+// over one another across entry 511, CSM2 loads among CSM1 ones, a hit on a
+// copy made before the run, and a run of more copies than it resolves (the
+// serial walk). One case checks that a state's own frame and
 // depth writes outdate its texture lookup only when they meet the
 // texture's pages. Five check which pages the GPU GS copies for a texture
 // sharing pages with the frame: one draws a sprite then samples what it
@@ -33,6 +47,45 @@
 // (copied once, never again), and two read level 1 of a mipmapped texture,
 // on the frame (copied) and on pages apart from it with level 0 beyond the
 // frame (no copy: the frame lies between the levels, on no page of either).
+// Three more read the top byte of a buffer drawn since its last copy, as
+// PSMT4HL or PSMT4HH: of a PSMZ24 depth buffer and of a frame under an
+// FBMSK of the top byte (no copy: the draws keep the bits read), and of a
+// PSMCT32 frame (copied). One reads the frame's pages as a PSMT8 copy
+// filtered bilinear, through a CLUT at CSA 1 (four taps, four CLUT reads),
+// compared at scale 1 only. Three more sample frame blocks with a sprite:
+// blocks apart from those it writes on the same page (read in place, no
+// copy), blocks it writes (copied), and blocks apart that a later sprite of
+// the pass writes (read in place, and the pass split before that sprite).
+// One draws sprites inside one page, then one a block past them onto the
+// next page, and samples that page (copied again each pass).
+// One draws triangle strips on the frame, each pixel sampling its own
+// position, which the GPU GS reads in place with no copy; it is drawn
+// again through the copies and every layer compared (own_vs_snap); two
+// more read the frame's alpha bits as PSMT4HH and PSMT8H CLUT indices.
+// Four more draw that frame in region clamp or repeat: read in place when
+// the clamp region holds every vertex's texel, from the copies when the
+// clamp moves one, Q differs between vertices or the region repeats.
+// Six more bound own_pixel by the pixels a primitive covers, not its
+// vertices: sprites whose last corner lies past the region but whose last
+// pixel does not (in place) or does (copied), strips cut by a scissor to the
+// region (in place), strips reaching past the texture (copied), strips
+// the scissor leaves empty (in place: they draw nothing), and sprites
+// whose left and top edges lie half a pixel into the region's first pixel
+// (copied: at scale > 1 a sample point there lies in pixel 0).
+// Five draw depth-tested sprites, which the GPU GS tests before the
+// interlock too (ZPRE) only while no depth word can have gone down since
+// the last barrier: ALWAYS sprites lowering the depth between GEQUAL ones,
+// a frame drawn over the depth pages between them, PSMZ24 and PSMZ16 on the
+// same pages, PSMZ32 raising words whose low 24 bits a PSMZ24 test reads,
+// and GEQUAL and GREATER sprites alone (tested before the interlock), each
+// with the count of primitives drawn so checked. One stacks 64 alpha-blended
+// sprites in one pass, each blending onto the one before: a frame read inside
+// the interlock that skips the coherent load keeps a stale colour. Another
+// stacks them on a PSMCT16 frame, each a pixel right of the one before, so
+// the two pixels sharing a word differ at each sprite's left edge: a
+// pixel's store must leave its neighbour's half as it stands. One draws a
+// PSMZ16 frame over its own PSMZ16 depth buffer, depth written: the frame
+// store lands on the bits the depth store just set.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -43,6 +96,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "ps:ps2/gs"
+import "ps:tests/capture"
 import mem "ps:ps2/mem"
 
 @(private = "file")
@@ -80,6 +134,7 @@ Case :: struct {
 CASES := [?]Case {
 	{"ct32", ct32},
 	{"t8 clut", t8_clut},
+	{"t8 bilinear csa", t8_bilinear_csa},
 	{"region repeat", region_repeat},
 	{"z as texture", z_texture},
 	{"top pages", top_pages},
@@ -90,11 +145,62 @@ CASES := [?]Case {
 	{"read then write", read_then_write},
 	{"raw local", raw_local},
 	{"raw decoded", raw_decoded},
+	{"upload read", upload_read},
+	{"upload apart", upload_apart},
+	{"upload z read", upload_z_read},
+	{"zpre always", zpre_always},
+	{"zpre frame", zpre_frame},
+	{"zpre z16", zpre_z16},
+	{"zpre z32", zpre_z32},
+	{"zpre rising", zpre_rising},
 	{"earlier draw", earlier_draw},
 	{"earlier draw repeat", earlier_repeat},
 	{"untouched", untouched},
 	{"mip on frame", mip_frame},
 	{"mip apart", mip_apart},
+	{"mask z24", mask_z24},
+	{"mask ct32", mask_ct32},
+	{"mask fbmsk", mask_fbmsk},
+	{"box far", box_far},
+	{"box far lod 0", box_far_lod0},
+	{"box far lod 1", box_far_lod1},
+	{"box region repeat lod 1", box_region_rep_lod1},
+	{"box blocks", box_blocks},
+	{"box blocks near", box_blocks_near},
+	{"box blocks page", box_blocks_page},
+	{"box blocks self", box_blocks_self},
+	{"box blocks split", box_blocks_split},
+	{"box blocks held", box_blocks_held},
+	{"box blocks again", box_blocks_again},
+	{"box page edge", box_page_edge},
+	{"snap hoist blocks", snap_hoist_blocks},
+	{"snap hoist upload", snap_hoist_upload},
+	{"lazy op", lazy_op},
+	{"box bilinear", box_bilinear},
+	{"box repeat", box_repeat},
+	{"box region", box_region},
+	{"box region repeat", box_region_rep},
+	{"box region fix", box_region_fix},
+	{"box region low", box_region_low},
+	{"blend stack", blend_stack},
+	{"blend stack 16", blend_stack16},
+	{"zfb same bits", zfb_same_bits},
+	{"own pixel", own_pixel},
+	{"own pixel t4hh", own_t4hh},
+	{"own pixel t8h", own_t8h},
+	{"own pixel region", own_region},
+	{"own pixel region out", own_region_out},
+	{"own pixel region repeat", own_region_rep},
+	{"own pixel sprite edge", own_sprite_edge},
+	// not own_sprite_over: its pixel 199 reads texel 198, which the same
+	// sprite wrote first in the software GS's order but not in its copy
+	// (own_copied checks it)
+	{"own pixel scissor", own_scissor},
+	{"own pixel texture out", own_tex_out},
+	{"own pixel cut", own_cut},
+	{"own pixel sprite half", own_sprite_half},
+	// not own_region_q: drawn from copies it ends one word apart from the
+	// software GS, at a2d6aba too (perspective Q, own_copied checks it)
 	{"clut repeat", clut_repeat},
 	{"clut drawn", clut_drawn},
 	{"clut in frame", clut_in_frame},
@@ -113,6 +219,20 @@ CASES := [?]Case {
 	{"clut hit wrap", clut_hit_wrap},
 	{"clut hit full", clut_hit_full},
 	{"clut hit ctx2", clut_hit_ctx2},
+	{"clut same tex0", clut_same_tex0},
+	{"clut same tex0 ref", clut_same_tex0_ref},
+	{"clut pass", clut_pass},
+	{"clut chain", clut_chain},
+	{"clut pass drawn", clut_pass_drawn},
+	{"clut pass snap", clut_pass_snap},
+	{"clut pass state", clut_pass_state},
+	{"clut pass frame", clut_pass_frame},
+	{"clut run pend", clut_run_pend},
+	{"clut run overlap", clut_run_overlap},
+	{"clut run csm2", clut_run_csm2},
+	{"clut run prior", clut_run_prior},
+	{"clut run cap", clut_run_cap},
+	{"clut run list", clut_run_list},
 }
 
 // Local memory after each case of each software round.
@@ -182,6 +302,8 @@ ZMSK :: 1 << 32
 PSMCT16 :: 0x02
 @(private = "file")
 PSMT8 :: 0x13
+@(private = "file")
+PSMZ32 :: 0x30
 @(private = "file")
 PSMT4 :: 0x14
 
@@ -256,6 +378,20 @@ t8_clut :: proc() {
 	PSMT8 :: 0x13
 	setup(4 << 16, 0x100 | ZMSK, 0, 0, 8 << 14 | PSMT8 << 20 | 9 << 26 | 9 << 30 | 1 << 34 | 1 << 35 | CBP << 37 | 1 << 61)
 	sprites(8, 16 << 4 + 8, 32)
+}
+
+// t8_clut filtered: bilinear magnify, CSA 1 (the CLUT from entry 16), each
+// pixel a quarter texel off its texel's centre on both axes, so every sample
+// blends four texels of the frame copy through four CLUT reads.
+@(private = "file")
+t8_bilinear_csa :: proc() {
+	CBP :: 9600 // page 300
+	picture(0, 4, W, 256)
+	picture(CBP, 1, 16, 32)
+	PSMT8 :: 0x13
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, 8 << 14 | PSMT8 << 20 | 9 << 26 | 9 << 30 | 1 << 34 | 1 << 35 | CBP << 37 | 1 << 56 | 1 << 61)
+	gs.gs_write(0x14, 1 << 5) // TEX1_1: MMAG bilinear
+	sprites(12, 16 << 4 + 12, 32)
 }
 
 // The frame as a 64 x 64 texture in region repeat, MINU = MINV = 255 the
@@ -350,9 +486,18 @@ untouched_setup :: proc() {
 // Pass p: an untextured sprite over frame rows 0..31 in a colour of its
 // pass, then texture rows 0..31 copied to frame rows 64..95, two states.
 @(private = "file")
-copy_rows :: proc(p: u64) {
+copy_rows :: proc(p: u64) {rows_pass(p, 0x80000000 | p * 0x050709)}
+
+// As copy_rows, the sprite's alpha 1 + p mod 15 in both nibbles (never the
+// low nibble 0 of copy_rows' 0x80), so a read of the top byte sees each
+// pass's sprite, not an older case's.
+@(private = "file")
+alpha_rows :: proc(p: u64) {rows_pass(p, (p % 15 + 1) * 0x11 << 24 | p * 0x050709)}
+
+@(private = "file")
+rows_pass :: proc(p, rgba: u64) {
 	gs.gs_write(0x00, 6) // PRIM: SPRITE
-	gs.gs_write(0x01, 0x80000000 | p * 0x050709)
+	gs.gs_write(0x01, rgba)
 	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
 	gs.gs_write(0x05, W << 4 | (32 << 4) << 16 | p << 32) // XYZ2 (W, 32)
 	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
@@ -361,6 +506,65 @@ copy_rows :: proc(p: u64) {
 	gs.gs_write(0x05, (64 << 4) << 16 | p << 32) // XYZ2 (0, 64)
 	gs.gs_write(0x03, W << 4 + 8 | (32 << 4 + 8) << 16)
 	gs.gs_write(0x05, W << 4 | (96 << 4) << 16 | p << 32) // XYZ2 (W, 96)
+}
+
+// BLEND_SPRITES alpha-blended sprites over the same pixels in one pass, each
+// blending onto what the one before wrote. Fragments of one pixel in
+// successive sprites may run on different compute units: a frame read
+// inside the interlock that hits a line one unit cached before another
+// unit's write keeps an older colour.
+@(private = "file")
+BLEND_SPRITES :: 64
+
+@(private = "file")
+blend_stack :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, 0)
+	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
+	for p in 1 ..= u64(BLEND_SPRITES) {
+		gs.gs_write(0x00, 6 | 1 << 6) // PRIM: SPRITE, ABE
+		gs.gs_write(0x01, 0x40 << 24 | p * 0x050709 & 0xffffff)
+		gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
+	}
+	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
+}
+
+// blend_stack on a PSMCT16 frame, each sprite starting a pixel right of the
+// one before. Two neighbouring pixels share a word, and the sprites that
+// cover the two differ at each sprite's left edge: a pixel's store must keep
+// its neighbour's half as the earlier sprite left it, and change its own
+// half by what it blends onto.
+@(private = "file")
+blend_stack16 :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16 | PSMCT16 << 24, 0x100 | ZMSK, 0, 0, 0)
+	gs.gs_write(0x42, 1 << 2 | 1 << 6) // ALPHA_1: (Cs - Cd) * As + Cd
+	for p in 1 ..= u64(BLEND_SPRITES) {
+		gs.gs_write(0x00, 6 | 1 << 6) // PRIM: SPRITE, ABE
+		gs.gs_write(0x01, 0x40 << 24 | p * 0x050709 & 0xffffff)
+		gs.gs_write(0x05, (p << 4) | p << 32) // XYZ2 (p, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
+	}
+	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
+}
+
+// A PSMZ16 frame on the PSMZ16 depth buffer's pages, depth written: each
+// pixel's depth and frame bits are the same half word, the depth stored
+// first, so the frame's store must set its bits over the depth just
+// written, not flip them from the frame bits read before it. Overlapping
+// sprites, each at its own depth and colour.
+@(private = "file")
+zfb_same_bits :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 404)
+	setup(4 << 16 | 0x32 << 24, 2 << 24, ZTE_ALWAYS, 0, 0) // FRAME_1 PSMZ16, ZBUF_1 PSMZ16, both page 0
+	for k in u64(0) ..< 8 {
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80 << 24 | (k + 1) * 0x0a1b2c & 0xffffff)
+		z := 0x1357 + k * 0x2468
+		gs.gs_write(0x05, (8 * k) << 4 | ((4 * k) << 4) << 16 | z << 32) // XYZ2 (8k, 4k)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | z << 32) // XYZ2 (W, H)
+	}
 }
 
 // Each pass's copy must see the colour the sprite before it just wrote:
@@ -431,6 +635,479 @@ mip_frame :: proc() {
 mip_apart :: proc() {
 	mip_setup(64 * 32)
 	for p in 1 ..= u64(PASSES) {mip_pass(p)}
+}
+
+// The mask cases: pictures under the frame (page 0) and the depth buffer
+// (page MASK_ZBP), a CLUT of 16 colours at page 300, and rows 0..31 of the
+// frame or depth buffer as a PSMT4HL or PSMT4HH texture (CLD 1, MODULATE),
+// read by alpha_rows.
+@(private = "file")
+MASK_ZBP :: 64
+
+@(private = "file")
+mask_setup :: proc(frame, zbuf, tbp, psm: u64) {
+	CBP :: 9600 // page 300
+	ZTE_ALWAYS :: 1 << 16 | 1 << 17
+	picture(0, 4, W, 256)
+	picture(MASK_ZBP * 32, 4, W, 256, 0, 3)
+	picture(CBP, 1, 16, 16, 0, 7)
+	setup(frame, zbuf, ZTE_ALWAYS, 2 | 2 << 2 | 255 << 14 | 31 << 34, tex0(tbp, 4, 8, 5) &~ (1 << 35) | psm << 20 | CBP << 37 | 1 << 61)
+}
+
+// A PSMZ24 depth buffer, its top byte read as PSMT4HL: the depth writes
+// leave the bits read alone.
+@(private = "file")
+mask_z24_setup :: proc() {mask_setup(4 << 16, MASK_ZBP | 1 << 24, MASK_ZBP * 32, PSMT4HL)}
+
+// The PSMCT32 frame's top byte read as PSMT4HL: the frame writes change
+// the bits read.
+@(private = "file")
+mask_ct32_setup :: proc() {mask_setup(4 << 16, 0x100 | ZMSK, 0, PSMT4HL)}
+
+// The frame's top byte, which FBMSK keeps, read as PSMT4HH.
+@(private = "file")
+mask_fbmsk_setup :: proc() {mask_setup(4 << 16 | 0xff000000 << 32, 0x100 | ZMSK, 0, PSMT4HH)}
+
+@(private = "file")
+mask_z24 :: proc() {
+	mask_z24_setup()
+	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
+}
+
+@(private = "file")
+mask_ct32 :: proc() {
+	mask_ct32_setup()
+	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
+}
+
+@(private = "file")
+mask_fbmsk :: proc() {
+	mask_fbmsk_setup()
+	for p in 1 ..= u64(PASSES) {alpha_rows(p)}
+}
+
+// The box cases: the frame (TBW 4) as a 256 x 256 texture, sprites that
+// sample a small window of it, untextured sprites writing its pages
+// between. The GPU GS copies only the pages a primitive's UV box reaches,
+// one texel wider each way, under the texture's wrap: each case fails when
+// one of those is left out.
+
+// An untextured sprite over frame rows y..y + h - 1, the full width.
+@(private = "file")
+fill_rows :: proc(y, h, rgba, z: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, rgba)
+	gs.gs_write(0x05, (y << 4) << 16 | z << 32)
+	gs.gs_write(0x05, W << 4 | ((y + h) << 4) << 16 | z << 32)
+}
+
+// A textured sprite over frame rows y..y + h - 1, the full width, UV
+// (u0, v0) to (u1, v1) in 1/16 texels.
+@(private = "file")
+tex_rows :: proc(y, h, u0, v0, u1, v1, z: u64) {
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, u0 | v0 << 16)
+	gs.gs_write(0x05, (y << 4) << 16 | z << 32)
+	gs.gs_write(0x03, u1 | v1 << 16)
+	gs.gs_write(0x05, W << 4 | ((y + h) << 4) << 16 | z << 32)
+}
+
+// A colour of pass p, salt s.
+@(private = "file")
+box_rgba :: proc(p, s: u64) -> u64 {return 0x80000000 | (p * 0x050709 + s * 0x302010) & 0xffffff}
+
+// Clamp. Texture rows 0..31 to frame rows 64..95, then rows 128..159 to
+// rows 192..223, both written just before: the first copy leaves rows
+// 128..159 stale, and the second must copy them.
+@(private = "file")
+box_far :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
+}
+
+// Box far under nearest mipmap nearest, MXL 1, level 1 on the frame: with
+// K 0 and UV (no Q) every pixel samples level 0, so the copies are box
+// far's, the UV box's pages alone.
+@(private = "file")
+box_far_lod0 :: proc() {
+	box_far_lod0_setup()
+	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
+}
+
+@(private = "file")
+box_far_lod0_setup :: proc() {
+	box_far_setup()
+	gs.gs_write(0x34, 4 << 14) // MIPTBP1_1: level 1 at page 0
+	gs.gs_write(0x14, 1 << 2 | 2 << 6) // TEX1_1: MXL 1, nearest mipmap nearest, K 0
+}
+
+// Box far under LCM with K 1.0: every pixel samples level 1, at page 0, so
+// the sprites read texels 0..W/2 x 0..16 and 64..80 there, not the UV box.
+@(private = "file")
+box_far_lod1 :: proc() {
+	box_far_lod1_setup()
+	for p in 1 ..= u64(PASSES) {box_far_pass(p)}
+}
+
+@(private = "file")
+box_far_lod1_setup :: proc() {
+	box_far_setup()
+	gs.gs_write(0x34, 4 << 14) // MIPTBP1_1: level 1 at page 0
+	gs.gs_write(0x14, 1 | 1 << 2 | 2 << 6 | 16 << 32) // TEX1_1: LCM, MXL 1, nearest mipmap nearest, K 1.0
+}
+
+// Clamp. A sprite over frame pixels 0..15 x 0..7, then texels 40..55 x
+// 16..23 of the same page to frame rows 64..71: with a pixel's and a
+// texel's margin the 8 x 8 blocks read miss those written, so after the
+// first pass no page is copied. Near reads texels 8..23 x 0..7, blocks the
+// sprite writes: page 0 every pass.
+@(private = "file")
+box_blocks :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_pass(p)}
+}
+
+@(private = "file")
+box_blocks_near :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_near_pass(p)}
+}
+
+@(private = "file")
+box_blocks_pass :: proc(p: u64) {blocks_pass(p, 40, 16)}
+
+@(private = "file")
+box_blocks_near_pass :: proc(p: u64) {blocks_pass(p, 8, 0)}
+
+// Box blocks with the texels drawn to frame pixels 0..15 x 0..7: blocks
+// apart on the page they read. Self reads texels 8..23 x 0..7 there,
+// blocks the primitive writes (each pixel the texel 8 right, which the
+// software GS draws after it). Split draws a sprite over texels 40..55 x
+// 16..23 after the read, in the same pass.
+@(private = "file")
+box_blocks_page :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_page_pass(p)}
+}
+
+@(private = "file")
+box_blocks_self :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_self_pass(p)}
+}
+
+@(private = "file")
+box_blocks_split :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_split_pass(p)}
+}
+
+@(private = "file")
+box_blocks_held :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_held_pass(p)}
+}
+
+@(private = "file")
+box_blocks_page_pass :: proc(p: u64) {blocks_pass(p, 40, 16, 0)}
+
+@(private = "file")
+box_blocks_self_pass :: proc(p: u64) {blocks_pass(p, 8, 0, 0)}
+
+@(private = "file")
+box_blocks_split_pass :: proc(p: u64) {
+	blocks_pass(p, 40, 16, 0)
+	blocks_cover(p)
+}
+
+// The sprite over texels 40..55 x 16..23 in a colour of pass p.
+@(private = "file")
+blocks_cover :: proc(p: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, box_rgba(p, 6))
+	gs.gs_write(0x05, 40 << 4 | (16 << 4) << 16 | p << 32) // XYZ2 (40, 16)
+	gs.gs_write(0x05, 56 << 4 | (24 << 4) << 16 | p << 32) // XYZ2 (56, 24)
+}
+
+@(private = "file")
+box_blocks_again :: proc() {
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_blocks_again_pass(p)}
+}
+
+@(private = "file")
+box_blocks_held_pass :: proc(p: u64) {
+	box_blocks_self_pass(p)
+	blocks_read(p, 40, 16, 64)
+}
+
+// Box blocks, box blocks self's read, then the sprite over the blocks box
+// blocks reads, which keeps them written for the next pass's read: self's
+// copy takes the page box blocks read in place, so that read takes hw.snap
+// in later passes, and copies the page there in place of self.
+@(private = "file")
+box_blocks_again_pass :: proc(p: u64) {
+	box_blocks_pass(p)
+	blocks_read(p, 8, 0, 0)
+	blocks_cover(p)
+}
+
+// Box page edge, every read through hw.snap: per pass sprites inside page 0
+// (pixels 0..61 x 0..15, then 8..39 x 4..11 inside the first's blocks), a
+// sprite over pixels 56..65 x 0..7, whose last two columns lie on page 1,
+// then a read of texels 56..71 x 0..7. prim_write skips a primitive inside
+// the blocks it last marked: the third reaches a block past them and must
+// mark page 1, or the read's copy keeps page 1 from before the pass.
+@(private = "file")
+box_page_edge :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {box_page_edge_pass(p)}
+}
+
+@(private = "file")
+box_page_edge_pass :: proc(p: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	for s in ([3][5]u64{{0, 0, 62, 16, 7}, {8, 4, 40, 12, 8}, {56, 0, 66, 8, 9}}) {
+		gs.gs_write(0x01, box_rgba(p, s[4]))
+		gs.gs_write(0x05, s[0] << 4 | (s[1] << 4) << 16 | p << 32)
+		gs.gs_write(0x05, s[2] << 4 | (s[3] << 4) << 16 | p << 32)
+	}
+	blocks_read(p, 56, 0, 64)
+}
+
+// The snap hoist cases (gs/gpu.odin hw_snap), every read through hw.snap
+// (no read in place). Snap hoist blocks: per pass a new picture on pages
+// 0..3, so every block of page 0 is written before the pass, then box
+// blocks' pass, whose read of blocks apart from the sprite's takes a copy
+// ahead of the pass (the picture), then a read of the sprite's blocks,
+// which the copy holds from before the sprite: they must be copied again.
+@(private = "file")
+snap_hoist_blocks :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {snap_hoist_blocks_pass(p)}
+}
+
+@(private = "file")
+snap_hoist_blocks_pass :: proc(p: u64) {
+	picture(0, 4, W, 32, salt = u32(p))
+	box_blocks_pass(p)
+	blocks_read(p, 0, 0, 80)
+}
+
+// Snap hoist upload: per pass a new picture on pages 24..31 (rows
+// 192..255, half under the scissor: an upload behind a barrier, the pass
+// closed), a read of page 28 (below the scissor: no draw writes it)
+// through hw.snap (a copy ahead of the pass), another picture on page 28
+// (an upload ahead of the pass, after the copy has read the page), and the
+// same read again: the
+// first must see the first picture and the second the second, so the
+// second's copy must not go ahead of the first's read.
+@(private = "file")
+snap_hoist_upload :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {snap_hoist_upload_pass(p)}
+}
+
+@(private = "file")
+snap_hoist_upload_pass :: proc(p: u64) {
+	picture(24 * 32, 4, W, 64, salt = u32(p))
+	blocks_read(p, 8, 232, 64)
+	picture(28 * 32, 4, 64, 32, salt = u32(p) + 100)
+	blocks_read(p, 8, 232, 80)
+}
+
+// Lazy op: per pass a local copy of rows 160..191 (pages 20..23) to rows
+// 224..255 (pages 28..31), a new picture on rows 128..159 (pages 16..19),
+// a copy of those rows to rows 96..127 (pages 12..15), and a read of row
+// 96 on. The upload meets neither op before it and shares their barrier
+// (gs/gpu.odin hw_op_waits); the second copy reads what the upload wrote
+// and must wait for it, as the read's copy to hw.snap must for the second
+// copy.
+@(private = "file")
+lazy_op :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	box_far_setup()
+	for p in 1 ..= u64(PASSES) {lazy_op_pass(p)}
+}
+
+@(private = "file")
+lazy_op_pass :: proc(p: u64) {
+	local_copy(160, 224, W, 32)
+	picture(16 * 32, 4, W, 32, salt = u32(p))
+	local_copy(128, 96, W, 32)
+	blocks_read(p, 8, 96, 0)
+}
+
+// A local copy of w x h PSMCT32 pixels, row sy to row dy, both in the
+// buffer at block 0, width 256.
+@(private = "file")
+local_copy :: proc(sy, dy, w, h: u64) {
+	gs.gs_write(0x50, 4 << 16 | 4 << 48) // BITBLTBUF
+	gs.gs_write(0x51, sy << 16 | dy << 48) // TRXPOS
+	gs.gs_write(0x52, w | h << 32) // TRXREG
+	gs.gs_write(0x53, 2) // TRXDIR: local to local
+}
+
+// Pass p: the sprite over pixels 0..15 x 0..7 in a colour of its pass,
+// then texels u..u + 15 x v..v + 7 to frame pixels 0..15 x y..y + 7.
+@(private = "file")
+blocks_pass :: proc(p, u, v: u64, y: u64 = 64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, box_rgba(p, 5))
+	gs.gs_write(0x05, p << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x05, 16 << 4 | (8 << 4) << 16 | p << 32) // XYZ2 (16, 8)
+	blocks_read(p, u, v, y)
+}
+
+// Texels u..u + 15 x v..v + 7 to frame pixels 0..15 x y..y + 7.
+@(private = "file")
+blocks_read :: proc(p, u, v, y: u64) {
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, u << 4 + 8 | (v << 4 + 8) << 16) // UV
+	gs.gs_write(0x05, (y << 4) << 16 | p << 32) // XYZ2 (0, y)
+	gs.gs_write(0x03, (u + 16) << 4 + 8 | ((v + 8) << 4 + 8) << 16)
+	gs.gs_write(0x05, 16 << 4 | ((y + 8) << 4) << 16 | p << 32) // XYZ2 (16, y + 8)
+}
+
+@(private = "file")
+box_far_setup :: proc() {
+	gs.probe_hw_direct_forget() // pages an earlier case sent to hw.snap
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 1 << 2, tex0(0, 4, 8, 8))
+}
+
+@(private = "file")
+box_far_pass :: proc(p: u64) {
+	fill_rows(0, 32, box_rgba(p, 1), p)
+	fill_rows(128, 32, box_rgba(p, 2), p)
+	tex_rows(64, 32, 8, 8, W << 4 + 8, 32 << 4 + 8, p)
+	tex_rows(192, 32, 8, 128 << 4 + 8, W << 4 + 8, 160 << 4 + 8, p)
+}
+
+// Clamp, bilinear. Texture rows 0..63 filled with one colour, then texel
+// rows 16 to 31.94 stretched over 64 frame rows: at scale 1 the last row
+// samples v 31.69, whose second tap reads row 32, the next page, past the
+// vertices' box. Every tap is the fill's colour, so any filter weights give
+// it exactly.
+@(private = "file")
+box_bilinear :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 1 << 2, tex0(0, 4, 8, 8))
+	gs.gs_write(0x14, 1 << 5 | 1 << 6) // TEX1_1: MMAG and MMIN linear
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 64, box_rgba(p, 3), p)
+		tex_rows(128, 64, 0, 16 << 4, W << 4, 32 << 4 - 1, p)
+	}
+}
+
+// Repeat. Texture rows 240.5..272.5, wrapping to rows 0..16, which the
+// fill writes just before.
+@(private = "file")
+box_repeat :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8))
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 32, box_rgba(p, 4), p)
+		tex_rows(64, 32, 8, 240 << 4 + 8, W << 4 + 8, 272 << 4 + 8, p)
+	}
+}
+
+// Region clamp to rows 0..31. Texture rows 100.5..132.5, all clamped to row
+// 31, which the fill writes just before: no texel of the vertices' box.
+@(private = "file")
+box_region :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 31 << 34, tex0(0, 4, 8, 8))
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 32, box_rgba(p, 5), p)
+		tex_rows(128, 32, 8, 100 << 4 + 8, W << 4 + 8, 132 << 4 + 8, p)
+	}
+}
+
+// Region repeat, u mask 63 and v mask 31, fix 0: texture u 64.5..320.5 and v
+// 100.5..132.5 reach texels 0..63 by 0..31, page 0 alone, of the rows 0..63
+// the fill writes just before. Then fix u 64 and v 32: the same box reaches
+// page 5 (texels 64..127 by 32..63), which the first sprite left stale.
+@(private = "file")
+box_region_rep :: proc() {
+	box_region_rep_setup()
+	for p in 1 ..= u64(PASSES) {box_region_rep_pass(p)}
+}
+
+@(private = "file")
+box_region_rep_setup :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 3 | 3 << 2 | 63 << 4 | 31 << 24, tex0(0, 4, 8, 8))
+}
+
+@(private = "file")
+box_region_rep_pass :: proc(p: u64) {
+	gs.gs_write(0x08, 3 | 3 << 2 | 63 << 4 | 31 << 24) // CLAMP_1: fix 0
+	fill_rows(0, 64, box_rgba(p, 6), p)
+	tex_rows(128, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
+	gs.gs_write(0x08, 3 | 3 << 2 | 63 << 4 | 64 << 14 | 31 << 24 | 32 << 34) // CLAMP_1: fix u 64, v 32
+	tex_rows(192, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
+}
+
+// Region repeat at level 1 (LCM, K 1.0, level 1 at page 0): the GS masks
+// a level's texel coordinates with MSK and FIX unshifted, unlike region
+// clamp's MIN and MAX (sample_level in prim.frag). V 100.5..132.5 is 50..66
+// at level 1, masked by 31: rows 0..31 of page 0, of which the fill writes
+// rows 24..31 just before (blocks 16..31 with its pixel's margin). A mask
+// shifted to 15 would read rows 0..15 alone, blocks the fill misses.
+@(private = "file")
+box_region_rep_lod1 :: proc() {
+	box_region_rep_lod1_setup()
+	for p in 1 ..= u64(PASSES) {box_region_rep_lod1_pass(p)}
+}
+
+@(private = "file")
+box_region_rep_lod1_setup :: proc() {
+	box_region_rep_setup()
+	gs.gs_write(0x34, 4 << 14) // MIPTBP1_1: level 1 at page 0
+	gs.gs_write(0x14, 1 | 1 << 2 | 2 << 6 | 16 << 32) // TEX1_1: LCM, MXL 1, nearest mipmap nearest, K 1.0
+}
+
+@(private = "file")
+box_region_rep_lod1_pass :: proc(p: u64) {
+	fill_rows(24, 8, box_rgba(p, 8), p)
+	tex_rows(128, 32, 64 << 4 + 8, 100 << 4 + 8, (W + 64) << 4 + 8, 132 << 4 + 8, p)
+}
+
+// Region repeat on v, mask 63 and fix 128: v 100.5..132.5 reaches rows
+// 128..191, two rows of pages, of which v's own bits (133 & 63 = 5) name
+// only the first. The fill writes both just before.
+@(private = "file")
+box_region_fix :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 3 << 2 | 63 << 24 | 128 << 34, tex0(0, 4, 8, 8))
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(128, 64, box_rgba(p, 7), p)
+		tex_rows(16, 32, 8, 100 << 4 + 8, W << 4 + 8, 132 << 4 + 8, p)
+	}
+}
+
+// Region repeat on v, mask 63, bilinear: v 0..8 over 64 rows, so the top
+// row's first tap reads row -1, row 63, the next row of pages. Rows 0..63
+// are one colour, written just before.
+@(private = "file")
+box_region_low :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 1 | 3 << 2 | 63 << 24, tex0(0, 4, 8, 8))
+	gs.gs_write(0x14, 1 << 5 | 1 << 6) // TEX1_1: MMAG and MMIN linear
+	for p in 1 ..= u64(PASSES) {
+		fill_rows(0, 64, box_rgba(p, 8), p)
+		tex_rows(128, 64, 0, 0, W << 4, 8 << 4, p)
+	}
 }
 
 @(private = "file")
@@ -507,6 +1184,205 @@ raw_local :: proc() {
 	}
 }
 
+// UPLOAD_PASSES passes, each two frames of its own (28 pages each, from
+// page 64): upload_read, upload_apart and upload_z_read.
+@(private = "file")
+UPLOAD_PASSES :: 7
+
+// Per pass a sprite samples the picture at pages 0..31 (region clamp, read
+// from local memory) into one frame, the picture is uploaded again (another
+// salt), and a second sprite samples it into the other frame: the first
+// must see the old picture and the second the new. The GPU GS runs an
+// upload no queued draw touches ahead of the open pass's draws: this one
+// meets the first sprite's texture pages, so it must wait for the sprite.
+@(private = "file")
+upload_read :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(UPLOAD_PASSES) {
+		f := 64 + 56 * p
+		setup(f | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		upload_sample()
+		picture(0, 4, W, 256, salt = u32(p) + 1)
+		gs.gs_write(0x4c, f + 28 | 4 << 16) // FRAME_1
+		upload_sample()
+	}
+}
+
+// Per pass an untextured sprite into one frame, then two uploads: the
+// picture at pages 0..31 again (no queued draw touches it: the GPU GS runs
+// it ahead of the sprite) and 64 rows over the sprite's frame (which the
+// sprite wrote: it must land after it), then a second sprite samples the
+// picture into the other frame and must see the new one.
+@(private = "file")
+upload_apart :: proc() {
+	picture(0, 4, W, 256)
+	for p in 0 ..< u64(UPLOAD_PASSES) {
+		f := 64 + 56 * p
+		setup(f | 4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 255 << 14 | 255 << 34, tex0(0, 4, 8, 8))
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, 0x80000000 | 0x302010 + p * 0x030507)
+		gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+		picture(0, 4, W, 256, salt = u32(p) + 1)
+		picture(f * 32, 4, W, 64, salt = u32(p) + 100)
+		gs.gs_write(0x4c, f + 28 | 4 << 16) // FRAME_1
+		upload_sample()
+	}
+}
+
+// Per pass a depth buffer at pages 0..31 (PSMZ32) is uploaded, an
+// untextured sprite tests against it (ZTST GEQUAL, ZMSK: no depth write)
+// into one frame, the depth buffer is uploaded again (another salt), and a
+// second sprite tests against it into the other frame: the first must test
+// the old depths and the second the new. The upload meets no page a queued
+// draw writes or samples, only the depth pages the first sprite reads.
+@(private = "file")
+upload_z_read :: proc() {
+	ZTE_GEQUAL :: 1 << 16 | 2 << 17
+	for p in 0 ..< u64(UPLOAD_PASSES) {
+		f := 64 + 56 * p
+		picture(0, 4, W, H, PSMZ32, salt = u32(p) + 200)
+		setup(f | 4 << 16, ZMSK, ZTE_GEQUAL, 0, 0)
+		for k in u64(0) ..< 2 {
+			gs.gs_write(0x00, 6) // PRIM: SPRITE
+			gs.gs_write(0x01, 0x80000000 | 0x103020 + (2 * p + k) * 0x050307)
+			gs.gs_write(0x05, 0x80000000 << 32) // XYZ2 (0, 0), z 2^31
+			gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 0x80000000 << 32) // XYZ2 (W, H)
+			if k == 0 {
+				picture(0, 4, W, H, PSMZ32, salt = u32(p) + 300)
+				gs.gs_write(0x4c, f + 28 | 4 << 16) // FRAME_1
+			}
+		}
+	}
+}
+
+// The zpre cases: a frame at page 64 and a depth buffer at page 0, each
+// ZPRE_PAIRS times two sprites over all of it, in one pass but where a
+// split is named. Each pair's depths lie below the pair before's, so a
+// test that read a word as it stood before an earlier sprite wrote it
+// would fail where the GS passes.
+@(private = "file")
+ZPRE_PAIRS :: 64
+
+@(private = "file")
+ZTE_ALWAYS :: 1 << 16 | 1 << 17
+
+@(private = "file")
+ZTE_GEQ :: 1 << 16 | 2 << 17
+
+@(private = "file")
+ZTE_GREATER :: 1 << 16 | 3 << 17
+
+// An untextured sprite over the frame, (0, 0) to (W, H), at depth z.
+@(private = "file")
+zsprite :: proc(z, rgba: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	gs.gs_write(0x01, rgba)
+	gs.gs_write(0x05, z << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x05, W << 4 | (H << 4) << 16 | z << 32) // XYZ2 (W, H)
+}
+
+// Per pair an ALWAYS sprite lowers every depth, then a GEQUAL sprite just
+// above it must pass everywhere: no primitive tests before the interlock.
+@(private = "file")
+zpre_always :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 400)
+	setup(64 | 4 << 16, 0, ZTE_ALWAYS, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x47, ZTE_ALWAYS) // TEST_1
+		zsprite(0x10000 - k * 0x100, 0x80102030 + k)
+		gs.gs_write(0x47, ZTE_GEQ)
+		zsprite(0x10000 - k * 0x100 + 8, 0x80302010 + k)
+	}
+}
+
+// Per pair a sprite drawn as a PSMCT32 frame over the depth pages lowers
+// every depth, then a GEQUAL sprite above it must pass everywhere. The
+// frame's layout differs from the depth's, so each change splits the pass
+// and the GEQUAL sprites test before the interlock.
+@(private = "file")
+zpre_frame :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 401)
+	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x4c, 0 | 4 << 16) // FRAME_1: the depth pages
+		gs.gs_write(0x4e, ZMSK) // ZBUF_1
+		gs.gs_write(0x47, ZTE_ALWAYS)
+		zsprite(0, 0x100 + k)
+		gs.gs_write(0x4c, 64 | 4 << 16)
+		gs.gs_write(0x4e, 0)
+		gs.gs_write(0x47, ZTE_GEQ)
+		zsprite(0x10000 - k * 0x100, 0x80302010 + k)
+	}
+}
+
+// Per pair a PSMZ24 GEQUAL sprite, then a PSMZ16 one on the same pages,
+// reading halves of words the first wrote: the layouts differ, so each
+// change splits the pass and both test before the interlock.
+@(private = "file")
+zpre_z16 :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 402)
+	setup(64 | 4 << 16, 1 << 24, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x4e, 1 << 24) // ZBUF_1: PSMZ24
+		zsprite(0x800000 - k * 0x1000, 0x80102030 + k)
+		gs.gs_write(0x4e, 2 << 24) // PSMZ16
+		zsprite(0x8000 - k * 0x100, 0x80302010 + k)
+	}
+}
+
+// Per pair a PSMZ32 GEQUAL sprite raises every word's top byte and lowers
+// its low 24 bits, then a PSMZ24 GEQUAL sprite above those bits must pass
+// everywhere. PSMZ24 shares PSMZ32's layout, so nothing splits the pass:
+// only the PSMZ32 sprites test before the interlock.
+@(private = "file")
+zpre_z32 :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 403)
+	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x4e, 0) // ZBUF_1: PSMZ32
+		zsprite((0xc0 + k) << 24 | 0x10, 0x80102030 + k)
+		gs.gs_write(0x4e, 1 << 24) // PSMZ24
+		zsprite(0x800000 - k * 0x100, 0x80302010 + k)
+	}
+}
+
+// GEQUAL and GREATER sprites in turn, each pair's depths above the last,
+// some failing against the uploaded depths: every one tests before the
+// interlock.
+@(private = "file")
+zpre_rising :: proc() {
+	picture(0, 4, W, H, PSMZ32, salt = 404)
+	setup(64 | 4 << 16, 0, ZTE_GEQ, 0, 0)
+	for k in u64(0) ..< ZPRE_PAIRS {
+		gs.gs_write(0x47, ZTE_GEQ) // TEST_1
+		zsprite(k << 26, 0x80102030 + k)
+		gs.gs_write(0x47, ZTE_GREATER)
+		zsprite(k << 26 | 0x2000000, 0x80302010 + k)
+	}
+}
+
+// A zpre case draws want primitives with ZPRE.
+@(private = "file")
+zpre_count :: proc(scale: u32, name: string, draw: proc(), want: u64) {
+	n0 := gs.probe_hw_zpre()
+	draw()
+	if n := gs.probe_hw_zpre() - n0; n != want {
+		fail("FAIL gs_hw scale %d, %s: %d primitives tested before the interlock, want %d", scale, name, n, want)
+	}
+}
+
+// A sprite over the frame, (0, 0) to (W, H), sampling texels (0, 0) to (W, H).
+@(private = "file")
+upload_sample :: proc() {
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	gs.gs_write(0x03, 8 | 8 << 16) // UV
+	gs.gs_write(0x05, 1 << 32) // XYZ2 (0, 0)
+	gs.gs_write(0x03, W << 4 + 8 | (H << 4 + 8) << 16)
+	gs.gs_write(0x05, W << 4 | (H << 4) << 16 | 1 << 32) // XYZ2 (W, H)
+}
+
 // As raw_local, on a decoded CT32 texture (128 x 64 at page 200, repeat):
 // the sprite outdates the decoded copy, which must be decoded again before
 // the sample.
@@ -530,6 +1406,261 @@ raw_decoded :: proc() {
 	}
 }
 
+// own_pixel's square, OWN_N pixels a side from (0, 0), in tiles OWN_T a side.
+@(private = "file")
+OWN_N :: 200
+@(private = "file")
+OWN_T :: 40
+
+// The frame as its own texture (TBW 4, 256 x 256), each pixel sampling its
+// own position: OWN_PASSES passes over a square of triangle strips, one
+// strip a tile, STQ with Q 1, MODULATE in a colour of the pass, so each
+// pass reads what the one before wrote. A vertex's texel is its pixel plus
+// 0.50 or 0.57 each way, the two alternating from vertex to vertex (as
+// R&C2's heat haze draws it): the GPU GS reads such a texel in place, in
+// the pixel's interlock (gs/gpu.odin own_pixel), not from a copy.
+@(private = "file")
+OWN_PASSES :: 4
+// The square's primitives: OWN_PASSES passes of 2 triangles a tile.
+OWN_PRIMS :: OWN_PASSES * (OWN_N / OWN_T) * (OWN_N / OWN_T) * 2
+
+@(private = "file")
+own_pixel :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35)) // MODULATE
+	own_square()
+}
+
+// own_pixel with the frame read as PSMT4HH (bits 28-31 of each pixel) or
+// PSMT8H (bits 24-31), an index into a CLUT of PSMCT32 entries loaded from
+// page 300: the GPU GS reads the pixel in place and looks it up.
+@(private = "file")
+own_t4hh :: proc() {own_alpha(PSMT4HH)}
+
+@(private = "file")
+own_t8h :: proc() {own_alpha(PSMT8H)}
+
+@(private = "file")
+own_alpha :: proc(psm: u64) {
+	CBP :: 9600 // page 300
+	picture(0, 4, W, 256)
+	picture(CBP, 1, 16, 16, 0, 7)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35) | psm << 20 | CBP << 37 | 1 << 61) // MODULATE, CLD 1
+	own_square()
+}
+
+@(private = "file")
+PSMT8H :: 0x1b
+@(private = "file")
+PSMT4HH :: 0x2c
+@(private = "file")
+PSMT4HL :: 0x24
+
+// own_pixel in region clamp, the region 0..200 each way: the square's right
+// and bottom vertices (texel 200.5 or 200.57) still lie inside it (below
+// maxu + 1), so the clamp moves no sample and the GPU GS reads in place.
+@(private = "file")
+own_region :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 200 << 14 | 200 << 34, tex0(0, 4, 8, 8) &~ (1 << 35)) // MODULATE
+	own_square()
+}
+
+// own_pixel in region clamp from 1 (MINU = MINV = 1): pixel column and row
+// 0 sample texel 0, which the clamp moves to texel 1, so the GPU GS must
+// read from a copy.
+@(private = "file")
+own_region_out :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 1 << 4 | 255 << 14 | 1 << 24 | 255 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square()
+}
+
+// own_pixel in region repeat, texel u & 127 (MINU 127, MAXU 0) each way:
+// the right and bottom of the square sample texels 128 to the left or
+// above, so the GPU GS must read from a copy (own_pixel refuses region
+// repeat outright).
+@(private = "file")
+own_region_rep :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 3 | 3 << 2 | 127 << 4 | 127 << 24, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square()
+}
+
+// own_region with Q 1.25 at every other vertex (S and T scaled by it, so each
+// vertex's texel stays its pixel's): the texels between the vertices are not
+// affine in the pixel, so the GPU GS must read from a copy.
+@(private = "file")
+own_region_q :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 200 << 14 | 200 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(1.25)
+}
+
+// own_pixel as sprites, one a tile, in region clamp to 0..199 each way: the
+// right and bottom tiles' second corner lies on pixel 200 (texel 200.5 or
+// 200.57, past maxu + 1), but a sprite covers its pixels up to the one
+// before that corner, 199 at most, all inside the region, so the GPU GS
+// reads in place.
+@(private = "file")
+own_sprite_edge :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 199 << 14 | 199 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(sprite = true)
+}
+
+// own_sprite_edge in region 0..198: the right and bottom tiles cover pixel
+// 199, which the clamp moves to texel 198, so the GPU GS must read them
+// from a copy.
+@(private = "file")
+own_sprite_over :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 198 << 14 | 198 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(sprite = true)
+}
+
+// own_pixel in region clamp 0..179 under a scissor of 0..179 (as Jak's
+// intro draws fans reaching past the texture): the right and bottom tiles'
+// vertices lie past the region, but the scissor cuts every pixel they
+// cover to it, so the GPU GS reads in place.
+@(private = "file")
+own_scissor :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 179 << 14 | 179 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	gs.gs_write(0x40, 179 << 16 | 179 << 48) // SCISSOR_1
+	own_square()
+}
+
+// own_pixel on a texture of 128 x 128 (repeat): the tiles reaching pixel
+// 128 or past (16 of 25) sample texels the wrap moves, so the GPU GS must
+// read them from a copy.
+@(private = "file")
+own_tex_out :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 7, 7) &~ (1 << 35))
+	own_square(tdim = 128)
+}
+
+// own_sprite_edge in region 1..199 with the left and top edges at pixel 0.5:
+// the software GS covers from pixel 1, but at scale > 1 a sample point at
+// 0.5 lies in pixel 0, which the clamp moves to texel 1, so the GPU GS must
+// read the left column's and top row's tiles from a copy.
+@(private = "file")
+own_sprite_half :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 2 | 2 << 2 | 1 << 4 | 199 << 14 | 1 << 24 | 199 << 34, tex0(0, 4, 8, 8) &~ (1 << 35))
+	own_square(sprite = true, half0 = true)
+}
+
+// own_pixel under a scissor of 0..119: the tiles from pixel 120 (16 of 25)
+// cover no pixel, at any scale, so the GPU GS reads every tile in place.
+@(private = "file")
+own_cut :: proc() {
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(0, 4, 8, 8) &~ (1 << 35))
+	gs.gs_write(0x40, 119 << 16 | 119 << 48) // SCISSOR_1
+	own_square()
+}
+
+// The own_pixel square: OWN_PASSES passes of a triangle strip a tile (q_odd
+// the Q of every other vertex) or, with sprite, a sprite a tile, each vertex
+// at texel (pixel + 0.5 or 0.57) of a texture tdim texels a side; with
+// half0 the vertices at pixel 0 lie at 0.5 instead.
+@(private = "file")
+own_square :: proc(q_odd: f32 = 1, sprite := false, tdim: f32 = 256, half0 := false) {
+	for p in 1 ..= u32(OWN_PASSES) {
+		rgb := 0x40 + 0x18 * p
+		col := u64(0x80 << 24 | rgb << 16 | rgb << 8 | rgb)
+		for ty: u32 = 0; ty < OWN_N; ty += OWN_T {
+			for tx: u32 = 0; tx < OWN_N; tx += OWN_T {
+				gs.gs_write(0x00, sprite ? 6 | 1 << 4 : 4 | 1 << 4) // PRIM: SPRITE or TRISTRIP, TME
+				for k in u32(0) ..< 4 {
+					if sprite && (k == 1 || k == 2) {continue}
+					x, y := tx + OWN_T * (k & 1), ty + OWN_T * (k >> 1)
+					off: f32 = (x / OWN_T + y / OWN_T + p) % 2 == 0 ? 0.5 : 0.57
+					q: f32 = k & 1 == 0 ? 1 : q_odd
+					// In sixteenths of a pixel, half a pixel in from 0 with half0.
+					x16, y16 := x << 4, y << 4
+					if half0 && x == 0 {x16 = 8}
+					if half0 && y == 0 {y16 = 8}
+					s, t := (f32(x16) / 16 + off) / tdim * q, (f32(y16) / 16 + off) / tdim * q
+					gs.gs_write(0x02, u64(transmute(u32)s) | u64(transmute(u32)t) << 32) // ST
+					gs.gs_write(0x01, col | u64(transmute(u32)q) << 32) // RGBAQ
+					gs.gs_write(0x05, u64(x16) | u64(y16) << 16) // XYZ2
+				}
+			}
+		}
+	}
+}
+
+// own_pixel drawn in place and then from copies (the path every primitive
+// on its frame took before own_pixel), every layer of the square compared.
+// Neither here nor in own_copied does a primitive read in place of a copy
+// (gs/gpu.odin snap_direct), so the copies counted are every one refused.
+// In place, every layer holds what layer 0 holds (the square's edges are
+// on whole pixels, so every sample point of a pixel is drawn, and layer 0
+// is the software GS's, the case above). From copies at scale 1, the same.
+// At scale > 1 a copy reads the texel under its sample point, which a
+// sample point right or below of a pixel's centre and an offset of 0.57
+// put in the next pixel: those layers differ, which is said, not failed.
+@(private = "file")
+own_vs_snap :: proc(scale: u32, name: string, draw: proc(), prims: u64 = OWN_PRIMS) {
+	layers :: proc(scale: u32, off: bool, draw: proc()) -> (out: [][]u32, own, snap: u64) {
+		gs.probe_hw_own_off(off)
+		was := gs.probe_hw_direct_mut(-1)
+		o0, s0 := gs.probe_hw_own()
+		draw()
+		o1, s1 := gs.probe_hw_own()
+		gs.probe_hw_direct_mut(was)
+		gs.probe_hw_own_off(false)
+		out = make([][]u32, scale * scale, context.temp_allocator)
+		for &l, i in out {
+			l = make([]u32, gs.VRAM_WORDS, context.temp_allocator)
+			gs.probe_hw_layer(u32(i), l)
+		}
+		return out, o1 - o0, s1 - s0
+	}
+	own, own_n, own_snap_n := layers(scale, false, draw)
+	snap, snap_own_n, snap_n := layers(scale, true, draw)
+	if own_n != prims || own_snap_n != 0 || snap_own_n != 0 || snap_n != prims {
+		fail("FAIL gs_hw scale %d, %s: in place %d of %d primitives (%d copied), copies %d (%d in place)", scale, name, own_n, prims, own_snap_n, snap_n, snap_own_n)
+	}
+	bad := 0
+	differ := make([]int, len(own), context.temp_allocator)
+	for y in u32(0) ..< OWN_N {
+		for x in u32(0) ..< OWN_N {
+			a := gs.addr32(0, 0, 4, x, y)
+			for l in 0 ..< len(own) {
+				if own[l][a] != own[0][a] {bad += 1}
+				if snap[l][a] != own[l][a] {differ[l] += 1}
+			}
+		}
+	}
+	if bad != 0 {
+		fail("FAIL gs_hw scale %d, %s: %d pixels of a layer differ from layer 0", scale, name, bad)
+	}
+	if scale == 1 && differ[0] != 0 {
+		fail("FAIL gs_hw scale 1, %s: %d pixels differ from the copies' path", name, differ[0])
+	}
+	if scale > 1 {
+		fmt.eprintfln("gs_hw scale %d, %s: pixels the copies' path draws apart, per layer: %v", scale, name, differ)
+	}
+}
+
+// A square own_pixel must refuse in part: the given count of its primitives
+// read from a copy, the rest in place.
+@(private = "file")
+own_copied :: proc(scale: u32, name: string, draw: proc(), copied: u64, prims: u64 = OWN_PRIMS) {
+	was := gs.probe_hw_direct_mut(-1)
+	o0, s0 := gs.probe_hw_own()
+	draw()
+	o1, s1 := gs.probe_hw_own()
+	gs.probe_hw_direct_mut(was)
+	if o1 - o0 != prims - copied || s1 - s0 != copied {
+		fail("FAIL gs_hw scale %d, %s: in place %d, copied %d of %d primitives, want %d copied", scale, name, o1 - o0, s1 - s0, prims, copied)
+	}
+}
+
 main :: proc() {
 	if len(os.args) == 2 {
 		scale, _ := strconv.parse_uint(os.args[1])
@@ -541,8 +1672,28 @@ main :: proc() {
 		fmt.eprintfln("FAIL gs_hw: cannot find the test: %v", err)
 		os.exit(1)
 	}
-	for scale in 1 ..= 3 {
-		state, out, errs, perr := os.process_exec({command = {self, fmt.tprint(scale)}}, context.temp_allocator)
+	// The three scales run at once; each one's output is printed in scale
+	// order once all have ended.
+	Child :: struct {
+		state:     os.Process_State,
+		out, errs: []byte,
+		perr:      os.Error,
+	}
+	runs: [3]capture.Run
+	started: [3]os.Error
+	for &r, i in runs {
+		r, started[i] = capture.start({command = {self, fmt.tprint(i + 1)}})
+	}
+	children: [3]Child
+	for &c, i in children {
+		c.perr = started[i]
+		if c.perr == nil {
+			c.state, c.out, c.errs, c.perr = capture.finish(&runs[i], context.temp_allocator)
+		}
+	}
+	for c, i in children {
+		scale := i + 1
+		state, out, errs, perr := c.state, c.out, c.errs, c.perr
 		os.write(os.stdout, out)
 		os.write(os.stderr, errs)
 		switch {
@@ -574,6 +1725,17 @@ child :: proc(scale: u32) -> ! {
 			want[r][i] = slice.clone(gs.vram[:])
 		}
 	}
+	// The GPU rounds compare against the software ones: a case both
+	// renderers could get wrong alike checks against its reference here.
+	same, ref := -1, -1
+	for c, i in CASES {
+		if c.draw == clut_same_tex0 {same = i}
+		if c.draw == clut_same_tex0_ref {ref = i}
+	}
+	if !slice.equal(want[0][same], want[0][ref]) {
+		fmt.eprintfln("FAIL gs_hw scale %d, clut same tex0: software draws differ from clut same tex0 ref", scale)
+		os.exit(1)
+	}
 
 	if !gs.hw_init(nil, scale) {
 		fmt.eprintln("gs_hw: skip, no Vulkan device")
@@ -583,6 +1745,12 @@ child :: proc(scale: u32) -> ! {
 		for c, i in CASES {
 			c.draw()
 			gs.hw_download()
+			// Layer 0's sample point lies off the pixel's centre at scale >
+			// 1, which moves a bilinear sample's weights: drawn (the next
+			// case starts from what it leaves), compared at scale 1 only.
+			if scale > 1 && c.draw == t8_bilinear_csa {
+				continue
+			}
 			for v, a in gs.vram {
 				if v != want[r][i][a] {
 					fail("FAIL gs_hw scale %d, round %d, %s: word %x %08x, software %08x", scale, r + 1, c.name, a, v, want[r][i][a])
@@ -594,6 +1762,31 @@ child :: proc(scale: u32) -> ! {
 	screen_overflow(scale)
 	dec_fresh(scale)
 	snap_pages(scale)
+	direct_reads(scale)
+	snap_hoists(scale)
+	zpre_count(scale, "zpre always", zpre_always, 0)
+	zpre_count(scale, "zpre frame", zpre_frame, ZPRE_PAIRS)
+	zpre_count(scale, "zpre z16", zpre_z16, 2 * ZPRE_PAIRS)
+	zpre_count(scale, "zpre z32", zpre_z32, ZPRE_PAIRS)
+	zpre_count(scale, "zpre rising", zpre_rising, 2 * ZPRE_PAIRS)
+	own_vs_snap(scale, "own pixel", own_pixel)
+	own_vs_snap(scale, "own pixel t4hh", own_t4hh)
+	own_vs_snap(scale, "own pixel t8h", own_t8h)
+	own_vs_snap(scale, "own pixel region", own_region)
+	// Region out: the tiles on row or column 0 (9 of 25, 2 triangles each,
+	// every pass) hold a vertex at texel 0.5 or 0.57, outside the region.
+	own_copied(scale, "own pixel region out", own_region_out, OWN_PASSES * 9 * 2)
+	own_copied(scale, "own pixel region q", own_region_q, OWN_PASSES * 25 * 2)
+	own_copied(scale, "own pixel region repeat", own_region_rep, OWN_PASSES * 25 * 2)
+	own_vs_snap(scale, "own pixel sprite edge", own_sprite_edge, OWN_PRIMS / 2)
+	// Sprite over: the tiles on the right column or bottom row (9 of 25, one
+	// sprite each, every pass) cover pixel 199, past the region.
+	own_copied(scale, "own pixel sprite over", own_sprite_over, OWN_PASSES * 9, OWN_PRIMS / 2)
+	own_vs_snap(scale, "own pixel scissor", own_scissor)
+	own_copied(scale, "own pixel texture out", own_tex_out, OWN_PASSES * 16 * 2)
+	own_vs_snap(scale, "own pixel cut", own_cut)
+	// Sprite half: the tiles on the left column or top row (9 of 25).
+	own_copied(scale, "own pixel sprite half", own_sprite_half, OWN_PASSES * 9, OWN_PRIMS / 2)
 	os.exit(failed != 0 ? 1 : 0)
 }
 
@@ -796,6 +1989,32 @@ snap_load :: proc() {
 	// each draw after a load.
 	gs.tc_flush()
 	if gs.hw_on {gs.hw_snap_load(SNAP_ID)}
+}
+
+// A state file's save and load (core/state_file.odin): the GS's regions as
+// snap_save takes them and, on the GPU, hw_state_put and hw_state_get; the
+// load does what the GS snap hook does, as snap_load.
+@(private = "file")
+state_file: [dynamic]u8
+
+@(private = "file")
+state_save :: proc() {
+	clear(&snap_parts)
+	clear(&snap_saved)
+	gs.snap_regions(proc(b: []u8, _: string, _: ^runtime.Type_Info) {append(&snap_parts, b)})
+	for b in snap_parts {append(&snap_saved, slice.clone(b, context.temp_allocator))}
+	clear(&state_file)
+	if gs.hw_on {gs.hw_state_put(&state_file)}
+}
+
+@(private = "file")
+state_load :: proc() {
+	for b, i in snap_parts {copy(b, snap_saved[i])}
+	gs.tc_flush()
+	if gs.hw_on {
+		pos := 0
+		gs.hw_state_get(state_file[:], &pos)
+	}
 }
 
 // A load, a save state, a load of another source with the same key, the
@@ -1015,6 +2234,229 @@ clut_hit_ctx2 :: proc() {
 	band_draw(2)
 }
 
+// TEX0_2 loads B, TEX0_1 loads A and draws, then TEX0_2 is written again
+// with the value it holds (a load of B, a hit) and context 1 draws with no
+// TEX0_1 write: B's entries. The registers are unchanged, so only the
+// load's ctx_gen bump (clut_load) moves the drawn state (the GPU's CLUT
+// copy, the software texture cache's tiles) off A's entries. Both renderers
+// would keep them alike without it, so child checks the software result
+// against clut_same_tex0_ref, whose second write also changes context 2's
+// TFX.
+@(private = "file")
+clut_same_tex0 :: proc() {same_tex0(0)}
+
+@(private = "file")
+clut_same_tex0_ref :: proc() {same_tex0(1 << 36)}
+
+@(private = "file")
+same_tex0 :: proc(tfx: u64) {
+	hit_setup(150)
+	a, b := clut_tex(HA), clut_tex(HB)
+	gs.gs_write(0x07, b) // TEX0_2
+	clut_band(0, a)
+	gs.gs_write(0x07, b ~ tfx) // TEX0_2: B again
+	band_draw(1)
+}
+
+// The clut pass cases keep CLUT loads inside one render pass, which the GPU
+// GS queues and runs ahead of the pass's draws (hw_close_pass).
+
+// Three loads of new keys in one pass, each drawn, then a draw with no load:
+// each draw must read the copy of the load before it in GS order, not a
+// later load's.
+@(private = "file")
+clut_pass :: proc() {
+	hit_setup(30)
+	clut_band(0, clut_tex(HA))
+	clut_band(1, clut_tex(HB))
+	clut_band(2, clut_tex(H4, true, 1))
+	clut_band(3, no_load(clut_tex(HA)))
+}
+
+// After a draw, loads with no draw between that build on each other in one
+// pass: a CT16 CSM2 row (all 256 entries), PSMT4 loads at 16..31 and 32..47,
+// then one at 16..31 from another source; a draw with no load reads all 256.
+@(private = "file")
+clut_chain :: proc() {
+	CS :: 9728 // pages 304..307: a 256-wide CT16 buffer, two rows
+	hit_setup(40)
+	picture(CS, 4, 256, 2, PSMCT16, 44)
+	gs.gs_write(0x1c, 4 | 1 << 12) // TEXCLUT: CBW 4, COU 0, COV 1
+	clut_band(0, clut_tex(HA))
+	gs.gs_write(0x06, clut_tex(CS, csm2 = true))
+	gs.gs_write(0x06, clut_tex(H4, true, 1))
+	gs.gs_write(0x06, clut_tex(H4B, true, 2))
+	gs.gs_write(0x06, clut_tex(H4B, true, 1))
+	clut_band(1, no_load(clut_tex(HA)))
+	gs.gs_write(0x1c, 4)
+}
+
+// In one pass: a load and its draw, a sprite over the next load's source
+// (page 301), that load (its source drawn earlier in the pass, so the pass
+// must end before it), and a hit on the first load.
+@(private = "file")
+clut_pass_drawn :: proc() {
+	hit_setup(45)
+	clut_band(0, clut_tex(HA))
+	gs.gs_write(0x4c, 301 | 1 << 16) // FRAME_1: page 301, 64 wide
+	gs.gs_write(0x00, 6) // PRIM: SPRITE, flat
+	gs.gs_write(0x01, 0x80402010)
+	gs.gs_write(0x05, 0) // XYZ2 (0, 0)
+	gs.gs_write(0x05, 8 << 4 | (16 << 4) << 16) // XYZ2 (8, 16)
+	gs.gs_write(0x4c, 4 << 16) // FRAME_1 back
+	clut_band(1, clut_tex(HB))
+	clut_band(2, clut_tex(HA))
+}
+
+// Loads left in an open pass at a save state: a PSMT4 load drawn, a hit on
+// it pending, a new PSMT4 load queued with no draw; the save must hold both.
+// Then that source uploaded again and loaded, the state loaded back, and a
+// draw with no load of all 256 entries. save and load are snap_save and
+// snap_load, or a state file's (state_save, state_load); salt differs per
+// case, so a restore of the CLUT state the case started from shows.
+@(private = "file")
+clut_pass_restore :: proc(save, load: proc(), salt: u32) {
+	hit_setup(salt)
+	clut_band(0, clut_tex(HB))
+	clut_band(1, clut_tex(H4B, true, 2))
+	clut_band(2, clut_tex(HA))
+	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending
+	gs.gs_write(0x06, clut_tex(H4, true, 1)) // queued behind band 2
+	save()
+	picture(H4, 1, 8, 2, 0, salt + 5)
+	gs.gs_write(0x06, clut_tex(H4, true, 1))
+	load()
+	clut_band(3, no_load(clut_tex(HA)))
+}
+
+@(private = "file")
+clut_pass_snap :: proc() {clut_pass_restore(snap_save, snap_load, 50)}
+
+@(private = "file")
+clut_pass_state :: proc() {clut_pass_restore(state_save, state_load, 70)}
+
+// Loads left in an open pass at a frame's end: a load queued behind a draw
+// and a hit pending after it, then a draw with no load in the next frame (a
+// new slot on the GPU, which starts from clut_cur alone).
+@(private = "file")
+clut_pass_frame :: proc() {
+	hit_setup(60)
+	clut_band(0, clut_tex(HA))
+	clut_band(1, clut_tex(H4B, true, 2))
+	clut_band(2, clut_tex(HB))
+	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending
+	gs.gs_write(0x06, clut_tex(H4, true, 1)) // queued behind band 2
+	gs.gs_write(0x06, clut_tex(H4B, true, 2)) // a hit, pending at the end
+	gs.scanout()
+	clut_band(3, no_load(clut_tex(HA)))
+}
+
+// The clut run cases keep loads in one run of the GPU GS (hw_clut_run), whose
+// tables it resolves on the host (hw_clut_list).
+
+// In one run: A, a PSMT4 load at 16..31, B, A again (a hit on a copy made in
+// the run), a PSMT4 load at 32..47 (the hit goes in before it), then draws
+// with no load of 16..31 (A's) and all 256.
+@(private = "file")
+clut_run_pend :: proc() {
+	hit_setup(110)
+	a := clut_tex(HA)
+	clut_band(0, a)
+	clut_band(1, clut_tex(H4, true, 1))
+	clut_band(2, clut_tex(HB))
+	clut_band(3, a)
+	clut_band(4, clut_tex(H4B, true, 2))
+	clut_band(5, no_load(clut_tex(H4, true, 1)))
+	clut_band(6, no_load(a))
+}
+
+// In one run, loads over one another (the later wins): A at 496..511 and
+// 0..239, B at 0..255, PSMT4 loads at 16..31 from two sources, A at
+// 256..511; draws between read the tables across 511.
+@(private = "file")
+clut_run_overlap :: proc() {
+	hit_setup(120)
+	gs.gs_write(0x06, clut_tex(HA, false, 31))
+	clut_band(0, clut_tex(HB))
+	gs.gs_write(0x06, clut_tex(H4, true, 1))
+	clut_band(1, clut_tex(H4B, true, 1))
+	clut_band(2, no_load(clut_tex(HA, false, 31)))
+	clut_band(3, clut_tex(HA, false, 16))
+	clut_band(4, no_load(clut_tex(HB, false, 31)))
+	clut_band(5, no_load(clut_tex(HB)))
+}
+
+// In one run, CT16 CSM2 loads (256 entries from COU 0; 16 at 48..63 from COU
+// 2) among CSM1 PSMT4 and PSMT8 loads, each drawn, then a draw of all 256.
+@(private = "file")
+clut_run_csm2 :: proc() {
+	CS :: 9728 // pages 304..307: a 256-wide CT16 buffer, two rows
+	hit_setup(130)
+	picture(CS, 4, 256, 2, PSMCT16, 134)
+	gs.gs_write(0x1c, 4 | 1 << 12) // TEXCLUT: CBW 4, COU 0, COV 1
+	clut_band(0, clut_tex(CS, csm2 = true))
+	clut_band(1, clut_tex(H4, true, 1))
+	gs.gs_write(0x1c, 4 | 2 << 6) // COU 2, COV 0
+	clut_band(2, clut_tex(CS, true, 3, csm2 = true))
+	clut_band(3, clut_tex(HA, false, 16))
+	clut_band(4, no_load(clut_tex(HB)))
+	clut_band(5, no_load(clut_tex(HB, false, 24)))
+	gs.gs_write(0x1c, 4)
+}
+
+// A and a PSMT4 load at 16..31 drawn, then the pass ended (a load whose
+// source the pass drew); in the next run A again (a hit on a copy made
+// before the run), a PSMT4 load at 32..47 (the hit goes in before it), then
+// draws with no load of 16..31 (A's) and all 256.
+@(private = "file")
+clut_run_prior :: proc() {
+	hit_setup(140)
+	a := clut_tex(HA)
+	clut_band(0, a)
+	clut_band(1, clut_tex(H4, true, 1))
+	gs.gs_write(0x4c, 301 | 1 << 16) // FRAME_1: page 301 (HB), 64 wide
+	gs.gs_write(0x00, 6) // PRIM: SPRITE, flat
+	gs.gs_write(0x01, 0x80402010)
+	gs.gs_write(0x05, 0) // XYZ2 (0, 0)
+	gs.gs_write(0x05, 8 << 4 | (16 << 4) << 16) // XYZ2 (8, 16)
+	gs.gs_write(0x4c, 4 << 16) // FRAME_1 back
+	clut_band(2, clut_tex(HB))
+	clut_band(3, a)
+	clut_band(4, clut_tex(H4B, true, 2))
+	clut_band(5, no_load(clut_tex(H4, true, 1)))
+	clut_band(6, no_load(a))
+}
+
+// n loads of new keys in one run, each drawn, PSMT4 and PSMT8 mixed, then a
+// draw with no load: n copies. Five sources (two more PSMT4 tables on pages
+// 304, 305) at csa 0..31 give up to 160 keys.
+@(private = "file")
+clut_run_loads :: proc(salt: u32, n: u64) {
+	assert(n <= 5 * 32)
+	hit_setup(salt)
+	picture(9728, 1, 8, 2, 0, salt + 4)
+	picture(9760, 1, 8, 2, 0, salt + 5)
+	srcs := [5]u64{H4, H4B, HA, 9728, 9760}
+	for q in u64(0) ..< n {
+		src := srcs[q % 5]
+		clut_band(q % 8, clut_tex(src, src != HA, q / 5))
+	}
+	clut_band(0, no_load(clut_tex(HA)))
+}
+
+// More copies in one run than the host resolves (CLUT_OUTS): the run takes
+// the serial walk.
+@(private = "file")
+clut_run_cap :: proc() {clut_run_loads(150, gs.CLUT_OUTS + 8)}
+
+// 100 copies in one run, past the 64 the host once resolved but within
+// CLUT_OUTS: the run takes the list path, every copy past 64 included.
+@(private = "file")
+clut_run_list :: proc() {
+	#assert(100 <= gs.CLUT_OUTS)
+	clut_run_loads(160, 100)
+}
+
 // After a state's first primitive writes its frame and depth pages, the
 // texture's lookup stands only if those writes missed the texture's pages:
 // a texture away from both keeps hw_state's fast path; one on the frame's
@@ -1050,11 +2492,20 @@ dec_fresh :: proc(scale: u32) {
 }
 
 // Whether a state reads its texture from hw_snap's copy, and how many pages
-// the passes after the first copy: those an earlier primitive wrote, and
+// the passes after the first copy, with no primitive reading in place
+// (gs/gpu.odin snap_direct): those an earlier primitive wrote, and
 // no others. A sprite writing rows 0..32 (a pixel either side) marks pages
 // 0..7, and the copy writing rows 63..96 pages 4..15: 8 to 16 a pass. Pages
 // no primitive writes are copied in the first pass only. Mip level 1 on the
-// frame is copied each pass; levels apart from the frame not at all.
+// frame is copied each pass; levels apart from the frame not at all. Box
+// far copies only the pages of each sprite's UV box, a texel wider: rows
+// 0..33 (pages 0..7) and 127..161 (pages 12..23), 20 a pass; copying every
+// written page took 36. Box far lod 0 copies as box far. Box far lod 1
+// copies the written pages of the level 1 box, rows 0..17 and 63..81 at
+// half width: pages 0..2 and 8..10, 6 a pass. Box blocks copies nothing
+// after the first pass: the blocks it reads miss those written; box blocks
+// near copies page 0 a pass. Box region repeat copies page 0, then page 5,
+// 2 a pass; copying the whole texture's written pages took more.
 @(private = "file")
 snap_pages :: proc(scale: u32) {
 	Snap :: struct {
@@ -1071,7 +2522,19 @@ snap_pages :: proc(scale: u32) {
 		{"untouched", untouched_setup, copy_rows, true, 0, 0},
 		{"mip on frame", proc() {mip_setup(100 * 32)}, mip_pass, true, N, max(u64)},
 		{"mip apart", proc() {mip_setup(64 * 32)}, mip_pass, false, 0, 0},
+		{"mask z24", mask_z24_setup, alpha_rows, true, 0, 0},
+		{"mask ct32", mask_ct32_setup, alpha_rows, true, 4 * N, 8 * N},
+		{"mask fbmsk", mask_fbmsk_setup, alpha_rows, true, 0, 0},
+		{"box far", box_far_setup, box_far_pass, true, 20 * N, 20 * N},
+		{"box far lod 0", box_far_lod0_setup, box_far_pass, true, 20 * N, 20 * N},
+		{"box far lod 1", box_far_lod1_setup, box_far_pass, true, 6 * N, 6 * N},
+		{"box blocks", box_far_setup, box_blocks_pass, true, 0, 0},
+		{"box blocks near", box_far_setup, box_blocks_near_pass, true, N, N},
+		{"box region repeat", box_region_rep_setup, box_region_rep_pass, true, 2 * N, 2 * N},
+		{"box region repeat lod 1", box_region_rep_lod1_setup, box_region_rep_lod1_pass, true, N, N},
 	}
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
 	for c in cases {
 		c.setup()
 		c.pass(1)
@@ -1080,6 +2543,87 @@ snap_pages :: proc(scale: u32) {
 		snapped, p1 := gs.probe_hw_snapped()
 		if snapped != c.snapped || p1 - p0 < c.lo || p1 - p0 > c.hi {
 			fail("FAIL gs_hw scale %d, snap %s: snapped %v pages %d, want %v and %d..%d", scale, c.name, snapped, p1 - p0, c.snapped, c.lo, c.hi)
+		}
+	}
+}
+
+// The copies hw_snap hoists ahead of the open pass, and the barriers, in
+// the passes after the first. Snap hoist blocks hoists the copy for its
+// first read, not its second. Snap hoist upload hoists the copy for its
+// first read, then the upload, which must wait for it: the copy's page
+// goes to the ops' reads, so the upload records a barrier of its own: 6 a
+// pass, 5 with the copy's page left out (snap_mut 3). Lazy op records 4: one
+// after the draws, none for its upload, one for the copy reading it, one for
+// the copy to hw.snap reading that copy's pages, and one before the draws; 2
+// when an op may read what an op wrote with no barrier between (snap_mut 4).
+@(private = "file")
+snap_hoists :: proc(scale: u32) {
+	Hoist :: struct {
+		name:              string,
+		pass:              proc(p: u64),
+		hoists, barriers:  u64,
+	}
+	N :: u64(PASSES - 1)
+	cases := [?]Hoist {
+		{"snap hoist blocks", snap_hoist_blocks_pass, N, 5 * N},
+		{"snap hoist upload", snap_hoist_upload_pass, N, 6 * N},
+		{"lazy op", lazy_op_pass, N, 4 * N},
+	}
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	for c in cases {
+		box_far_setup()
+		c.pass(1)
+		h0, b0 := gs.probe_hw_snap_hoists()
+		for p in 2 ..= u64(PASSES) {c.pass(p)}
+		h1, b1 := gs.probe_hw_snap_hoists()
+		if h1 - h0 != c.hoists || b1 - b0 != c.barriers {
+			fail("FAIL gs_hw scale %d, hoist %s: hoisted %d, barriers %d, want %d and %d", scale, c.name, h1 - h0, b1 - b0, c.hoists, c.barriers)
+		}
+	}
+}
+
+// Which primitives read their texture in place of hw.snap (gs/gpu.odin
+// snap_direct), and the passes split after one, in the passes after the
+// first: those whose blocks read miss every block the primitive writes,
+// and no others. Box blocks and box blocks near read pages the reading
+// sprite does not write (near after a barrier: the first sprite wrote its
+// blocks, and the next pass's first sprite writes them again, a split a
+// pass). Box blocks page reads blocks apart on the page it writes, which
+// a test of pages alone copies. Box blocks self reads blocks it writes:
+// copied. Box blocks split writes blocks read in place later in the pass,
+// a split a pass. Box blocks held reads, after box blocks self's copy,
+// blocks no primitive has written since: hw.snap holds them, so the read
+// takes it and copies nothing. Box blocks again reads in place in the first
+// pass only: self's copy then takes the page read in place, so its later
+// reads take hw.snap (snap_only).
+@(private = "file")
+direct_reads :: proc(scale: u32) {
+	Direct :: struct {
+		name:          string,
+		pass:          proc(p: u64),
+		snapped:       bool,
+		direct, split: u64,
+	}
+	N :: u64(PASSES - 1)
+	cases := [?]Direct {
+		{"box blocks", box_blocks_pass, false, N, 0},
+		{"box blocks near", box_blocks_near_pass, false, N, N},
+		{"box blocks page", box_blocks_page_pass, false, N, 0},
+		{"box blocks self", box_blocks_self_pass, true, 0, 0},
+		{"box blocks split", box_blocks_split_pass, false, N, N},
+		{"box blocks held", box_blocks_held_pass, true, 0, 0},
+		{"box blocks again", box_blocks_again_pass, false, 0, 0},
+	}
+	for c in cases {
+		box_far_setup()
+		c.pass(1)
+		d0, s0 := gs.probe_hw_direct()
+		for p in 2 ..= u64(PASSES) {c.pass(p)}
+		d1, s1 := gs.probe_hw_direct()
+		snapped, _ := gs.probe_hw_snapped()
+		if snapped != c.snapped || d1 - d0 != c.direct || s1 - s0 != c.split {
+			fail("FAIL gs_hw scale %d, direct %s: snapped %v, in place %d, splits %d, want %v, %d and %d", scale, c.name, snapped, d1 - d0, s1 - s0, c.snapped, c.direct, c.split)
 		}
 	}
 }

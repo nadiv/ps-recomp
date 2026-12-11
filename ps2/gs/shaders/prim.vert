@@ -18,7 +18,7 @@ void main() {
 	float s = float(pc.scale);
 	vec2 h = vec2(v.x, v.y) * s + 0.5;
 	gl_Position = vec4(h / (2048.0 * s) * 2.0 - 1.0, 0.0, 1.0);
-	o_col = v.c;
+	o_col = vec4((uvec4(v.c) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu);
 	o_stq = vec3(v.s, v.t, v.q);
 	o_fog = v.fog;
 	o_z = v.zf;

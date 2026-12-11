@@ -6,9 +6,42 @@
 package core
 
 import "core:fmt"
+@(require) import "core:mem/virtual" // unused on wasi
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
+
+// The blob file at path, in pages of its own that blob_free gives back to
+// the system: a blob is read once, copied out by native_load and freed,
+// and from the heap one of tens of MB stayed resident after its free
+// (glibc keeps a freed chunk under 32 MiB in the heap: Nicktoons' 31.8 MiB
+// blob held about 50 MiB of RSS). On WASI, from context.allocator.
+blob_read :: proc(path: string) -> (blob: []u8, err: os.Error) {
+	when ODIN_OS == .WASI {
+		return os.read_entire_file(path, context.allocator)
+	} else {
+		f := os.open(path) or_return
+		defer os.close(f)
+		size := os.file_size(f) or_return
+		if size <= 0 {return nil, nil}
+		data := virtual.reserve_and_commit(uint(size)) or_return
+		if _, err = os.read_full(f, data); err != nil {
+			virtual.release(raw_data(data), uint(len(data)))
+			return nil, err
+		}
+		return data, nil
+	}
+}
+
+// Free a blob_read blob.
+blob_free :: proc(blob: []u8) {
+	when ODIN_OS == .WASI {
+		delete(blob)
+	} else {
+		if blob != nil {virtual.release(raw_data(blob), uint(len(blob)))}
+	}
+}
 
 Native_Func :: struct {
 	addr, off: u32,
@@ -59,6 +92,12 @@ Native_Code :: struct {
 	spans:  []Native_Span,
 	ranges: []Native_Range,
 	pool:   []u32,
+	// Fastmem (fastmem.odin): the loads that may fault, by site, the RAM
+	// test their thunks make (address & outside == 0), and the bytes of
+	// thunk room mapped after the code's code_size(size).
+	faults:  []Native_Fault,
+	outside: u32,
+	room:    int,
 }
 
 NATIVE_MAGIC :: 0x4e525350 // "PSRN"
@@ -66,24 +105,58 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // 6: EE code takes cop0[9] as the base of Count (ps2/cpu count_read).
 // 7: a PS1 `jr $ra` in a function that calls a routine in its own code goes
 // on at that call's link (recomp/r3000 local_links).
-NATIVE_VERSION :: 7
+// 8: an EE state's header (cycles, next_event, unwinding) is before r
+// (ps2/cpu Cpu).
+// 9: x86-64 SysV EE functions have a near entry their calls between them
+// take; a host entry is a call of one shared trampoline.
+// 10: x86-64 label jumps in rel8 reach are short.
+// 11: x86-64 SysV EE functions keep up to four GPRs in host registers.
+// 13: ranges that overlap and agree share pool words.
+// 14: x86-64 VU code's vf register points past vf; an EE load goes
+// straight into a cached GPR's register.
+// 15: an EE GPR's field is the slot r5900.GPR_SLOT gives it.
+// 16: the header counts fault sites (Native_Fault) and gives their RAM
+// test; an x86-64 SysV blob made on Linux is arch 5 (fastmem.odin).
+// 17: VU code lands Q and P at their cycles (ps2/vu Vu.pend, q_at, p_at),
+// not by a countdown each pair.
+NATIVE_VERSION :: 17
 // Bytes of the header: magic, version, arch, then the counts and sizes.
-NATIVE_HEADER :: 48
+NATIVE_HEADER :: 56
 
 // The blob arch of a wasm build (recomp/native Arch .Wasm32): its code is
 // a module whose functions the host puts in the runtime's function table
 // (core/code_wasi.odin), and another host's machine code is refused.
 NATIVE_ARCH_WASM32 :: 4
 
-// The blob arch this build runs (recomp/native Arch, or NATIVE_ARCH_WASM32),
+// The blob arch of a FASTMEM build: x86-64 SysV code whose EE loads may
+// fault into the handler, so no other host runs it, and this one runs no
+// blob of the checked form.
+NATIVE_ARCH_FASTMEM :: 5
+
+// The code this build runs (recomp/native Arch, or NATIVE_ARCH_WASM32),
 // and its name there.
 NATIVE_ARCH :: NATIVE_ARCH_WASM32 when ODIN_ARCH == .wasm32 else (3 when ODIN_ARCH == .arm64 else (2 when ODIN_OS == .Windows else 1))
+
+// The arch word of the blobs this build runs: NATIVE_ARCH, or
+// NATIVE_ARCH_FASTMEM for its x86-64 SysV code on a FASTMEM host
+// (recomp/native blob_arch).
+NATIVE_BLOB_ARCH :: NATIVE_ARCH_FASTMEM when FASTMEM else NATIVE_ARCH
 NATIVE_ARCH_NAME :: "wasm32" when ODIN_ARCH == .wasm32 else ("arm64" when ODIN_ARCH == .arm64 else ("x64_win" when ODIN_OS == .Windows else "x64_sysv"))
 
 // Executable memory is mapped in 64K units, a page on every host.
 @(private)
 code_size :: proc(n: int) -> int {
 	return (n + 0xffff) &~ 0xffff
+}
+
+// Each of slots, 8 bytes little-endian, into text from at on: a blob's
+// import slots, written while map_code's pages are still writable.
+@(private)
+code_slots :: proc(text: []u8, slots: []u64, at: int) {
+	for v, k in slots {
+		p := text[at + 8 * k:][:8]
+		for b in 0 ..< 8 {p[b] = u8(v >> (8 * uint(b)))}
+	}
 }
 
 // The blob's header words and import slot names (temp allocated, into
@@ -98,8 +171,8 @@ native_slots :: proc(blob: []u8) -> (h: [NATIVE_HEADER / 4]u32, slots: []string,
 	if h[0] != NATIVE_MAGIC || h[1] != NATIVE_VERSION {
 		return h, nil, 0, "not a native code file of this version"
 	}
-	if h[2] != NATIVE_ARCH {
-		return h, nil, 0, fmt.tprintf("built for arch %d, this host runs %d", h[2], NATIVE_ARCH)
+	if h[2] != NATIVE_BLOB_ARCH {
+		return h, nil, 0, fmt.tprintf("built for arch %d, this host runs %d", h[2], NATIVE_BLOB_ARCH)
 	}
 	if u64(h[3]) > u64(len(blob)) {return h, nil, 0, "short import table"}
 	slots = make([]string, h[3], context.temp_allocator)
@@ -119,10 +192,10 @@ native_slots :: proc(blob: []u8) -> (h: [NATIVE_HEADER / 4]u32, slots: []string,
 // where a product or the sum would wrap.
 @(private = "file")
 native_tables_fit :: proc(h: [NATIVE_HEADER / 4]u32, at, n: int) -> bool {
-	for k in 4 ..< 11 {
+	for k in ([?]int{4, 5, 6, 7, 8, 9, 10, 12}) {
 		if u64(h[k]) > u64(n) {return false}
 	}
-	sum := 8 * u64(h[4]) + 32 * u64(h[5]) + 12 * u64(h[6]) + 20 * u64(h[7]) + 12 * u64(h[8]) + 4 * u64(h[9]) + u64(h[10])
+	sum := 8 * u64(h[4]) + 32 * u64(h[5]) + 12 * u64(h[6]) + 20 * u64(h[7]) + 12 * u64(h[8]) + 4 * u64(h[9]) + 12 * u64(h[12]) + u64(h[10])
 	return sum == u64(n - at)
 }
 
@@ -153,6 +226,18 @@ Native_Warm :: enum u32 {
 	After, // the native blob: its functions first run through the run
 }
 
+// A slot named "<import>+<bias>", the bias in decimal: the import's value
+// plus the bias (recomp/native state_bias, an x86-64 state base).
+@(private = "file")
+biased_import :: proc(imports: map[string]u64, name: string) -> (u64, bool) {
+	i := strings.last_index_byte(name, '+')
+	if i <= 0 {return 0, false}
+	v, ok := imports[name[:i]]
+	bias, bok := strconv.parse_uint(name[i + 1:], 10)
+	if !ok || !bok {return 0, false}
+	return v + u64(bias), true
+}
+
 // Map the blob's code; `imports` gives each slot's value (an address or a
 // constant). The tables are allocated with context.allocator. warm: see
 // Native_Warm; the blob's code is the same either way.
@@ -167,6 +252,7 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 	if serr != "" {return {}, serr}
 	n_imports, n_funcs, n_ovls, n_interp := h[3], h[4], h[5], h[6]
 	n_spans, n_ranges, n_pool, size, imports_at := h[7], h[8], h[9], h[10], h[11]
+	n_faults := h[12]
 	if !native_tables_fit(h, at, len(blob)) {return {}, "bad table sizes"}
 	// A function's offset is below imports_at; on wasm32 there is no slot
 	// table (imports_at is 0), and offsets are checked once the module says
@@ -186,6 +272,7 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 		delete(code.spans)
 		delete(code.ranges)
 		delete(code.pool)
+		delete(code.faults)
 		code = {}
 	}
 	code.funcs = make([]Native_Func, n_funcs)
@@ -225,6 +312,19 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 	}
 	code.pool = make([]u32, n_pool)
 	for &w in code.pool {w, _ = word(blob, &at)}
+	// Fault sites rise, and each one's load, slow routine and done are in
+	// the code: the handler searches them and jumps to what they say.
+	if n_faults != 0 && !FASTMEM {return code, "fastmem code on a host without fastmem"}
+	code.outside = h[13]
+	code.faults = make([]Native_Fault, n_faults)
+	for &f, k in code.faults {
+		f.site, _ = word(blob, &at)
+		f.slow, _ = word(blob, &at)
+		done, _ := word(blob, &at)
+		if done > 255 || f.site >= limit || f.slow >= limit || u64(f.site) + u64(done) > u64(limit) {return code, "fault site outside the code"}
+		if k > 0 && f.site <= code.faults[k - 1].site {return code, "fault sites out of order"}
+		f.done = u8(done)
+	}
 	// No code (a learned blob of no functions): nothing to map, and no
 	// function can point into it (its offsets are below limit, 0).
 	if size == 0 {return code, ""}
@@ -252,17 +352,25 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 		}
 		return code, ""
 	}
-	text := make([]u8, size)
-	defer delete(text)
-	copy(text, blob[at:])
+	slot_vals := make([]u64, n_imports, context.temp_allocator)
 	for name, k in slots {
 		v, ok := imports[name]
+		if !ok {v, ok = biased_import(imports, name)}
 		if !ok {return code, fmt.tprintf("the runtime has no %s", name)}
-		p := text[int(imports_at) + 8 * k:]
-		for b in 0 ..< 8 {p[b] = u8(v >> (8 * uint(b)))}
+		slot_vals[k] = v
 	}
-	code.base = uintptr(map_code(text))
-	code.size = len(text)
+	// Straight from the blob into the code's own pages: a copy of tens of
+	// MB on the heap stayed resident after its free.
+	when FASTMEM {
+		// Thunk room after the code for a blob with fault sites.
+		if n_faults != 0 {code.room = FASTMEM_ROOM}
+		code.base = uintptr(map_code(blob[at:][:size], slot_vals, int(imports_at), code.room))
+		code.size = int(size)
+		fastmem_add(&code)
+	} else {
+		code.base = uintptr(map_code(blob[at:][:size], slot_vals, int(imports_at)))
+		code.size = int(size)
+	}
 	when ODIN_OS == .Linux {
 		if env("PERF_MAP") == "1" {perf_map(code, int(imports_at))}
 	}
@@ -320,6 +428,9 @@ native_free :: proc(code: ^Native_Code) {
 	if code.base != 0 {
 		when ODIN_ARCH == .wasm32 {
 			wasm_release(u32(code.base))
+		} else when FASTMEM {
+			fastmem_remove(code)
+			unmap_code(rawptr(code.base), code.size, code.room)
 		} else {
 			unmap_code(rawptr(code.base), code.size)
 		}
@@ -329,5 +440,6 @@ native_free :: proc(code: ^Native_Code) {
 	delete(code.spans)
 	delete(code.ranges)
 	delete(code.pool)
+	delete(code.faults)
 	code^ = {}
 }

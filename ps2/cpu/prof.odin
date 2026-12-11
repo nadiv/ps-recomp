@@ -18,14 +18,15 @@ prof_depth: int
 
 // Natively TSC ticks. wasm has no cycle counter (read_cycle_counter is 0
 // there), so it reads the monotonic clock in ns: a host import, ~100 ns in a
-// browser, so only once STATS sets prof_on. A crossOriginIsolated page's
-// clock has 5 us steps.
+// browser. A crossOriginIsolated page's clock has 5 us steps. Both read only
+// once STATS sets prof_on, the only reader of the sections: rdtsc was 81% of
+// vu0_call_micro's own time (two reads per VU0 microprogram).
 prof_on: bool
 
 when ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
 	prof_now :: #force_inline proc() -> u64 {return prof_on ? u64(time.tick_now()._nsec) : 0}
 } else {
-	prof_now :: #force_inline proc() -> u64 {return u64(intrinsics.read_cycle_counter())}
+	prof_now :: #force_inline proc() -> u64 {return prof_on ? u64(intrinsics.read_cycle_counter()) : 0}
 }
 
 prof_start :: #force_inline proc() -> u64 {

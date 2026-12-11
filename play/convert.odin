@@ -3,6 +3,7 @@ package play
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:thread"
 import "core:time"
@@ -345,7 +346,27 @@ native_captures :: proc(dir: string, ps2_disc: bool) -> (set: string, caps: [2]s
 	if hooks, h = native_hooks(dir, ps2_disc); h != 0 {
 		set = fmt.tprintf("%s%smod_hooks %016x", set, set == "" ? "" : " ", h)
 	}
+	if ps2_disc {set = ee_key(set)}
 	return
+}
+
+// Whether TRACE names an EE function, as ps2/kernel's trace_init reads it:
+// a comma-separated part in hex. Only then does EE native code check
+// kernel.trace_on at each function entry (r5900.trace_entries).
+ee_trace :: proc() -> bool {
+	v := core.env_lookup("TRACE") or_return
+	for s in strings.split(v, ",", context.temp_allocator) {
+		if _, ok := strconv.parse_u64_of_base(strings.trim_space(s), 16); ok {return true}
+	}
+	return false
+}
+
+// An EE blob's key set, set, with "trace" added when its code checks
+// kernel.trace_on (r5900.trace_entries), so a traced run and an untraced
+// one never take each other's blob. Temp allocated.
+ee_key :: proc(set: string) -> string {
+	if !r5900.trace_entries {return set}
+	return "trace" if set == "" else fmt.tprintf("%s trace", set)
 }
 
 // The EE functions the mods of PS2 disc directory dir hook, one hex address

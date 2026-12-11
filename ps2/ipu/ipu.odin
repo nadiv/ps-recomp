@@ -105,58 +105,58 @@ Ipu_Run :: struct {
 @(private)
 ipu_run: Ipu_Run
 
-when core.FLAT {
-	@(private)
-	Ipu_Stall :: enum u8 {None, In, Out}
+// FLAT's command progress, from here to ipu_flat. A native build has them
+// only to read a FLAT build's state file (ipu_snap).
+@(private)
+Ipu_Stall :: enum u8 {None, In, Out}
 
-	// What a re-run restores. The rest of the decoder state is set again
-	// before use by the phase it resumes at.
-	@(private)
-	Ipu_Mark :: struct {
-		buf:     [3]u128,
-		bp, fp:  u32,
-		dc_pred: [3]i32,
-		qs:      i32,
-		run:     Ipu_Run,
-	}
-
-	// The state at an input wait, put back once the zero-bit decode has
-	// unwound: the guest-visible part, and the decoder state a reset there
-	// leaves for the next command as the coroutine's kill does.
-	@(private)
-	Ipu_Live :: struct {
-		buf:                     [3]u128,
-		bp, fp, ctrl, cbp, top, data: u32,
-		dc_pred:                 [3]i32,
-		qs:                      i32,
-		block:                   [64]i16,
-	}
-
-	@(private)
-	IPU_JOURNAL :: 256 // quadwords; a macroblock takes about 85 at most
-
-	@(private)
-	Ipu_Flat :: struct {
-		stall:      Ipu_Stall,
-		stall_bits: u32, // the bits the input wait asked ipu_fill for
-		running:    bool, // ipu_resume is on the stack
-		mark:       Ipu_Mark,
-		live:       Ipu_Live,
-		// Quadwords pulled from the in FIFO since the mark; ipu_fill takes
-		// journal[jr] while jr < jn, so a re-run reads what the run it
-		// repeats read.
-		journal:    [IPU_JOURNAL]u128,
-		jr, jn:     u32,
-		// The rest of an ipu_out that met a full out FIFO.
-		pend:       [64]u128,
-		pend_n:     u32,
-		ctrl:       u32, // ipu_ctrl_in's latch, valid when ctrl_set
-		ctrl_set:   bool,
-	}
-
-	@(private)
-	ipu_flat: Ipu_Flat
+// What a re-run restores. The rest of the decoder state is set again
+// before use by the phase it resumes at.
+@(private)
+Ipu_Mark :: struct {
+	buf:     [3]u128,
+	bp, fp:  u32,
+	dc_pred: [3]i32,
+	qs:      i32,
+	run:     Ipu_Run,
 }
+
+// The state at an input wait, put back once the zero-bit decode has
+// unwound: the guest-visible part, and the decoder state a reset there
+// leaves for the next command as the coroutine's kill does.
+@(private)
+Ipu_Live :: struct {
+	buf:                     [3]u128,
+	bp, fp, ctrl, cbp, top, data: u32,
+	dc_pred:                 [3]i32,
+	qs:                      i32,
+	block:                   [64]i16,
+}
+
+@(private)
+IPU_JOURNAL :: 256 // quadwords; a macroblock takes about 85 at most
+
+@(private)
+Ipu_Flat :: struct {
+	stall:      Ipu_Stall,
+	stall_bits: u32, // the bits the input wait asked ipu_fill for
+	running:    bool, // ipu_resume is on the stack
+	mark:       Ipu_Mark,
+	live:       Ipu_Live,
+	// Quadwords pulled from the in FIFO since the mark; ipu_fill takes
+	// journal[jr] while jr < jn, so a re-run reads what the run it
+	// repeats read.
+	journal:    [IPU_JOURNAL]u128,
+	jr, jn:     u32,
+	// The rest of an ipu_out that met a full out FIFO.
+	pend:       [64]u128,
+	pend_n:     u32,
+	ctrl:       u32, // ipu_ctrl_in's latch, valid when ctrl_set
+	ctrl_set:   bool,
+}
+
+@(private)
+ipu_flat: Ipu_Flat
 
 @(private) IPU_CTRL_ECD :: 1 << 14
 @(private) IPU_CTRL_SCD :: 1 << 15
@@ -1467,12 +1467,17 @@ ipu_vq :: proc() {
 // Emulated state, saved and restored by snapshots (snap.odin).
 ipu_snap :: proc() {
 	core.snap_add(&ipu)
-	// Not on the default build: a command's progress there is its
-	// coroutine's stack, which snapshots never held, and ipu_run is set
-	// afresh at each start; adding it would change that build's layout.
-	when core.FLAT {
-		// A command stopped mid-way; the coroutine's stack never could be.
-		core.snap_add(&ipu_run)
-		core.snap_add(&ipu_flat)
-	}
+	// FLAT: a command stopped mid-way; the coroutine's stack never could be.
+	// Not in the default build's own state: a command's progress there is
+	// its coroutine's stack, and ipu_run is set afresh at each start. It
+	// reads them from a FLAT build's state file, to refuse one taken
+	// mid-command (ipu_cross_busy).
+	core.snap_add_flat(&ipu_run)
+	core.snap_add_flat(&ipu_flat)
+}
+
+// A FLAT build's state, loaded into a native build, has a command running:
+// its progress is not one a coroutine can take up.
+ipu_cross_busy :: proc() -> bool {
+	return ipu.busy
 }

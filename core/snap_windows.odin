@@ -10,3 +10,7 @@ snap_map :: proc(n: int) -> []u8 {
 	assert(base != nil, "snapshot memory")
 	return ([^]u8)(base)[:n]
 }
+
+// Linux gives the heap's free pages back after a state load; here a no-op.
+@(private)
+heap_trim :: proc() {}

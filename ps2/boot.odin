@@ -204,7 +204,7 @@ boot :: proc(b: Boot) -> bool {
 			}
 		}
 	}
-	cpu.state.r[29].d[0] = mem.RAM_SIZE - 16
+	cpu.reg(&cpu.state.r, 29).d[0] = mem.RAM_SIZE - 16
 	kernel.exec_boot_args(argv0)
 	run(entry)
 }

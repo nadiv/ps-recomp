@@ -4,7 +4,6 @@
 package psx_native
 
 import "core:fmt"
-import "core:os"
 
 import "ps:core"
 import cpu "../cpu"
@@ -15,12 +14,12 @@ import cpu "../cpu"
 // blob cannot be used; none of it is then registered. Its code and pool
 // are never freed.
 load_learned :: proc(path: string) -> bool {
-	blob, err := os.read_entire_file(path, context.allocator)
+	blob, err := core.blob_read(path)
 	if err != nil {
 		fmt.eprintfln("learned: %s: %v", path, err)
 		return false
 	}
-	defer delete(blob)
+	defer core.blob_free(blob)
 	return load_learned_blob(blob, path)
 }
 

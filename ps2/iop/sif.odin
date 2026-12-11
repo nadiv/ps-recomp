@@ -267,7 +267,7 @@ sif_reply :: proc(cid: u32, opt: u32, payload: []u32, from_iop := false, hold: u
 	i := len(sif.held)
 	for i > 0 && sif.held[i - 1].due > due {i -= 1}
 	inject_at(&sif.held, i, Sif_Reply{due, p})
-	if !cpu.in_interrupt {cpu.next_event = min(cpu.next_event, due)}
+	if !cpu.in_interrupt {cpu.state.next_event = min(cpu.state.next_event, due)}
 }
 
 // The due of the last RPC_END held back (sif_reply's hold) that answers a
@@ -311,13 +311,13 @@ sif_queue :: proc(p: []u8, from_iop: bool) {
 		for i > 0 && sif.replies[i - 1].due > due {i -= 1}
 	}
 	inject_at(&sif.replies, i, Sif_Reply{due, p})
-	if !cpu.in_interrupt {cpu.next_event = min(cpu.next_event, due)}
+	if !cpu.in_interrupt {cpu.state.next_event = min(cpu.state.next_event, due)}
 }
 
 // The EE freed what held a due reply (SIF0's D_STAT bit, the receive
 // buffer): deliver it now, not at the next event.
 sif_wake :: proc() {
-	if !cpu.in_interrupt && sif_next_ee() <= cpu.state.cycles {cpu.next_event = cpu.state.cycles}
+	if !cpu.in_interrupt && sif_next_ee() <= cpu.state.cycles {cpu.state.next_event = cpu.state.cycles}
 }
 
 // The EE cycle the next queued or held reply may arrive at, max(u64) with
@@ -358,7 +358,7 @@ sif_pump :: proc() {
 // what tells them apart.
 @(private)
 sif_unknown :: proc(pc: u32, kind: core.Compat_Call, id: u32, sub: u32 = 0, client: u32 = 0) {
-	core.compat_unknown(kind, id, sub, pc = pc, ra = u32(cpu.state.r[31].d[0]), client = client)
+	core.compat_unknown(kind, id, sub, pc = pc, ra = u32(cpu.reg(&cpu.state.r, 31).d[0]), client = client)
 }
 
 SIF_BIND_SIDS :: 16
@@ -735,7 +735,7 @@ fileio_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
 		copy(mem.ram_slice(w[4], u32(got)), tmp[:got])
 		gd_file_load(.Ee, f.file, pos, w[4], tmp[:got])
 		result = i32(got)
-		if f.rom == nil {hold = cd_read_ee(u32((got + DISC_SECTOR - 1) / DISC_SECTOR))}
+		if f.rom == nil {hold = CD_READ_EE}
 	case 3: // WRITE {hdr, fd, buffer, size, unaligned size, data...}: read-only disc
 		result = -EBADF
 	case 4: // SEEK {hdr, fd, offset, whence, slot}
@@ -839,6 +839,40 @@ disc_files: map[string]Disc_Host
 Disc_Host :: struct {
 	f:    ^os.File,
 	path: string,
+}
+
+// The paths disc_file_read could not reopen, each reported once (host state).
+@(private)
+disc_reopen_failed: map[string]struct {}
+
+// Close the host files disc_open opened: the next read of a disc file
+// reopens it by its path, as in a new process after a state load. The
+// paths stay allocated, since the emulated state's Disc_Files hold them.
+disc_host_close :: proc() {
+	for _, h in disc_files {os.close(h.f)}
+	clear(&disc_files)
+}
+
+// Whether a disc file of a state file reopens here: by its path under
+// disc_dir, or by its LBA on the disc image open now.
+@(private)
+disc_file_reopens :: proc(file: Disc_File) -> bool {
+	if image.volume != 0 {return file.path == "" && disc.track_of(&image, file.lba) != nil}
+	if file.path == "" {return false}
+	_, _, err := disc_open(file.path)
+	return err == nil
+}
+
+// A state file's fileio (core.State_Check): each disc file it holds open
+// must reopen in this process, or the load is refused before it starts.
+@(private)
+fileio_state_check :: proc(p: rawptr) -> string {
+	for f in (^type_of(fileio))(p).files {
+		if !f.disc || disc_file_reopens(f.file) {continue}
+		if f.path != "" {return fmt.tprintf("disc file %s cannot reopen", f.path)}
+		return fmt.tprintf("disc file at LBA %d cannot reopen", f.lba)
+	}
+	return ""
 }
 
 @(private)
@@ -1060,7 +1094,14 @@ disc_file_read :: proc(file: Disc_File, pos: i64, buf: []u8, spin := true) -> in
 	if !open {
 		err: os.Error
 		f, _, err = disc_open(file.path) // a state file's, from another process
-		if err != nil {return 0}
+		if err != nil {
+			if file.path not_in disc_reopen_failed {
+				context.allocator = core.host_allocator
+				disc_reopen_failed[strings.clone(file.path)] = {}
+				fmt.eprintln("disc: cannot reopen", file.path)
+			}
+			return 0
+		}
 	}
 	n, _ := os.read_at(f, buf, pos)
 	return max(n, 0)
@@ -1299,7 +1340,7 @@ disc_sectors :: proc(lsn: u32, buf: []u8) {
 
 // cdvdfsv N-commands. The EE library sends them without waiting and learns
 // of completion from the RPC end callback. A read's data lands at once, but
-// its RPC_END waits for the drive's read time (cd_read_ee): a game that
+// its RPC_END waits a read's time (CD_READ_EE): a game that
 // starts a read and then records what it started must see the end after.
 @(private)
 cdvd_ncmd_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
@@ -1312,7 +1353,7 @@ cdvd_ncmd_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
 		}
 		if cpu.debug >= 1 {fmt.eprintfln("cdvd: read lsn %x sectors %d -> %08x", w[0], w[1], w[2])}
 		disc_read(w[0], w[1], w[2])
-		sif.call_hold = cd_read_ee(w[1])
+		sif.call_hold = CD_READ_EE
 		// The data went straight to the buffer: no unaligned head or tail
 		// for the end callback to copy out of {size1, size2, dest1, dest2}.
 		if w[4] != 0 {
@@ -1335,7 +1376,7 @@ cdvd_ncmd_server :: proc(fno: u32, buf: []u8, send_size: u32) -> bool {
 			disc_sectors(w[0] + k, sector[:])
 			copy(iop_ram_at(w[2] + k * DISC_SECTOR, DISC_SECTOR), sector[:])
 		}
-		sif.call_hold = cd_read_ee(w[1])
+		sif.call_hold = CD_READ_EE
 		w[0] = 1
 	case 0x0e: w[0] = 2 // DiskReady (non-blocking): 2 is ready, 6 not ready
 	case: return false
@@ -1396,6 +1437,10 @@ cdvd_search :: proc(name: string, layer: u8 = 0) -> (file: [0x24]u8, ok: bool) {
 sif_snap :: proc() {
 	core.snap_add(&sif)
 	core.snap_add(&fileio)
+	{
+		context.allocator = core.host_allocator
+		append(&core.state_checks, core.State_Check{&fileio, fileio_state_check})
+	}
 	core.snap_add(&iop_heap_last)
 	core.snap_add(&sys_blocks)
 	core.snap_add(&iop_loader)

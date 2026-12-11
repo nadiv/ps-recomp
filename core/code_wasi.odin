@@ -4,7 +4,7 @@
 // runtime's function table.
 package core
 
-map_code :: proc(code: []u8) -> rawptr {
+map_code :: proc(code: []u8, slots: []u64 = nil, slots_at := 0) -> rawptr {
 	panic("core: no executable memory on wasm")
 }
 

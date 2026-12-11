@@ -38,6 +38,10 @@ funnel: [32]u8
 next: u64
 flags: u8
 seen_ctx: int
+// Two imports for the rdx reuse case, which reads them and stores back
+// what imp_a holds.
+imp_a := [2]u32{0x1111_0a0a, 0x3333_0a0a}
+imp_b := [2]u32{0x2222_0b0b, 0x4444_0b0b}
 
 Kind :: enum u8 {
 	Const, // imm
@@ -341,11 +345,11 @@ vec_ref :: proc(op: native.Vop, d, s: [4]u32) -> [4]u32 {
 	rh: [8]i16
 	r4: [4]u32
 	switch op {
-	case .Or:
+	case .Or, .Orf:
 		return d | s
 	case .Nor:
 		return ~(d | s)
-	case .And:
+	case .And, .Andf:
 		return d & s
 	case .Andn:
 		return s &~ d
@@ -374,7 +378,7 @@ vec_ref :: proc(op: native.Vop, d, s: [4]u32) -> [4]u32 {
 	case .Gt32:
 		for k in 0 ..< 4 {r4[k] = max(u32) if i32(d[k]) > i32(s[k]) else 0}
 		return r4
-	case .Xor:
+	case .Xor, .Xorf:
 		return d ~ s
 	case .Gt16:
 		for k in 0 ..< 8 {rh[k] = -1 if dh[k] > sh[k] else 0}
@@ -943,6 +947,38 @@ build_main :: proc() {
 		native.bind(&a, skip)
 		native.state_store(&a, add(c), f)
 	}
+	// The same as a jump over a jmp (jcc L1; jmp L2; L1:), which x64_relax
+	// makes one inverted jump to L2, and then a jmp to its own end, which it
+	// drops.
+	for c in brs {
+		f: native.Reg = .LD if c.d != .LD else .T
+		load_vals()
+		native.state_load(&a, c.d, IN0)
+		taken, past, next := native.new_label(&a), native.new_label(&a), native.new_label(&a)
+		native.mov_imm(&a, f, 1)
+		branch(c, taken)
+		native.jmp(&a, past)
+		native.bind(&a, taken)
+		native.mov_imm(&a, f, 0)
+		native.bind(&a, past)
+		native.jmp(&a, next)
+		native.bind(&a, next)
+		native.state_store(&a, add(c), f)
+	}
+	// A label at the jmp after a jump keeps both as they are: a jump to that
+	// label goes on to the jmp's target.
+	{
+		inside, over, past := native.new_label(&a), native.new_label(&a), native.new_label(&a)
+		native.mov_imm(&a, .B, 4)
+		native.jmp(&a, inside)
+		native.br_zero(&a, .T, over) // never runs
+		native.bind(&a, inside)
+		native.jmp(&a, past)
+		native.bind(&a, over)
+		native.mov_imm(&a, .B, 9) // never runs
+		native.bind(&a, past)
+		native.state_store(&a, add({kind = .Const, imm = 4}), .B)
+	}
 	// Taken or not, a branch changes no register.
 	for c in brs {
 		load_vals()
@@ -951,6 +987,33 @@ build_main :: proc() {
 		native.bind(&a, skip)
 		check_kept({})
 	}
+
+	// An import access reuses the address an earlier one left in rdx
+	// (x86-64), until a mul_wide, a call or a label a jump reaches: each
+	// load below would read the other import if one of them kept it.
+	native.mov_imm(&a, .A, imp_a[0])
+	native.imp_store(&a, "imp_a", .A)
+	native.imp_load(&a, .B, "imp_a")
+	native.state_store(&a, add({kind = .Const, imm = imp_a[0]}), .B)
+	native.imp_load(&a, .B, "imp_b")
+	native.state_store(&a, add({kind = .Const, imm = imp_b[0]}), .B)
+	native.imp_load(&a, .B, "imp_a", 4)
+	native.state_store(&a, add({kind = .Const, imm = imp_a[1]}), .B)
+	load_vals()
+	native.mul_wide(&a, false, add({kind = .Any}), add({kind = .Any}), .A, .B)
+	native.imp_load(&a, .B, "imp_a")
+	native.state_store(&a, add({kind = .Const, imm = imp_a[0]}), .B)
+	native.imp_load(&a, .B, "imp_b")
+	native.call(&a, "f3", .A, .B, .C) // x86-64 SysV: the third in rdx
+	native.imp_load(&a, .B, "imp_b", 4)
+	native.state_store(&a, add({kind = .Const, imm = imp_b[1]}), .B)
+	native.imp_load(&a, .B, "imp_a")
+	jumped := native.new_label(&a)
+	native.jmp(&a, jumped)
+	native.imp_load(&a, .B, "imp_b") // never runs
+	native.bind(&a, jumped)
+	native.imp_load(&a, .B, "imp_b", 4)
+	native.state_store(&a, add({kind = .Const, imm = imp_b[1]}), .B)
 
 	// A backward jump: B = 3 * (IN0 & 15).
 	native.state_load(&a, .T, IN0)
@@ -1041,6 +1104,12 @@ build_vec :: proc() {
 		run(op, .V0, .V1, p, q)
 		run(op, .V1, .V0, p, q)
 	}
+	// vec_op_field: the field at q as the op's operand (x64: in memory).
+	for op in ([?]native.Vop{.Andf, .Orf, .Xorf}) {
+		native.vec_load(&a, .V0, p)
+		native.vec_op_field(&a, op, .V0, .V1, q)
+		native.vec_store(&a, add_vec({kind = .Vec, v = op}), .V0)
+	}
 	// Min32p, of the vectors min32p_in gives, src with itself too.
 	for n in u32(0) ..< 2 {
 		mp := add_vec({kind = .Any})
@@ -1107,6 +1176,77 @@ build_early :: proc() {
 	native.state_store_imm(&a, slot, 2)
 }
 
+// A third function, which keeps import pinned in a register: on x86-64
+// that register points PIN_BIAS past it (Asm.pin_bias), and a disp8 from
+// it reaches offsets 416 to 671. Its loads take fields at both ends of
+// that reach and just outside it; its stores and vector copies move fields
+// in and out of it, which the host checks in pinned after each run.
+PIN_SLOT :: "pinned+544"
+PIN_BIAS :: 544
+PIN_LOADS := [?]u32{412, 416, 668, 672}
+pinned: [176]u32
+
+pin_word :: proc(o: u32) -> u32 {return o * 0x0100_0193 + 7}
+
+// The bytes of x86-64's mov r10d, [r15 + o - PIN_BIAS]: a disp8 in
+// reach, else a disp32.
+pin_load_size :: proc(o: u32) -> int {
+	d := int(o) - PIN_BIAS
+	return 4 if d >= -128 && d < 128 else 7
+}
+
+build_pinned :: proc() {
+	x64 := a.arch == .X64_SysV || a.arch == .X64_Win
+	loads := PIN_LOADS
+	for o in loads {
+		at := len(a.code)
+		native.imp_load(&a, .B, "pinned", o)
+		if x64 && len(a.code) - at != pin_load_size(o) {
+			fmt.eprintfln("pinned load at %d: %d bytes of code, want %d", o, len(a.code) - at, pin_load_size(o))
+			os.exit(1)
+		}
+		native.state_store(&a, add({kind = .Const, imm = pin_word(o)}), .B)
+	}
+	if x64 {
+		// The last byte of the reach, a disp8 of 127 (x86-64 loads it
+		// unaligned).
+		at := len(a.code)
+		native.imp_load(&a, .B, "pinned", 671)
+		if len(a.code) - at != 4 {
+			fmt.eprintfln("pinned load at 671: %d bytes of code, want 4", len(a.code) - at)
+			os.exit(1)
+		}
+		w := pin_word(668) >> 24 | pin_word(672) << 8
+		native.state_store(&a, add({kind = .Const, imm = w}), .B)
+	}
+	// Vector copies, out of reach to in and in to out, then through an
+	// index (vec_ldst_at).
+	native.vec_load(&a, .V1, 400, "pinned")
+	native.vec_store(&a, 656, .V1, "pinned")
+	native.vec_load(&a, .V2, 416, "pinned")
+	native.vec_store(&a, 688, .V2, "pinned")
+	native.mov_imm(&a, .A, 432)
+	native.vec_ldst_at(&a, .V1, "pinned", false)
+	native.mov_imm(&a, .A, 384)
+	native.vec_ldst_at(&a, .V1, "pinned", true)
+	native.mov_imm(&a, .A, 0xa1)
+	native.imp_store(&a, "pinned", .A, 412)
+	native.mov_imm(&a, .A, 0xa2)
+	native.imp_store(&a, "pinned", .A, 672)
+}
+
+// What pinned holds after build_pinned's function runs.
+pinned_want :: proc() -> (w: [176]u32) {
+	for &v, k in w {v = pin_word(u32(k) * 4)}
+	for k in 0 ..< 4 {
+		w[656 / 4 + k] = pin_word(400 + u32(k) * 4)
+		w[688 / 4 + k] = pin_word(416 + u32(k) * 4)
+		w[384 / 4 + k] = pin_word(432 + u32(k) * 4)
+	}
+	w[412 / 4], w[672 / 4] = 0xa1, 0xa2
+	return
+}
+
 CACHED := [?]u32{IN0, IN1, CA, CB}
 
 VECTORS := [?][2]u32 {
@@ -1134,23 +1274,36 @@ main :: proc() {
 	early_at := native.func_begin(&a, "state")
 	build_early()
 	native.func_end(&a)
+	native.pin_import(&a, PIN_SLOT)
+	pinned_at := native.func_begin(&a, "state")
+	build_pinned()
+	native.func_end(&a)
+	native.pin_import(&a, "")
 
 	ovl := native.Blob_Ovl{addr = 0x80100010, slot = 0x80100000, id = 0x1234, sig = {1, 2, 3, 4}, off = u32(early_at)}
-	// Two VU spans and a processor's over four ranges, three of them equal
-	// in pairs: the pool holds each distinct range once.
-	w0, w1 := [?]u32{1, 2, 3, 4}, [?]u32{5, 6}
+	// Two VU spans and a processor's over five ranges, four of them equal
+	// in pairs: the pool holds each distinct range once. The one at 4 agrees
+	// with w0 where they overlap and goes on from it; the one at 8 does not.
+	w0, w1, w2 := [?]u32{1, 2, 3, 4}, [?]u32{5, 6}, [?]u32{2, 3, 4, 9}
 	spans := [?]native.Blob_Span {
-		{kind = .Vu1, off = u32(early_at), ranges = {{pc = 0, words = w0[:]}, {pc = 0x100, words = w0[:]}}},
+		{kind = .Vu1, off = u32(early_at), ranges = {{pc = 0, words = w0[:]}, {pc = 0x100, words = w0[:]}, {pc = 4, words = w2[:]}}},
 		{kind = .Vu0, off = u32(main_at), ranges = {{pc = 8, words = w1[:]}}},
 		{kind = .Psx, entry = 0x80100044, off = u32(main_at), ranges = {{pc = 0x80100040, words = w1[:]}}},
 	}
-	blob := native.make_blob(&a, {{addr = 0x80010000, off = u32(main_at)}}, {ovl}, spans[:])
+	blob := native.make_blob(&a, {{addr = 0x80010000, off = u32(main_at)}, {addr = 0x80010100, off = u32(pinned_at)}}, {ovl}, spans[:])
+	// finish shortens jumps (x86-64): the blob has the offsets it moved to.
+	main_at, early_at = native.code_offset(&a, main_at), native.code_offset(&a, early_at)
+	pinned_at = native.code_offset(&a, pinned_at)
+	ovl.off = u32(early_at)
 
 	p :: proc(v: rawptr) -> u64 {return u64(uintptr(v))}
 	imports: map[string]u64
 	imports["state"] = p(&state)
 	imports["next"] = p(&next)
 	imports["flags"] = p(&flags)
+	imports["imp_a"] = p(&imp_a)
+	imports["imp_b"] = p(&imp_b)
+	imports["pinned"] = p(&pinned)
 	imports["f0"] = p(rawptr(f0))
 	imports["f3"] = p(rawptr(f3))
 	imports["fc"] = p(rawptr(fc))
@@ -1179,18 +1332,19 @@ main :: proc() {
 		os.exit(1)
 	}
 	o := code.ovls[0]
-	if len(code.funcs) != 1 || code.funcs[0] != (core.Native_Func{0x80010000, u32(main_at)}) || len(code.ovls) != 1 ||
+	if len(code.funcs) != 2 || code.funcs[0] != (core.Native_Func{0x80010000, u32(main_at)}) ||
+	   code.funcs[1] != (core.Native_Func{0x80010100, u32(pinned_at)}) || len(code.ovls) != 1 ||
 	   o.addr != ovl.addr || o.slot != ovl.slot || o.id != ovl.id || o.sig != ovl.sig || o.off != ovl.off {
 		fmt.eprintln("blob tables do not round-trip:", code.funcs, code.ovls)
 		os.exit(1)
 	}
 	want_spans := [?]core.Native_Span {
-		{.Vu1, 0, u32(early_at), 0, 2},
-		{.Vu0, 0, u32(main_at), 2, 1},
-		{.Psx, 0x80100044, u32(main_at), 3, 1},
+		{.Vu1, 0, u32(early_at), 0, 3},
+		{.Vu0, 0, u32(main_at), 3, 1},
+		{.Psx, 0x80100044, u32(main_at), 4, 1},
 	}
-	want_ranges := [?]core.Native_Range{{0, 4, 0}, {0x100, 4, 0}, {8, 2, 4}, {0x80100040, 2, 4}}
-	want_pool := [?]u32{1, 2, 3, 4, 5, 6}
+	want_ranges := [?]core.Native_Range{{0, 4, 0}, {0x100, 4, 0}, {4, 4, 1}, {8, 2, 5}, {0x80100040, 2, 5}}
+	want_pool := [?]u32{1, 2, 3, 4, 9, 5, 6}
 	if !slice.equal(code.spans, want_spans[:]) || !slice.equal(code.ranges, want_ranges[:]) || !slice.equal(code.pool, want_pool[:]) {
 		fmt.eprintln("blob span tables do not round-trip:", code.spans, code.ranges, code.pool)
 		os.exit(1)
@@ -1198,6 +1352,8 @@ main :: proc() {
 	bad_blobs(blob, imports)
 	run_main := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
 	run_early := cast(proc())rawptr(code.base + uintptr(code.ovls[0].off))
+	run_pinned := cast(proc())rawptr(code.base + uintptr(code.funcs[1].off))
+	pin_want := pinned_want()
 
 	failed := 0
 	for v in VECTORS {
@@ -1218,8 +1374,14 @@ main :: proc() {
 		far_wide = FAR_WIDE
 		seen_ctx = 0
 		context.user_index = 77
+		for &v, k in pinned {v = pin_word(u32(k) * 4)}
 		run_main()
 		run_early()
+		run_pinned()
+		if pinned != pin_want {
+			fmt.eprintfln("%08x %08x: pinned import after its function: %x, want %x", x, y, pinned, pin_want)
+			failed += 1
+		}
 		// The end of a function writes the cached fields back.
 		if state.w[IN0 / 4] != x || state.w[IN1 / 4] != y || state.w[CA / 4] != x || state.w[CB / 4] != 0xbeef {
 			fmt.eprintfln("%08x %08x: cached fields not written back: %x", x, y, state.w[4:8])

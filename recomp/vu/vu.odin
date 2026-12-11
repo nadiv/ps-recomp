@@ -25,12 +25,14 @@
 // exit can see them, and on either unit each pair shifts only the older
 // flag values that a later read or an exit can see (program.odin). VU1
 // status is computed the same way, but only when some VU1 program reads it
-// (FSEQ, FSAND or FSOR; program.odin reads_status): nothing else on the
+// (FSEQ, FSAND or FSOR, which compiled code reads in old_status[2] as the
+// interpreter does; program.odin reads_status): nothing else on the
 // gate discs reads it, and the runtime makes a compat row of any read that
 // comes after such code (vu1_status_read). Its sticky bits keep every
 // write, so then every upper op before a
-// read or an exit computes it. On VU0 the EE reads MAC and status with CFC2
-// after a program, so both are always computed, as for macro instructions.
+// read or an exit computes it. VU0 status is the same, with VU0's
+// programs' reads: an EE CFC2 of it after code that dropped it is a compat
+// row too (vu0_status_read).
 //
 // The same upper ops, and the register-only lower ops, also serve the EE
 // recompiler as VU0 macro instructions (emit_macro), where CFC2 can read MAC
@@ -299,6 +301,9 @@ emit_macro :: proc(w: u32) -> (code: string, ok: bool) {
 	switch {
 	case fn < 0x30 || (fn >= 0x3c && sp < 0x30):
 		if emit_upper(&sb, w, .Mac_Status, nil) {return}
+		// Z, S, U and O written whole: no longer stale after a VU0 program
+		// whose code did not keep them (vu.vu0_status_stale).
+		if strings.contains(strings.to_string(sb), "put_status(v)") {flags = "vu.vu0_status_stale &~= 0xf; "}
 	case fn == 0x38: return fmt.tprintf("vu.vu0_call_micro(0x%x)", ((w >> 6) & 0x7fff) * 8), true // VCALLMS
 	case fn == 0x39: return "vu.vu0_call_micro(vu.vu0.cmsar * 8)", true // VCALLMSR
 	case fn < 0x3c:
@@ -396,6 +401,7 @@ emit_lower :: proc(sb: ^strings.Builder, lw, pc: u32, mem: string, q := "v.q_nex
 	fsf := (lw >> 21) & 3
 	imm11 := u16(i16(u16(lw & 0x7ff) << 5) >> 5)
 	imm15 := u16(((lw >> 10) & 0x7800) | (lw & 0x7ff))
+	imm12 := ((lw >> 10) & 0x800) | (lw & 0x7ff)
 	imm24 := lw & 0xffffff
 	L := lanes(dest)
 	// Lane k of src to lane k of dst for the dest lanes; all four as one
@@ -473,6 +479,10 @@ emit_lower :: proc(sb: ^strings.Builder, lw, pc: u32, mem: string, q := "v.q_nex
 	case 0x11: fmt.sbprintfln(sb, "\t\t\tv.clip = 0x%x", imm24) // FCSET
 	case 0x12: fmt.sbprintfln(sb, "\t\t\tvi[1] = u16(v.old_clip[2] & 0x%x != 0)", imm24) // FCAND
 	case 0x13: fmt.sbprintfln(sb, "\t\t\tvi[1] = u16((v.old_clip[2] | 0x%x) & 0xffffff == 0xffffff)", imm24) // FCOR
+	// Status the same, in old_status[2], sticky bits included.
+	case 0x14: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_status[2] & 0xfff == 0x%x)", it, imm12)} // FSEQ
+	case 0x16: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_status[2] & 0x%x)", it, imm12)} // FSAND
+	case 0x17: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16((v.old_status[2] | 0x%x) & 0xfff == 0xfff)", it, imm12)} // FSOR
 	case 0x18: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_mac[2] & 0xffff == u32(vi[%d]))", it, is)} // FMEQ
 	case 0x1a: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16(v.old_mac[2]) & vi[%d]", it, is)} // FMAND
 	case 0x1b: if it != 0 {fmt.sbprintfln(sb, "\t\t\tvi[%d] = u16((v.old_mac[2] | u32(vi[%d])) & 0xffff == 0xffff)", it, is)} // FMOR
@@ -603,9 +613,9 @@ FLAG_NAME := [Flag]string {
 
 // Emit pair p at pc, without its branch. Counts the halves that call the
 // interpreter in slow, by opcode. known, when not nil, tracks the clamped
-// lanes past it. due: status I and D can be due from the FDIV unit, set
-// once the flag shift has taken the status the pair starts with, as
-// vu.vu_q_due; vu_pair does it for a Slow pair.
+// lanes past it. due: Q, P, and status I and D can be due, landed once the
+// flag shift has taken the status the pair starts with, as vu.vu_resolve;
+// vu_pair does it for a Slow pair.
 @(private = "file")
 emit_pair :: proc(sb: ^strings.Builder, p: Pair, pc: u32, unit: Unit, slow: ^map[string]int, known: ^Known, due: bool) {
 	// The keys outlive the temp allocator, which each program frees.
@@ -661,7 +671,7 @@ emit_pair :: proc(sb: ^strings.Builder, p: Pair, pc: u32, unit: Unit, slow: ^map
 		}
 	}
 	set_due :: proc(sb: ^strings.Builder, due: bool) {
-		if due {fmt.sbprintln(sb, "\t\t\tif v.q_due != 0 {v.status = (v.status &~ 0x30) | v.q_flags | v.q_flags << 6; v.q_due = 0}")}
+		if due {fmt.sbprintln(sb, "\t\t\tvu.vu_resolve(v)")}
 	}
 	if p.mode != .Slow && p.mode != .Lower_First {
 		shift(sb, p)
@@ -734,56 +744,42 @@ emit_branch :: proc(sb: ^strings.Builder, lw, pc, mask: u32, delayed: bool) {
 }
 
 // emit_pair, with the FDIV unit's and the EFU's latency around it for the
-// waits it starts with, w (demand_waits), as the runtime's vu_before and
-// vu_tick: before the pair a stall for a WAITQ, DIV-family op, WAITP or
-// EFU op (vu.vu_wait shifts the flags and moves Q and P on), and an EFU
-// op's landing of the pending P; after it, an issue starts its wait, a
-// pending one moves on, and a Q wait dropping to Q_FLAGS makes status I and
-// D due, for the next pair to set after its stall (emit_pair). vu_pair runs
-// all of it for a Slow pair.
+// waits it starts with, w (demand_waits), as the runtime's vu_before: a
+// stall for a WAITQ, DIV-family op, WAITP or EFU op (vu.vu_wait shifts the
+// flags), and an EFU op's landing of the pending P; in the pair, what is
+// due lands (emit_pair); after it, an issue starts its wait, as
+// vu.vu_q_issue and vu_p_issue. vu_pair runs all of it for a Slow pair.
+// Plain where native_program specializes: this code is a test's.
 @(private = "file")
 emit_wait_pair :: proc(sb: ^strings.Builder, p: Pair, pc: u32, unit: Unit, slow: ^map[string]int, known: ^Known, w: Waits) {
 	slow_pair := p.mode == .Slow && !p.ibit
 	// The pair's cycle, as the interpreter counts it (vu_interp), for the
-	// GIF's reads of a kicked packet (vu.vu1_kick_store).
-	if unit == .VU1 && kick_timed {fmt.sbprintln(sb, "\t\t\tv.cycle += 1")}
-	mid, stalls := stall_waits(p, w)
+	// GIF's reads of a kicked packet (vu.vu1_kick_store) and the cycles Q
+	// and P land at.
+	if (unit == .VU1 && kick_timed) || emit_issues {fmt.sbprintln(sb, "\t\t\tv.cycle += 1")}
+	_, stalls := stall_waits(p, w)
 	if !slow_pair && stalls &~ 1 != 0 {
 		known_stall := stalls & (stalls - 1) == 0
 		s := intrinsics.count_trailing_zeros(stalls)
 		switch {
 		case known_stall: fmt.sbprintfln(sb, "\t\t\tvu.vu_wait(v, %d)", s)
-		case q_waits(p): fmt.sbprintln(sb, "\t\t\tif v.q_wait != 0 {vu.vu_wait(v, v.q_wait)}")
-		case: fmt.sbprintln(sb, "\t\t\tif v.p_wait > 1 {vu.vu_wait(v, v.p_wait - 1)}")
+		case q_waits(p): fmt.sbprintln(sb, "\t\t\tif v.pend & 1 != 0 && i32(v.q_at - v.cycle) > 0 {vu.vu_wait(v, v.q_at - v.cycle)}")
+		case: fmt.sbprintln(sb, "\t\t\tif v.pend & 4 != 0 && i32(v.p_at - v.cycle) > 1 {vu.vu_wait(v, v.p_at - v.cycle - 1)}")
 		}
 	}
-	if !slow_pair && p_issue(p) != 0 && w.p != 1 {
-		fmt.sbprintln(sb, "\t\t\tif v.p_wait != 0 {v.p, v.p_wait = v.p_next, 0}")
+	if !slow_pair && p_issue(p) != 0 {
+		fmt.sbprintln(sb, "\t\t\tif v.pend & 4 != 0 {v.p = v.p_next; v.pend &~= 4}")
 	}
-	emit_pair(sb, p, pc, unit, slow, known, !slow_pair && q_due(p, w))
+	emit_pair(sb, p, pc, unit, slow, known, !slow_pair && emit_issues)
 	if slow_pair {return}
-	mid = issue_waits(p, mid)
-	tick :: proc(sb: ^strings.Builder, m: u64, wait, next, reg: string, flags: bool) {
-		if m == 1 {return} // none pending
-		if m & 1 == 0 && m & (m - 1) == 0 { // one wait, known
-			left := intrinsics.count_trailing_zeros(m) - 1
-			if left == 0 {
-				fmt.sbprintfln(sb, "\t\t\tv.%s, v.%s = v.%s, 0", reg, wait, next)
-				return
-			}
-			fmt.sbprintfln(sb, "\t\t\tv.%s = %d", wait, left)
-			if flags && left == Q_FLAGS {fmt.sbprintln(sb, "\t\t\tv.q_due = 1")}
-			return
-		}
-		fmt.sbprintf(sb, "\t\t\tif v.%s != 0 {{v.%s -= 1; if v.%s == 0 {{v.%s = v.%s}", wait, wait, wait, reg, next)
-		if flags && m & (u64(1) << (Q_FLAGS + 1)) != 0 {
-			fmt.sbprintf(sb, " else if v.%s == %d {{v.q_due = 1}", wait, Q_FLAGS)
-		}
-		fmt.sbprintln(sb, "}")
-	}
-	tick(sb, mid.q, "q_wait", "q_next", "q", true)
-	tick(sb, mid.p, "p_wait", "p_next", "p", false)
+	if l := q_issue(p); l != 0 {fmt.sbprintfln(sb, "\t\t\tv.q_at = v.cycle + %d; v.pend |= 3", l)}
+	if l := p_issue(p); l != 0 {fmt.sbprintfln(sb, "\t\t\tv.p_at = v.cycle + %d; v.pend |= 4", l)}
 }
+
+// Whether the program emit_program compiles issues a DIV-family or EFU op:
+// its pairs count Vu.cycle and land what is due.
+@(private = "file")
+emit_issues: bool
 
 @(private = "file")
 emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, entries: []u32, unit: Unit, status: u32, slow: ^map[string]int, timed: bool) {
@@ -794,6 +790,10 @@ emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, en
 	pairs, target := analyze(words, ext, entries, unit, status)
 	delayed, enter := delay_pairs(pairs, ext)
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
+	emit_issues = false
+	for p, i in pairs {
+		if in_ext(ext, i) && (q_issue(p) != 0 || p_issue(p) != 0) {emit_issues = true}
+	}
 	// A pair reached only by falling through from one whose known lanes
 	// are not KNOWN_NONE gets no case label, so the lanes carry into it.
 	// Without entries (emit_micro's default) every pair keeps its label.
@@ -845,7 +845,7 @@ emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, en
 			switch p.lap {
 			case .None:
 			case .Back:
-				fmt.sbprintfln(sb, "\t\t\t\tif lap == 0x%04x && v.q_wait | v.p_wait | v.q_due == 0 {{return 0x%04x, .Park}", p.head, p.head)
+				fmt.sbprintfln(sb, "\t\t\t\tif lap == 0x%04x && vu.vu_settled(v) {{return 0x%04x, .Park}", p.head, p.head)
 				fmt.sbprintfln(sb, "\t\t\t\tlap = 0x%04x", p.head)
 			case .Exit:
 				fmt.sbprintln(sb, "\t\t\t\tlap = ~u32(0)")
@@ -891,13 +891,13 @@ emit_program :: proc(sb: ^strings.Builder, n: int, words: []u32, ext: []bool, en
 // the package header and helpers, as emit_head. Counts the
 // pair halves that call the interpreter in slow, by opcode. With entries, it
 // is compiled as a captured image entered only there, eliding clamps as
-// VU_CLAMP_ELIDE says. status: the status bits VU1 keeps (status_kept);
-// VU0 keeps them all. VU1 counts its pairs and tests a pending kick
+// VU_CLAMP_ELIDE says. status: the status bits the unit keeps
+// (status_kept). VU1 counts its pairs and tests a pending kick
 // before its stores whether or not the program kicks, so tests/vu_micro
 // compares the count.
 emit_micro :: proc(n: int, words: []u32, unit: Unit, status: u32, slow: ^map[string]int, entries: []u32 = nil) -> string {
 	sb := strings.builder_make()
-	emit_program(&sb, n, words, nil, entries, unit, unit == .VU0 ? STATUS_ALL : status, slow, timed = true)
+	emit_program(&sb, n, words, nil, entries, unit, status, slow, timed = true)
 	return strings.to_string(sb)
 }
 
@@ -935,7 +935,7 @@ generate :: proc(img: mips.Image, out_dir, runtime, capture: string, unit: Unit,
 		for r, k in ranges(p.ext) {
 			fmt.sbprintf(&sb, "%s{{0x%04x, code_%d_%d[:]}}", k == 0 ? "" : ", ", r[0] * 8, n, k)
 		}
-		if unit == .VU1 {fmt.sbprintfln(&sb, "}, run_%d, 0x%03x)", n, status)} else {fmt.sbprintfln(&sb, "}, run_%d)", n)}
+		fmt.sbprintfln(&sb, "}, run_%d, 0x%03x)", n, status)
 	}
 	fmt.sbprintln(&sb, "}\n")
 	pairs := 0

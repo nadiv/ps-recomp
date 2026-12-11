@@ -4,7 +4,6 @@
 package psx_native
 
 import "core:fmt"
-import "core:os"
 
 import "ps:core"
 import cpu "../cpu"
@@ -16,12 +15,12 @@ import cpu "../cpu"
 // the reason printed, when the blob cannot be used; none of it is then
 // loaded, and the mods are interpreted. Its code is never freed.
 load_mods :: proc(path: string) -> bool {
-	blob, err := os.read_entire_file(path, context.allocator)
+	blob, err := core.blob_read(path)
 	if err != nil {
 		fmt.eprintfln("mods: %s: %v", path, err)
 		return false
 	}
-	defer delete(blob)
+	defer core.blob_free(blob)
 	m := imports()
 	m["io.run_events"] = u64(uintptr(rawptr(run_events)))
 	code, msg := core.native_load(blob, m)

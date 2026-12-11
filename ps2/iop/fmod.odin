@@ -193,7 +193,7 @@ fmod_command :: proc(cid, opt, a: u32) {
 	case 0x03: sfx_volume = clamp(i32(p[0]), 0, 255)
 	case 0x08: result = 0 // memory stats
 	case 0x09: result = sample_load(p[0], p[1], p[2], p[3], p[4])
-	case 0x0b: sample_free(p[0])
+	case 0x0b: sample_release(p[0])
 	case 0x0f: // Sample_SetMode(sample, mode): the loop mode; no reply
 		if s := sample_get(p[0]); s != nil {
 			if loop := p[1] & 7; loop != 0 {s.mode = s.mode &~ 7 | loop}
@@ -365,7 +365,7 @@ sample_add :: proc(s: ^Sample, index: u32 = 0xffffffff) -> u32 {
 		for x, i in samples {if x == nil {slot = i; break}}
 	}
 	if slot >= len(samples) {resize(&samples, slot + 1)}
-	if samples[slot] != nil {sample_destroy(samples[slot])}
+	sample_release(u32(slot) | SAMPLE_TAG)
 	samples[slot] = s
 	return u32(slot) | SAMPLE_TAG
 }
@@ -384,6 +384,27 @@ sample_free :: proc(h: u32) {
 		sample_destroy(s)
 		samples[h &~ 0xff000000] = nil
 	}
+}
+
+// FSOUND_Sample_Free, in retail's order: the channels playing the sample
+// stop and songs drop their handle to it, then it is freed. A stream's
+// subsound belongs to the stream, which reads it until Stream_Close frees
+// it: freeing one only stops the stream's playback of it.
+@(private = "file")
+sample_release :: proc(h: u32) {
+	s := sample_get(h)
+	if s == nil {return}
+	for st in streams {
+		if st == nil {continue}
+		for e in st.subs {
+			if e.sample != s {continue}
+			if st.subs[st.sub].sample == s {stream_stop(st)}
+			for &v in voices {if v.sample == s {v = {}}}
+			return
+		}
+	}
+	for song in songs {if song != nil {for &sh in song.samples {if sh == h {sh = 0}}}}
+	sample_free(h)
 }
 
 // IOP memory, or the file named by an IOP string, at offset/length.
@@ -561,7 +582,13 @@ stream_select :: proc(st: ^Stream, sub: int) {
 @(private = "file")
 stream_destroy :: proc(st: ^Stream) {
 	stream_stop(st)
-	for h in st.handles {sample_free(h)}
+	// The stream frees its own samples; a handle's slot is cleared only
+	// while it still names that sample (an indexed Sample_Load may have
+	// taken the slot).
+	for e, i in st.subs {
+		if sample_get(st.handles[i]) == e.sample {samples[st.handles[i] &~ 0xff000000] = nil}
+		sample_destroy(e.sample)
+	}
 	delete(st.handles)
 	delete(st.subs)
 	delete(st.name)

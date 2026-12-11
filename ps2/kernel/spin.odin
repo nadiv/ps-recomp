@@ -66,7 +66,7 @@ spin_threads_same :: proc() -> bool {
 		if t == nil {continue}
 		was := &saved.t[i]
 		if t.status != was.status || t.prio != was.prio || t.wait != was.wait || t.wait_id != was.wait_id || t.wait_result != was.wait_result || t.wakeups != was.wakeups || t.syscall_pc != was.syscall_pc {return false}
-		if !runtime.memory_equal(&t.regs, &was.regs, cpu.STATE_BYTES) {return false}
+		if !runtime.memory_equal(&t.regs.r, &was.regs.r, cpu.STATE_BYTES) {return false}
 		if t.seq != was.seq && t.seq - was.seq != d {return false}
 	}
 	for t, i in threads {

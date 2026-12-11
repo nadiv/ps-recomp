@@ -11,12 +11,14 @@ foreign kernel32 {
 	FlushInstructionCache :: proc(process: win.HANDLE, base: rawptr, size: uint) -> win.BOOL ---
 }
 
-// `code` copied into new memory that can run and not be written.
-map_code :: proc(code: []u8) -> rawptr {
+// `code` copied into new memory that can run and not be written, with
+// slots written at slots_at as code_slots does.
+map_code :: proc(code: []u8, slots: []u64 = nil, slots_at := 0) -> rawptr {
 	n := uint(code_size(len(code)))
 	page := win.VirtualAlloc(nil, n, win.MEM_RESERVE | win.MEM_COMMIT, win.PAGE_READWRITE)
 	ensure(page != nil, "code memory")
 	copy(([^]u8)(page)[:len(code)], code)
+	code_slots(([^]u8)(page)[:len(code)], slots, slots_at)
 	old: win.DWORD
 	ensure(win.VirtualProtect(page, n, win.PAGE_EXECUTE_READ, &old) == true, "code memory")
 	FlushInstructionCache(win.GetCurrentProcess(), page, n)

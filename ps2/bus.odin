@@ -31,7 +31,7 @@ hw_read :: proc(addr: u32, size: int) -> u64 {
 			ipu.ipu_pump()
 			return u64(mem.dmac_stat)
 		case 0x3020: // GIF_STAT
-			v := u64(gif.gif_stat(u32(cpu.state.r[31].d[0]))) >> ((u64(o) & 3) * 8)
+			v := u64(gif.gif_stat(u32(cpu.reg(&cpu.state.r, 31).d[0]))) >> ((u64(o) & 3) * 8)
 			return size == 8 ? v : v & ((u64(1) << (u64(size) * 8)) - 1)
 		case 0xf000: return u64(mem.intc_stat)
 		case 0xf010: return u64(mem.intc_mask)

@@ -133,17 +133,17 @@ put_loop :: proc(first: u32) {
 @(private = "file")
 run :: proc() -> (u32, bool) {
 	cpu.state.r = {}
-	cpu.state.r[4].d[0], cpu.state.r[5].d[0], cpu.state.r[29].d[0], cpu.state.r[31].d[0] = 3, 5, 0x001ff000, RA
+	cpu.reg(&cpu.state.r, 4).d[0], cpu.reg(&cpu.state.r, 5).d[0], cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = 3, 5, 0x001ff000, RA
 	calls := cpu.learned_calls
 	cpu.call(LOOP)
-	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
+	return u32(cpu.reg(&cpu.state.r, 2).d[0]), cpu.learned_calls != calls
 }
 
 // Call SLOT_RA: the registers it leaves, and whether a learned function ran it.
 @(private = "file")
 run_slot_ra :: proc() -> (type_of(cpu.state.r), bool) {
 	cpu.state.r = {}
-	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = 0x001ff000, RA
+	cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = 0x001ff000, RA
 	calls := cpu.learned_calls
 	cpu.call(SLOT_RA)
 	return cpu.state.r, cpu.learned_calls != calls
@@ -153,10 +153,10 @@ run_slot_ra :: proc() -> (type_of(cpu.state.r), bool) {
 @(private = "file")
 run_switch :: proc(c: u64) -> (u32, bool) {
 	cpu.state.r = {}
-	cpu.state.r[4].d[0], cpu.state.r[29].d[0], cpu.state.r[31].d[0] = c, 0x001ff000, RA
+	cpu.reg(&cpu.state.r, 4).d[0], cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = c, 0x001ff000, RA
 	calls := cpu.learned_calls
 	cpu.call(SWITCH)
-	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
+	return u32(cpu.reg(&cpu.state.r, 2).d[0]), cpu.learned_calls != calls
 }
 
 // The switch's run discovered (r5900.learned_func): case 0 a label, case 1
@@ -335,12 +335,12 @@ game :: proc(_: rawptr) {
 	for w, k in CODE_SLOT_RA {put(SLOT_RA + 4 * u32(k), w)}
 	for w, k in CODE_LANDING {put(LANDING + 4 * u32(k), w)}
 	want, slot_native := run_slot_ra()
-	check(!slot_native && want[2].d[0] == 7 && want[3].d[0] == 0 && want[31].d[0] == LANDING, "interpreted jr ra with ra written in its delay slot")
+	check(!slot_native && cpu.reg(&want, 2).d[0] == 7 && cpu.reg(&want, 3).d[0] == 0 && cpu.reg(&want, 31).d[0] == LANDING,"interpreted jr ra with ra written in its delay slot")
 	slot_ra := CODE_SLOT_RA
 	check(ps2.load_learned(write_blob(tmp, "c.bin", {{SLOT_RA, SLOT_RA, slot_ra[:]}})), "load the return with ra written in its delay slot")
 	got, slot_ran := run_slot_ra()
 	check(slot_ran, "return with ra written in its delay slot not run native")
-	check(got == want, fmt.tprintf("learned jr ra with ra written in its delay slot: v0 %x v1 %x ra %x, interpreted v0 %x v1 %x ra %x", got[2].d[0], got[3].d[0], got[31].d[0], want[2].d[0], want[3].d[0], want[31].d[0]))
+	check(got == want, fmt.tprintf("learned jr ra with ra written in its delay slot: v0 %x v1 %x ra %x, interpreted v0 %x v1 %x ra %x", cpu.reg(&got, 2).d[0], cpu.reg(&got, 3).d[0], cpu.reg(&got, 31).d[0], cpu.reg(&want, 2).d[0], cpu.reg(&want, 3).d[0], cpu.reg(&want, 31).d[0]))
 
 	// A switch, interpreted and then learned: each case as interpreted.
 	for w, k in CODE_SWITCH {put(SWITCH + 4 * u32(k), w)}
@@ -369,7 +369,7 @@ game :: proc(_: rawptr) {
 main :: proc() {
 	core.snap_init(64 << 20)
 	mem.mem_init()
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	cpu.interp_hook = ps2.interp_call
 	context.allocator = core.emu_allocator()
 	core.co_allocator = context.allocator

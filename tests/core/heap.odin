@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "ps:core"
+import "ps:tests/capture"
 
 // The child for test_heap_full: allocate past a 1 MiB emulated heap. The
 // allocation that does not fit must end the process with core's message;
@@ -25,7 +26,7 @@ test_heap_full :: proc() {
 	state: os.Process_State
 	out, errs: []u8
 	if err == nil {
-		state, out, errs, err = os.process_exec({command = {self, "heap-full"}}, context.temp_allocator)
+		state, out, errs, err = capture.exec({command = {self, "heap-full"}}, context.temp_allocator)
 	}
 	if err != nil {
 		fmt.eprintfln("FAIL heap full: cannot run the child: %v", err)

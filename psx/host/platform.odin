@@ -1066,8 +1066,9 @@ present_hook: proc()
 // drive's own speed, so its loaders behave exactly as on a console; only the
 // wall-clock wait goes away. Movies and XA streams keep real time, and so does
 // anything animated during a load (a transition that plays while the next
-// scene loads), which would otherwise flash past.
-instant_loading := false
+// scene loads), which would otherwise flash past. On unless a port turns it
+// off: the game sees nothing of it.
+instant_loading := true
 
 // Presents the picture must hold still before a load is hurried. Longer than
 // the few presents a game frame is repeated for, so an animation that only
@@ -1079,8 +1080,10 @@ STILL_PRESENTS :: 8
 // blank screen between scenes, with only music playing), pacing is off. The
 // game still counts every tick of the wait; only the wall-clock wait goes
 // away. Music queued during the skip is dropped, as in any fast-forward
-// (keep_sound spares what is playing).
-skip_black := false
+// (keep_sound spares what is playing). Sound from the disc (a CD-DA track or
+// an XA stream: a voice over black) keeps real time whether or not keep_sound
+// is on. On unless a port turns it off.
+skip_black := true
 
 // Sound plays through its own time: while sound has been heard in the last
 // half second, a load (instant_loading) or a black screen (skip_black) keeps
@@ -1169,7 +1172,7 @@ picture_still :: proc() {
 fast_forward :: proc() -> bool {
 	heard := keep_sound && host.sound_at != 0 && cpu.presents - host.sound_at <= SOUND_HOLD
 	loading := instant_loading && spu.cd_loading() && host.still >= STILL_PRESENTS && !heard
-	if (loading || skip_black && host.black && !heard || skipping || hold_picture > 0) && !mdec.movie_playing() {
+	if (loading || skip_black && host.black && !heard && !spu.cd_audio() || skipping || hold_picture > 0) && !mdec.movie_playing() {
 		if !host.fast {
 			host.fast_heard = 0
 			if .Perf in core.trace.active {
@@ -1242,6 +1245,7 @@ vblank_work :: proc() {
 		if !failed {thumb_save()}
 		platform_shutdown()
 		when cpu.FALLBACK_COUNT {cpu.fallback_dump()}
+		cpu.unmapped_print()
 		when core.FLAT {cpu.flat_print()} else {cpu.interp_print()}
 		if quit_hook != nil {quit_hook()}
 		core.learn_report()

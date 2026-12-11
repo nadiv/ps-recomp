@@ -12,7 +12,6 @@
 package psx
 
 import "core:fmt"
-import "core:os"
 
 import "ps:core"
 import cpu "cpu"
@@ -74,12 +73,12 @@ load_native :: proc(path: string, standalone := false, skip: []u32 = nil) -> boo
 		}
 		return false
 	}
-	blob, err := os.read_entire_file(path, context.allocator)
+	blob, err := core.blob_read(path)
 	if err != nil {
 		fmt.eprintfln("native: %s: %v", path, err)
 		return false
 	}
-	defer delete(blob)
+	defer core.blob_free(blob)
 	code, msg := core.native_load(blob, native.imports())
 	if msg != "" {
 		fmt.eprintfln("native: %s: %s", path, msg)

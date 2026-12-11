@@ -25,6 +25,7 @@ import "ps:core"
 import "ps:recomp/mips"
 import "ps:recomp/native"
 import "ps:recomp/r5900"
+import "ps:tests/capture"
 import rvu "ps:recomp/vu"
 
 NOP_L :: 0x8000033c
@@ -196,7 +197,7 @@ convert :: proc(dir, name, exe: string, extra: []string) -> (code, funcs, spans:
 		fmt.eprintln("FAIL vu_text: no path to this binary:", perr)
 		os.exit(1)
 	}
-	state, _, _, err := os.process_exec({command = {self, "convert", opts}}, context.temp_allocator)
+	state, _, _, err := capture.exec({command = {self, "convert", opts}}, context.temp_allocator)
 	if err != nil || !state.exited {
 		fmt.eprintln("FAIL vu_text: cannot run the conversion child:", err)
 		os.exit(1)

@@ -26,8 +26,14 @@ Vif :: struct {
 	// the rest of the quadword a DMA stall stopped in (at most 3 words), a
 	// command split across spans, and what FIFO writes and the MFIFO drain
 	// hand over while it is stalled. Empty in the steady state: DMA spans
-	// run in place from guest RAM (vif_span).
+	// run in place from guest RAM (vif_span). While a split DIRECT feeds
+	// (direct_left), hold's head is that DIRECT's data not yet fed: a tail
+	// short of a quadword, or what waits for the GIF.
 	hold:        [dynamic]u8,
+	// A DIRECT split across spans, fed to the GIF as its data comes
+	// (vif_direct_rest): the words it still owes and its code.
+	direct_left: int,
+	direct_code: u32,
 }
 
 // The VIFs' registers, VIF1's 0x400 after VIF0's.
@@ -97,13 +103,20 @@ vif_span :: proc(v: ^Vif, data: []u8) -> int {
 	t := cpu.prof_start()
 	defer cpu.prof_end(.VIF, t)
 	off := 0
+	if v.direct_left != 0 {
+		off = vif_direct_rest(v, data)
+		if v.direct_left != 0 || vif_busy(v) {return off}
+	}
 	if len(v.hold) != 0 {
-		off = vif_hold_run(v, data)
-		if len(v.hold) != 0 || vif_busy(v) {return off}
+		off += vif_hold_run(v, data[off:])
+		if len(v.hold) != 0 || vif_busy(v) || v.direct_left != 0 {return off}
 	}
 	rest := data[off:]
 	used := vif_run(v, ([^]u32)(raw_data(rest))[:len(rest) / 4]) * 4
 	if used < len(rest) && !vif_busy(v) {
+		if vif_direct_split(v, (^u32)(&rest[used])^) {
+			return off + used + 4 + vif_direct_rest(v, rest[used + 4:])
+		}
 		append(&v.hold, ..rest[used:])
 		used = len(rest)
 	}
@@ -121,6 +134,10 @@ vif_hold_run :: proc(v: ^Vif, data: []u8) -> int {
 	remove_range(&v.hold, 0, ran * 4)
 	if len(v.hold) == 0 || vif_busy(v) {return 0}
 	code := (^u32)(raw_data(v.hold))^
+	if vif_direct_split(v, code) {
+		remove_range(&v.hold, 0, 4)
+		return vif_direct_rest(v, data)
+	}
 	have := len(v.hold) / 4
 	take := (vif_need(v, code) - have) * 4
 	if take > len(data) {
@@ -138,6 +155,62 @@ vif_hold_run :: proc(v: ^Vif, data: []u8) -> int {
 	ran = vif_run(v, ([^]u32)(raw_data(v.hold))[:len(v.hold) / 4])
 	remove_range(&v.hold, 0, ran * 4)
 	return take
+}
+
+// A DIRECT whose data runs past the span: when no other GIF path waits
+// (gif_p2_alone), it starts here and feeds its data as it comes
+// (vif_direct_rest), not copied whole into hold. False leaves the code to
+// wait in hold as any split command does.
+@(private)
+vif_direct_split :: proc(v: ^Vif, code: u32) -> bool {
+	cmd := (code >> 24) & 0x7f
+	if (cmd != 0x50 && cmd != 0x51) || !gif.gif_p2_alone() {return false}
+	mem.hw_reg(VIF0_CODE + 0x400 * u32(v.id))^ = code
+	v.direct_left, v.direct_code = vif_need(v, code) - 1, code
+	return true
+}
+
+// Feed a split DIRECT's data to the GIF in whole quadwords: what hold has
+// of it, then the head of data read in place; returns the bytes of data
+// taken. A tail short of a quadword waits in hold for the next span. The
+// code's i-bit acts once its last quadword is fed. A GIF that refuses a
+// piece (gif_wait) stops it at the first byte not taken.
+@(private)
+vif_direct_rest :: proc(v: ^Vif, data: []u8) -> int {
+	hl := (v.direct_code >> 24) & 0x7f == 0x51
+	off := 0
+	if len(v.hold) != 0 {
+		// Complete hold's last quadword; hold may also run past the DIRECT,
+		// with the codes after it that a GIF wait left there (vif_feed).
+		off = max(0, min(v.direct_left * 4 - len(v.hold), (16 - len(v.hold) % 16) % 16, len(data)))
+		append(&v.hold, ..data[:off])
+		q := min(len(v.hold), v.direct_left * 4) &~ 15
+		if q != 0 {
+			if !gif.gif_feed(1, v.hold[:q], hl) {
+				v.gif_wait = true
+				return off
+			}
+			v.direct_left -= q / 4
+			remove_range(&v.hold, 0, q)
+		}
+		if v.direct_left != 0 && len(v.hold) != 0 {return off} // data ran out short of a quadword
+	}
+	n := min(len(data) - off, v.direct_left * 4) &~ 15
+	if n != 0 {
+		if !gif.gif_feed(1, data[off:][:n], hl) {
+			v.gif_wait = true
+			return off
+		}
+		v.direct_left -= n / 4
+		off += n
+	}
+	if v.direct_left == 0 {
+		vif_ibit(v, v.direct_code)
+		return off
+	}
+	r := min(len(data) - off, v.direct_left * 4)
+	append(&v.hold, ..data[off:][:r])
+	return off + r
 }
 
 // Execute VIF codes; returns the words consumed. No bounds checks: i stays
@@ -203,9 +276,12 @@ vif_cmd :: #force_inline proc(v: ^Vif, code: u32, arg: []u32) -> bool #no_bounds
 	case 0x30: v.row = {arg[0], arg[1], arg[2], arg[3]}
 	case 0x31: v.col = {arg[0], arg[1], arg[2], arg[3]}
 	case 0x4a: // MPG
-		dst := (imm * 8) % u32(len(v.vu.micro))
+		// At most 2 KiB (256 pairs) into micro memory of 4 or 16 KiB, so the
+		// write wraps past the end once at most: two copies, no divide per byte.
+		dst := int(imm * 8) % len(v.vu.micro)
 		src := ([^]u8)(&arg[0])[:len(arg) * 4]
-		for b, j in src {v.vu.micro[(dst + u32(j)) % u32(len(v.vu.micro))] = b}
+		n := copy(v.vu.micro[dst:], src)
+		copy(v.vu.micro, src[n:])
 		if v.vu == &vu1 {vu1_micro_touch()} else {vu0_micro_touch()}
 	case 0x50, 0x51: // DIRECT, DIRECTHL: stall before the code while another path holds the GIF
 		if !gif.gif_feed(1, ([^]u8)(&arg[0])[:len(arg) * 4], cmd == 0x51) {
@@ -220,14 +296,19 @@ vif_cmd :: #force_inline proc(v: ^Vif, code: u32, arg: []u32) -> bool #no_bounds
 			fmt.eprintfln("vif%d: unknown code %08x", v.id, code)
 		}
 	}
-	// The i-bit: retail interrupts once the code is done, data and all,
-	// and stalls before the next code.
+	vif_ibit(v, code)
+	return true
+}
+
+// The i-bit: retail interrupts once the code is done, data and all, and
+// stalls before the next code.
+@(private)
+vif_ibit :: #force_inline proc(v: ^Vif, code: u32) {
 	if code & 0x80000000 != 0 && mem.hw_reg(VIF0_ERR + 0x400 * u32(v.id))^ & VIF_ERR_MII == 0 {
 		mem.hw_reg(VIF0_STAT + 0x400 * u32(v.id))^ |= VIF_STAT_VIS | VIF_STAT_INT
 		v.stalled = true
 		mem.intc_raise(mem.INTC_VIF0 + u32(v.id))
 	}
-	return true
 }
 
 // A write to VIF id's FBRST: RST drops the codes the VIF holds (a split
@@ -240,7 +321,7 @@ vif_fbrst :: proc(id: int, w: u32) {
 	v := &vifs[id]
 	if w & 1 != 0 {
 		clear(&v.hold)
-		v.stalled, v.gif_wait = false, false
+		v.stalled, v.gif_wait, v.direct_left = false, false, 0
 		if id == 1 {gif.gif_vif1_reset()}
 		mem.hw_reg(VIF0_STAT + 0x400 * u32(id))^ &~= VIF_STAT_STALL
 		if vif_dma_hook != nil {vif_dma_hook(id, true)}
@@ -302,22 +383,53 @@ vif_unpack :: proc(v: ^Vif, cmd, imm, num: u32, src: []u32) #no_bounds_check {
 	num := num == 0 ? 256 : num
 	bits := vif_unpack_bits(cmd)
 	bytes := ([^]u8)(raw_data(src))
-	if !masked && v.wl <= v.cl && v.mode < 2 {
-		// The shapes games send most, keyed by VN, VL, unsigned and row add.
+	if v.wl <= v.cl && v.mode < 3 {
+		// The shapes games send most, keyed by the command's mask bit, VN
+		// and VL, unsigned (0x20) and MODE (0x40 row add, 0x80 row
+		// writeback). Unsigned is in the key only where a lane is narrower
+		// than 32 bits.
+		F :: vif_unpack_fast
 		fast := true
-		switch cmd & 0xf | (unsigned ? 0x10 : 0) | (v.mode == 1 ? 0x20 : 0) {
-		case 0x0c, 0x1c: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 0, false, false)
-		case 0x2c, 0x3c: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 0, false, true)
-		case 0x08, 0x18: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 2, 0, false, false)
-		case 0x28, 0x38: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 2, 0, false, true)
-		case 0x0d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, true, false)
-		case 0x1d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, false, false)
-		case 0x2d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, true, true)
-		case 0x3d: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 1, false, true)
-		case 0x0e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, true, false)
-		case 0x1e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, false, false)
-		case 0x2e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, true, true)
-		case 0x3e: vif_unpack_fast(v, v.row, addr, num, qmask, bytes, 3, 2, false, true)
+		switch cmd & 0x1f | (unsigned ? 0x20 : 0) | v.mode << 6 {
+		// V4-32, V3-32
+		case 0x0c, 0x2c: F(v, addr, num, qmask, bytes, 3, 0, false, 0, false)
+		case 0x4c, 0x6c: F(v, addr, num, qmask, bytes, 3, 0, false, 1, false)
+		case 0x08, 0x28: F(v, addr, num, qmask, bytes, 2, 0, false, 0, false)
+		case 0x48, 0x68: F(v, addr, num, qmask, bytes, 2, 0, false, 1, false)
+		// V4-16, V4-8
+		case 0x0d: F(v, addr, num, qmask, bytes, 3, 1, true, 0, false)
+		case 0x2d: F(v, addr, num, qmask, bytes, 3, 1, false, 0, false)
+		case 0x4d: F(v, addr, num, qmask, bytes, 3, 1, true, 1, false)
+		case 0x6d: F(v, addr, num, qmask, bytes, 3, 1, false, 1, false)
+		case 0x0e: F(v, addr, num, qmask, bytes, 3, 2, true, 0, false)
+		case 0x2e: F(v, addr, num, qmask, bytes, 3, 2, false, 0, false)
+		case 0x4e: F(v, addr, num, qmask, bytes, 3, 2, true, 1, false)
+		case 0x6e: F(v, addr, num, qmask, bytes, 3, 2, false, 1, false)
+		// V4-5
+		case 0x0f, 0x2f: F(v, addr, num, qmask, bytes, 3, 3, false, 0, false)
+		case 0x4f, 0x6f: F(v, addr, num, qmask, bytes, 3, 3, false, 1, false)
+		// S-32, V2-32, V2-16, V3-16, V3-8
+		case 0x40, 0x60: F(v, addr, num, qmask, bytes, 0, 0, false, 1, false)
+		case 0x04, 0x24: F(v, addr, num, qmask, bytes, 1, 0, false, 0, false)
+		case 0x05: F(v, addr, num, qmask, bytes, 1, 1, true, 0, false)
+		case 0x09: F(v, addr, num, qmask, bytes, 2, 1, true, 0, false)
+		case 0x89: F(v, addr, num, qmask, bytes, 2, 1, true, 2, false)
+		case 0x0a: F(v, addr, num, qmask, bytes, 2, 2, true, 0, false)
+		case 0x4a: F(v, addr, num, qmask, bytes, 2, 2, true, 1, false)
+		// S-8 unsigned; MODE 2: V3-32, V2-16, V2-8, V3-8
+		case 0x22: F(v, addr, num, qmask, bytes, 0, 2, false, 0, false)
+		case 0x88, 0xa8: F(v, addr, num, qmask, bytes, 2, 0, false, 2, false)
+		case 0x85: F(v, addr, num, qmask, bytes, 1, 1, true, 2, false)
+		case 0x86: F(v, addr, num, qmask, bytes, 1, 2, true, 2, false)
+		case 0x8a: F(v, addr, num, qmask, bytes, 2, 2, true, 2, false)
+		// masked: V2-32, V3-32, S-8, V2-16, V3-16
+		case 0x14, 0x34: F(v, addr, num, qmask, bytes, 1, 0, false, 0, true)
+		case 0x18, 0x38: F(v, addr, num, qmask, bytes, 2, 0, false, 0, true)
+		case 0x32: F(v, addr, num, qmask, bytes, 0, 2, false, 0, true)
+		case 0x72: F(v, addr, num, qmask, bytes, 0, 2, false, 1, true)
+		case 0x15: F(v, addr, num, qmask, bytes, 1, 1, true, 0, true)
+		case 0x55: F(v, addr, num, qmask, bytes, 1, 1, true, 1, true)
+		case 0x59: F(v, addr, num, qmask, bytes, 2, 1, true, 1, true)
 		case: fast = false
 		}
 		if fast {return}
@@ -385,38 +497,75 @@ vif_unpack :: proc(v: ^Vif, cmd, imm, num: u32, src: []u32) #no_bounds_check {
 	}
 }
 
-// vif_unpack for one V4 or V3 shape with no write mask, no filling (wl <=
-// cl) and mode 0 or 1: source vector i is the i-th write, each lane is
-// read at its fixed offset, and the row adds without being written back.
-// The destination steps as in vif_unpack's loop, skipping cl - wl
-// quadwords after every wl writes. Unchecked for the same reasons as
-// vif_unpack: the destination wraps by qmask and the source is sized by
-// vif_unpack_words.
+// vif_unpack for one shape (VN, VL, signedness, MODE and write mask fixed
+// at compile time) with no filling (wl <= cl): source vector i is the i-th
+// write and each lane is read at its fixed offset. MODE 1 adds the row,
+// MODE 2 adds it and writes the sum back. Under the write mask each lane
+// of a write takes the data, the row, the column of its cycle or the
+// quadword's old value; the four per-cycle selections are decoded into
+// lane masks once, before the loop. The destination steps as in
+// vif_unpack's loop, skipping cl - wl quadwords after every wl writes.
+// Unchecked for the same reasons as vif_unpack: the destination wraps by
+// qmask and the source is sized by vif_unpack_words.
 @(private)
-vif_unpack_fast :: proc(v: ^Vif, row: [4]u32, addr, num, qmask: u32, bytes: [^]u8, $VN, $VL: u32, $SIGNED, $ROW: bool) #no_bounds_check {
-	ELEM :: 4 >> VL // bytes a lane
-	STRIDE :: ELEM * (VN + 1)
-	// Locals and the row argument, so the stores into VU memory need not
-	// reload them from v.
+vif_unpack_fast :: proc(v: ^Vif, addr, num, qmask: u32, bytes: [^]u8, $VN, $VL: u32, $SIGNED: bool, $MODE: u32, $MASKED: bool) #no_bounds_check {
+	ELEM :: 4 >> VL // bytes a lane, but V4-5 (VL 3) packs a vector in 2
+	STRIDE :: ELEM * (VN + 1) + VL / 3 * 2 // V4-5: 0 + 2
+	// Locals, so the stores into VU memory need not reload them from v.
 	vm := ([^]u8)(raw_data(v.vu.mem))
 	wl, skip := v.wl, v.cl - v.wl
+	row := v.row
+	when MASKED {
+		// Per cycle (MASK's byte min(cycle, 3)): the lanes that take the
+		// data, the row or the old value, and the column value in the
+		// lanes that take it.
+		data, rows, keep, cols: [4][4]u32
+		for mc in u32(0) ..< 4 {
+			for c in u32(0) ..< 4 {
+				sel := v.mask >> (mc * 8 + c * 2) & 3
+				data[mc][c] = sel == 0 ? ~u32(0) : 0
+				rows[mc][c] = sel == 1 ? ~u32(0) : 0
+				cols[mc][c] = sel == 2 ? v.col[mc] : 0
+				keep[mc][c] = sel == 3 ? ~u32(0) : 0
+			}
+		}
+	}
 	addr := addr
 	cyc: u32 = 0
 	for i in 0 ..< num {
 		s := bytes[i * STRIDE:]
 		val: [4]u32
-		#unroll for c in 0 ..= VN {
-			when VL == 0 {
-				val[c] = (^u32)(&s[c * ELEM])^
-			} else when VL == 1 {
-				h := (^u16)(&s[c * ELEM])^
-				val[c] = SIGNED ? u32(i32(i16(h))) : u32(h)
-			} else {
-				val[c] = SIGNED ? u32(i32(i8(s[c]))) : u32(s[c])
+		when VL == 3 {
+			h := u32((^u16)(s)^)
+			val = {(h & 0x1f) << 3, (h >> 5 & 0x1f) << 3, (h >> 10 & 0x1f) << 3, (h >> 15) << 7}
+		} else {
+			#unroll for c in 0 ..= VN {
+				when VL == 0 {
+					val[c] = (^u32)(&s[c * ELEM])^
+				} else when VL == 1 {
+					h := (^u16)(&s[c * ELEM])^
+					val[c] = SIGNED ? u32(i32(i16(h))) : u32(h)
+				} else {
+					val[c] = SIGNED ? u32(i32(i8(s[c]))) : u32(s[c])
+				}
+			}
+			when VN == 0 {
+				val = val[0]
+			} else when VN == 1 {
+				val = {val[0], val[1], val[0], val[1]}
 			}
 		}
-		when ROW {val += row}
-		(^[4]u32)(&vm[(addr & qmask) * 16])^ = val
+		when MODE != 0 {val += row}
+		dst := (^[4]u32)(&vm[(addr & qmask) * 16])
+		when MASKED {
+			mc := min(cyc, 3)
+			d := data[mc]
+			when MODE == 2 {row = (val & d) | (row &~ d)}
+			dst^ = (val & d) | (row & rows[mc]) | cols[mc] | (dst^ & keep[mc])
+		} else {
+			when MODE == 2 {row = val}
+			dst^ = val
+		}
 		addr += 1
 		cyc += 1
 		if cyc == wl {
@@ -424,6 +573,7 @@ vif_unpack_fast :: proc(v: ^Vif, row: [4]u32, addr, num, qmask: u32, bytes: [^]u
 			cyc = 0
 		}
 	}
+	when MODE == 2 {v.row = row}
 }
 
 // Emulated state, saved and restored by snapshots (snap.odin).

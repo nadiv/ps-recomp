@@ -1019,9 +1019,9 @@ main :: proc() {
 	}
 	for v in fixed {
 		cpu.state = {}
-		cpu.state.r[1].w, cpu.state.r[2].w, cpu.state.lo.w, cpu.state.hi.w = v.r1, v.r2, v.lo, v.hi
+		cpu.reg(&cpu.state.r, 1).w, cpu.reg(&cpu.state.r, 2).w, cpu.state.lo.w, cpu.state.hi.w = v.r1, v.r2, v.lo, v.hi
 		ps2.exec(0, v.w)
-		got := [3][4]u32{cpu.state.r[3].w, cpu.state.lo.w, cpu.state.hi.w}
+		got := [3][4]u32{cpu.reg(&cpu.state.r, 3).w, cpu.state.lo.w, cpu.state.hi.w}
 		want := [3][4]u32{v.want_r3, v.want_lo, v.want_hi}
 		if got != want {
 			fmt.eprintfln("FAIL %08x: r3 lo hi %x, want %x", v.w, got, want)
@@ -1064,7 +1064,7 @@ main :: proc() {
 		fmt.eprintln("native_load:", err)
 		os.exit(1)
 	}
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	cpu.trap_hook = trap_hook
 	defer cpu.trap_hook = nil
 	failed, checks := 0, 0
@@ -1087,10 +1087,10 @@ main :: proc() {
 		}
 		for x in VALS {
 			for y in VALS {
-				start: cpu.Cpu
-				start.r[1].d = {x, ~x ~ y}
-				start.r[2].d = {y, x * 0x9e3779b9}
-				start.r[3].d = {0xdead_beef_0bad_f00d, x ~ (y << 1)}
+				start := cpu.Cpu{next_event = max(u64)}
+				cpu.reg(&start.r, 1).d = {x, ~x ~ y}
+				cpu.reg(&start.r, 2).d = {y, x * 0x9e3779b9}
+				cpu.reg(&start.r, 3).d = {0xdead_beef_0bad_f00d, x ~ (y << 1)}
 				start.hi.d = {x ~ 0x5555, y}
 				start.lo.d = {y ~ 0xaaaa, x}
 				start.cop0[12] = u32(x) | 0x10000
@@ -1134,13 +1134,17 @@ main :: proc() {
 				// A pattern of the row too, so a store of what is there
 				// already cannot pass.
 				for &b, i in vu_mem {b = u8(u32(i) * 0x9d ~ u32(k) * 0x3b ~ u32(x) ~ u32(i >> 8))}
+				// VU0 status bits compiled VU0 code left stale: a macro op
+				// that writes MAC ends bits 0-3, a CTC2 of status all.
+				stale := u32(x >> 20) & 0xfff
 				cpu.state, vu.vu0 = start, vu_start
+				vu.vu0_status_stale = stale
 				copy(vu.vu0.mem, vu_mem[:])
 				trapped = false
 				if count {cpu.spin_dirty = 0}
 				run()
 				native_trapped, native_pc := trapped, trapped_pc
-				native_got, native_vu := cpu.state, vu.vu0
+				native_got, native_vu, native_stale := cpu.state, vu.vu0, vu.vu0_status_stale
 				copy(native_mem[:], vu.vu0.mem)
 				if count {
 					checks += 1
@@ -1149,6 +1153,7 @@ main :: proc() {
 					failed += count_spin_check(c, "native")
 				}
 				cpu.state, vu.vu0 = start, vu_start
+				vu.vu0_status_stale = stale
 				// As its loop does, charge the instruction before it runs.
 				if count {cpu.state.cycles, cpu.spin_dirty = start.cycles + cpu.CYCLES_PER_INSN, 0}
 				copy(vu.vu0.mem, vu_mem[:])
@@ -1175,12 +1180,12 @@ main :: proc() {
 				// PLZCW writes the low doubleword of rd only, as PCSX2's
 				// MMI.cpp PLZCW does (UL[0] and UL[1]); rd's high one
 				// starts nonzero here. MFSA too, as PCSX2's MFSA writes UD[0].
-				if (c.op == .PLZCW || c.op == .MFSA) && cpu.state.r[3].d[1] != start.r[3].d[1] {
+				if (c.op == .PLZCW || c.op == .MFSA) && cpu.reg(&cpu.state.r, 3).d[1] != cpu.reg(&start.r, 3).d[1] {
 					failed += 1
-					fmt.eprintfln("FAIL %v rd high %016x, want %016x", c.op, cpu.state.r[3].d[1], start.r[3].d[1])
+					fmt.eprintfln("FAIL %v rd high %016x, want %016x", c.op, cpu.reg(&cpu.state.r, 3).d[1], cpu.reg(&start.r, 3).d[1])
 				}
 				interp_vu := vu.vu0
-				vu_same := runtime.memory_equal(&native_vu, &interp_vu, size_of(vu.Vu))
+				vu_same := runtime.memory_equal(&native_vu, &interp_vu, size_of(vu.Vu)) && native_stale == vu.vu0_status_stale
 				mem_same := slice.equal(native_mem[:], vu.vu0.mem)
 				if !same(native_got, cpu.state) || !vu_same || !mem_same {
 					failed += 1
@@ -1188,6 +1193,7 @@ main :: proc() {
 					fmt.eprintfln("FAIL %v %08x rs %016x rt %016x", c.op, c.w, x, y)
 					diff(native_got, cpu.state)
 					if !vu_same {vu_diff(native_vu, interp_vu)}
+					if native_stale != vu.vu0_status_stale {fmt.eprintfln("  VU0 stale status native %03x interp %03x, from %03x", native_stale, vu.vu0_status_stale, stale)}
 					for o := 0; o < len(native_mem); o += 16 {
 						if !slice.equal(native_mem[o:][:16], vu.vu0.mem[o:][:16]) {
 							fmt.eprintfln("  VU0 memory %03x native %02x interp %02x", o, native_mem[o:][:16], vu.vu0.mem[o:][:16])
@@ -1200,7 +1206,14 @@ main :: proc() {
 	failed += check_calls(arch)
 	failed += check_jalr(arch)
 	failed += check_tail(arch)
-	checks += 3 + JALR_CHECKS
+	failed += check_entry(arch)
+	failed += check_branch(arch)
+	failed += check_slow_cache(arch)
+	failed += check_slow_cache(arch, full = true)
+	failed += check_fpu_rare(arch)
+	failed += check_load_ext(arch)
+	failed += check_fastmem(arch)
+	checks += 10 + JALR_CHECKS + BRANCH_CHECKS * len(VALS) * len(VALS)
 	if failed != 0 {
 		fmt.eprintfln("%d of %d checks failed", failed, checks)
 		os.exit(1)
@@ -1217,9 +1230,9 @@ count_check :: proc(c: Case, start, got: ^cpu.Cpu) -> int {
 	now := u32(start.cycles) + cpu.CYCLES_PER_INSN
 	got_v, want: u64
 	if c.op == .MTC0 {
-		got_v, want = u64(got.cop0[9]), u64(now - u32(start.r[2].d[0]))
+		got_v, want = u64(got.cop0[9]), u64(now - u32(cpu.reg(&start.r, 2).d[0]))
 	} else {
-		got_v, want = got.r[3].d[0], cpu.sx32(now - start.cop0[9])
+		got_v, want = cpu.reg(&got.r, 3).d[0], cpu.sx32(now - start.cop0[9])
 	}
 	if got_v == want {return 0}
 	fmt.eprintfln("FAIL Count %v: native %016x, want %016x", c.op, got_v, want)
@@ -1235,6 +1248,12 @@ count_spin_check :: proc(c: Case, by: string) -> int {
 	return 1
 }
 
+// check_calls' BACK: the host entry of its IN, which BACK, an Odin
+// function, calls back into, so a host call from a near frame (x86-64
+// SysV's call_func) enters the blob again and returns into that frame.
+@(private = "file")
+calls_in: proc()
+
 // A jal to a function in the blob is a direct call to its native code, one
 // to a function outside it goes through cpu.call. The function in the blob
 // is registered too, as an Odin function adding something else, so a call
@@ -1242,6 +1261,7 @@ count_spin_check :: proc(c: Case, by: string) -> int {
 @(private = "file")
 check_calls :: proc(arch: native.Arch) -> (failed: int) {
 	IN, OUT, CALL_IN, CALL_OUT :: u32(0x00200000), u32(0x00200100), u32(0x00200200), u32(0x00200300)
+	BACK, CALL_BACK :: u32(0x00200180), u32(0x00200380)
 	jal :: proc(t: u32) -> u32 {return 0x03 << 26 | (t >> 2) & 0x3ffffff}
 	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
 	JR_RA :: 0x03e00008
@@ -1255,6 +1275,7 @@ check_calls :: proc(arch: native.Arch) -> (failed: int) {
 		{IN, {addiu(3, 3, 1), JR_RA, 0, 0, 0}},
 		{CALL_IN, {jal(IN), addiu(2, 0, 5), addiu(3, 3, 0x10), JR_RA, 0}},
 		{CALL_OUT, {jal(OUT), addiu(2, 0, 6), addiu(3, 3, 0x10), JR_RA, 0}},
+		{CALL_BACK, {jal(BACK), addiu(2, 0, 7), addiu(3, 3, 0x10), JR_RA, 0}},
 	}
 	a := r5900.native_asm(arch)
 	labels := make(map[u32]native.Label)
@@ -1278,19 +1299,376 @@ check_calls :: proc(arch: native.Arch) -> (failed: int) {
 		fmt.eprintln("native_load:", err)
 		os.exit(1)
 	}
-	cpu.text_range(IN, CALL_OUT + 0x100)
-	cpu.register(IN, proc() {cpu.state.r[3].d[0] += 0x1000})
-	cpu.register(OUT, proc() {cpu.state.r[3].d[0] += 0x100})
+	cpu.text_range(IN, CALL_BACK + 0x100)
+	cpu.register(IN, proc() {cpu.reg(&cpu.state.r, 3).d[0] += 0x1000})
+	cpu.register(OUT, proc() {cpu.reg(&cpu.state.r, 3).d[0] += 0x100})
+	calls_in = cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+	cpu.register(BACK, proc() {
+		cpu.reg(&cpu.state.r, 3).d[0] += 0x100
+		calls_in()
+	})
+	defer calls_in = nil
 	for k in 1 ..< len(progs) {
 		cpu.state = {}
 		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
 		run()
-		want := [3]u64{k == 1 ? 0x11 : 0x110, u64(4 + k), u64(progs[k].at + 8)}
-		got := [3]u64{cpu.state.r[3].d[0], cpu.state.r[2].d[0], cpu.state.r[31].d[0]}
+		r3 := [?]u64{0, 0x11, 0x110, 0x111}
+		want := [3]u64{r3[k], u64(4 + k), u64(progs[k].at + 8)}
+		got := [3]u64{cpu.reg(&cpu.state.r, 3).d[0], cpu.reg(&cpu.state.r, 2).d[0], cpu.reg(&cpu.state.r, 31).d[0]}
 		if got != want {
 			failed += 1
 			fmt.eprintfln("FAIL jal %08x: r3 r2 ra %x, want %x", progs[k].words[0], got, want)
 		}
+	}
+	return
+}
+
+// A function with an interior entry, run from the host at its start and at
+// the entry. The entry is emitted after the function's end and jumps into
+// its body, so on x86-64 SysV it must take the near form: its body's exit
+// pops the near entry's frame (an entry with the full prologue left the
+// stack 48 bytes off and returned to garbage).
+@(private = "file")
+check_entry :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200600)
+	ENTRY :: AT + 4
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	words := [?]u32{addiu(3, 3, 1), addiu(3, 3, 0x10), JR_RA, 0}
+	data: [len(words) * 4]u8
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + len(data))
+	mips.discover(r5900.RULES, {base = AT, data = data[:]}, f, {ENTRY})
+	fs := r5900.native_func(&a, f, {ENTRY}, 1, &slow)
+	if len(fs) != 2 || fs[1].addr != ENTRY {
+		fmt.eprintfln("FAIL entry: functions %v, want the start and %08x", fs, ENTRY)
+		return 1
+	}
+	funcs := [2]native.Blob_Func{fs[0], fs[1]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for want, k in ([2]u64{0x11, 0x10}) {
+		cpu.state = {}
+		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
+		run()
+		if got := cpu.reg(&cpu.state.r, 3).d[0]; got != want {
+			failed += 1
+			fmt.eprintfln("FAIL entry %08x: r3 %x, want %x", funcs[k].addr, got, want)
+		}
+	}
+	return
+}
+
+// A function that adds to four GPRs, stores with the watch byte set (so the
+// store goes through the shared slow routine to the runtime) and then sums
+// them. On x86-64 SysV the four are in host registers the runtime call may
+// clobber: the routine must store them before the call and load them after.
+// With full, the Asm already holds native.SETS_MAX sets, so on x86-64 SysV
+// the function has none left for its registers: it must still convert,
+// caching nothing, and give the same values.
+@(private = "file")
+check_slow_cache :: proc(arch: native.Arch, full := false) -> (failed: int) {
+	AT, ADDR :: u32(0x00200700), u32(0x00001238)
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	addu :: proc(rd, rs, rt: u32) -> u32 {return rs << 21 | rt << 16 | rd << 11 | 0x21}
+	sw :: proc(rt, rs: u32) -> u32 {return 0x2b << 26 | rs << 21 | rt << 16}
+	words := [?]u32 {
+		addiu(4, 4, 0x11),
+		addiu(5, 5, 0x22),
+		addiu(6, 6, 0x33),
+		addiu(7, 7, 0x44),
+		sw(8, 9),
+		addu(3, 4, 5),
+		addu(3, 3, 6),
+		addu(3, 3, 7),
+		JR_RA,
+		0,
+	}
+	data: [len(words) * 4]u8
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	if full && a.wide {
+		// Set 0 and the stub arrays' labels, as cache_set adds them, then
+		// sets no function names.
+		a.set_store, a.set_load = native.new_label(&a), native.new_label(&a)
+		append(&a.sets, {})
+		for len(a.sets) < native.SETS_MAX {
+			append(&a.sets, {bias = 1})
+		}
+	}
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + len(data))
+	mips.discover(r5900.RULES, {base = AT, data = data[:]}, f, {})
+	fs := r5900.native_func(&a, f, {}, 1, &slow)
+	if full && a.wide && len(a.sets) != native.SETS_MAX {
+		failed += 1
+		fmt.eprintfln("FAIL slow cache past the sets: %d sets, want %d", len(a.sets), native.SETS_MAX)
+	}
+	funcs := [1]native.Blob_Func{fs[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	cpu.state = {next_event = max(u64)}
+	for r in 4 ..< 8 {cpu.reg(&cpu.state.r, r).d[0] = u64(r) << 12}
+	cpu.reg(&cpu.state.r, 8).d[0] = 0x5a5a
+	cpu.reg(&cpu.state.r, 9).d[0] = u64(ADDR)
+	mem.wr32(ADDR, 0)
+	mem.watch_on = 1
+	run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+	run()
+	mem.watch_on = 0
+	got := [6]u64{cpu.reg(&cpu.state.r, 3).d[0], cpu.reg(&cpu.state.r, 4).d[0], cpu.reg(&cpu.state.r, 5).d[0], cpu.reg(&cpu.state.r, 6).d[0], cpu.reg(&cpu.state.r, 7).d[0], u64(mem.rd32(ADDR))}
+	want := [6]u64{0x160aa, 0x4011, 0x5022, 0x6033, 0x7044, 0x5a5a}
+	if got != want {
+		failed += 1
+		fmt.eprintfln("FAIL slow cache: r3-r7 and the word %x, want %x", got, want)
+	}
+	return
+}
+
+// FPU ops whose operands take fpu_calc's special path, in a function that
+// caches r4-r7: on x86-64 SysV that path is a routine all sites share
+// (call_shared), one per op, whose host call keeps the cached registers on
+// the stack. The FPU results and r3-r7 must match the interpreter's.
+@(private = "file")
+check_fpu_rare :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200800)
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	addu :: proc(rd, rs, rt: u32) -> u32 {return rs << 21 | rt << 16 | rd << 11 | 0x21}
+	words: [dynamic]u32
+	defer delete(words)
+	for k in u32(1) ..= 3 {
+		for r in u32(4) ..< 8 {append(&words, addiu(r, r, 0x10 * k + r))}
+	}
+	append(&words, cop1(0x00, fd = 3)) // ADD.S f3 = f1 + f2, denormal f1: cpu.fpu_slow
+	append(&words, cop1(0x02, fd = 4)) // MUL.S f4
+	append(&words, cop1(0x03, fd = 5)) // DIV.S f5
+	append(&words, cop1(0x00, fd = 6)) // ADD.S again: the same routine
+	append(&words, cop1(0x01, fd = 7, fs = 8)) // SUB.S f7 = f8 - f2, an infinity: fpu_wide
+	append(&words, addu(3, 4, 5), addu(3, 3, 6), addu(3, 3, 7), JR_RA, 0)
+	data := make([]u8, 4 * len(words))
+	defer delete(data)
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + u32(len(data)))
+	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
+	fs := r5900.native_func(&a, f, {}, 1, &slow)
+	if arch == .X64_SysV && len(a.shared) != 4 {
+		failed += 1
+		fmt.eprintfln("FAIL fpu rare: %d shared routines, want 4 (add, mul, div, sub)", len(a.shared))
+	}
+	if a.wide && len(a.sets) < 2 {
+		failed += 1
+		fmt.eprintln("FAIL fpu rare: the function caches no register")
+	}
+	funcs := [1]native.Blob_Func{fs[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for x in ([?]u32{0x00400000, 0x80000001, 0x7f7fffff, 0x3f800000}) {
+		start := cpu.Cpu{next_event = max(u64)}
+		for r in 4 ..< 8 {cpu.reg(&start.r, r).d[0] = u64(r) << 12 | 0xabcd_0000_0000}
+		start.f[1].u, start.f[2].u, start.f[8].u = x, 0x3f800000, 0x7f800000
+		start.fcr31 = 0x01000001
+		got: [2]cpu.Cpu
+		for interp in 0 ..< 2 {
+			cpu.state = start
+			if interp == 0 {
+				run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+				run()
+			} else {
+				for w, n in words[:len(words) - 2] {ps2.exec_insn(r5900.decode(AT + 4 * u32(n), w))}
+			}
+			got[interp] = cpu.state
+		}
+		for r in 3 ..< 8 {
+			n, i := cpu.reg(&got[0].r, r).d[0], cpu.reg(&got[1].r, r).d[0]
+			if n != i {
+				failed += 1
+				fmt.eprintfln("FAIL fpu rare f1 %08x: r%d native %x interp %x", x, r, n, i)
+			}
+		}
+		for n in 3 ..< 8 {
+			if got[0].f[n].u != got[1].f[n].u {
+				failed += 1
+				fmt.eprintfln("FAIL fpu rare f1 %08x: f%d native %08x interp %08x", x, n, got[0].f[n].u, got[1].f[n].u)
+			}
+		}
+	}
+	return
+}
+
+// LB, LH, LW, LWU, LBU and LHU into cached (r4-r7) and uncached (r8, r9)
+// registers holding stale high words, from RAM, the scratchpad (the RAM
+// window) and kseg0 (the runtime call), of values with the sign bit set
+// and clear: on a
+// wide Asm the load extends to 64 bits itself (native.load's wide). The
+// registers must match the interpreter's.
+@(private = "file")
+check_load_ext :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200800)
+	JR_RA :: 0x03e00008
+	addiu :: proc(rt, rs: u32, imm: u32) -> u32 {return 0x09 << 26 | rs << 21 | rt << 16 | imm}
+	addu :: proc(rd, rs, rt: u32) -> u32 {return rs << 21 | rt << 16 | rd << 11 | 0x21}
+	OPS := [6]u32{32, 33, 35, 39, 36, 37} // LB, LH, LW, LWU, LBU, LHU
+	OFFS := [6]u32{3, 2, 4, 4, 1, 6} // within the doubleword at r1
+	words: [dynamic]u32
+	defer delete(words)
+	// enough uses that r4-r7, not r1 or r3, are the cached fields
+	for k in u32(1) ..= 16 {
+		for r in u32(4) ..< 8 {append(&words, addiu(r, r, 0x10 * k + r))}
+	}
+	// LW (index 2) goes to each of r4-r7, so each cached register on
+	// x86-64 SysV (rsi, rdi, r8, r9) takes a movsxd load, in place and from
+	// the slow routine (load_field's destination).
+	ROTATIONS :: [4][6]u32{{4, 5, 6, 7, 8, 9}, {8, 9, 4, 5, 6, 7}, {7, 4, 5, 8, 9, 6}, {9, 8, 7, 6, 5, 4}}
+	for to in ROTATIONS {
+		for op, n in OPS {append(&words, op << 26 | 1 << 21 | to[n] << 16 | OFFS[n])}
+		append(&words, addu(3, 4, 5), addu(3, 3, 6), addu(3, 3, 7))
+	}
+	append(&words, JR_RA, 0)
+	data := make([]u8, 4 * len(words))
+	defer delete(data)
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + u32(len(data)))
+	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
+	fs := r5900.native_func(&a, f, {}, 1, &slow)
+	if a.wide && (len(a.sets) < 2 || a.sets[1].offs != {32 + 16 * 4, 32 + 16 * 5, 32 + 16 * 6, 32 + 16 * 7}) {
+		failed += 1
+		fmt.eprintln("FAIL load ext: the function caches not r4-r7:", a.sets)
+	}
+	funcs := [1]native.Blob_Func{fs[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for at in ([?]u32{0x00180000, 0x70000100, 0x80010008}) {
+		for v in ([?]u64{0x8584_8382_81ff_fe80, 0x7f7e_7d7c_7b7a_797f, 0xff7f_ff7f_807f_8000}) {
+			start := cpu.Cpu{next_event = max(u64)}
+			cpu.reg(&start.r, 1).d[0] = u64(at)
+			for r in 4 ..< 10 {cpu.reg(&start.r, r).d[0] = u64(r) << 12 | 0xabcd_0000_0000}
+			got: [2]cpu.Cpu
+			for interp in 0 ..< 2 {
+				mem.wr64(at, v)
+				cpu.state = start
+				if interp == 0 {
+					run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+					run()
+				} else {
+					for w, n in words[:len(words) - 2] {ps2.exec_insn(r5900.decode(AT + 4 * u32(n), w))}
+				}
+				got[interp] = cpu.state
+			}
+			for r in 3 ..< 10 {
+				n, i := cpu.reg(&got[0].r, r).d[0], cpu.reg(&got[1].r, r).d[0]
+				if n != i {
+					failed += 1
+					fmt.eprintfln("FAIL load ext at %08x of %016x: r%d native %x interp %x", at, v, r, n, i)
+				}
+			}
+		}
+	}
+	return
+}
+
+// Every load width from r1 at RAM, the scratchpad, kseg0, a RAM mirror,
+// an MMIO register (INTC_MASK) and an unmapped address, each run twice in
+// native code, then RAM again. Under fastmem the first run of a site off
+// the window faults and patches it to a thunk; the second runs the thunk,
+// and the last RAM run takes the thunk's in-range load. Each register must
+// match the interpreter's.
+@(private = "file")
+check_fastmem :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200c00)
+	JR_RA :: 0x03e00008
+	OPS := [8]u32{32, 33, 35, 36, 37, 39, 55, 30} // LB, LH, LW, LBU, LHU, LWU, LD, LQ
+	words: [dynamic]u32
+	defer delete(words)
+	for op, n in OPS {append(&words, op << 26 | 1 << 21 | (4 + u32(n)) << 16)}
+	append(&words, JR_RA, 0)
+	data := make([]u8, 4 * len(words))
+	defer delete(data)
+	for w, n in words {
+		data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+	}
+	a := r5900.native_asm(arch)
+	slow: map[string]int
+	defer delete(slow)
+	f := mips.func_make(AT, AT + u32(len(data)))
+	mips.discover(r5900.RULES, {base = AT, data = data}, f, {})
+	funcs := [1]native.Blob_Func{r5900.native_func(&a, f, {}, 1, &slow)[0]}
+	free_all(context.temp_allocator)
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	faults := core.fastmem_faults
+	mem.hw_read, mem.hw_read128, mem.vu_mem_addr = ps2.hw_read, ps2.hw_read128, vu.vu_mem_addr
+	mem.intc_mask = 0x8765
+	for at in ([?]u32{0x00180000, 0x70000100, 0x80010010, 0x20004560, 0x1000f010, 0x04000000, 0x00180000}) {
+		if at != 0x1000f010 && at != 0x04000000 {
+			mem.wr64(at, 0x8584_8382_81ff_fe80)
+			mem.wr64(at + 8, 0x7f7e_7d7c_7b7a_797f)
+		}
+		for turn in 0 ..< 2 {
+			start := cpu.Cpu{next_event = max(u64)}
+			cpu.reg(&start.r, 1).d[0] = u64(at)
+			for r in 4 ..< 12 {cpu.reg(&start.r, r)^ = {d = {u64(r) << 12 | 0xabcd_0000_0000, 0x1111}}}
+			got: [2]cpu.Cpu
+			for interp in 0 ..< 2 {
+				cpu.state = start
+				if interp == 0 {
+					run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
+					run()
+				} else {
+					for w, n in words[:len(words) - 2] {ps2.exec_insn(r5900.decode(AT + 4 * u32(n), w))}
+				}
+				got[interp] = cpu.state
+			}
+			for r in 4 ..< 12 {
+				n, i := cpu.reg(&got[0].r, r)^, cpu.reg(&got[1].r, r)^
+				if n.d != i.d {
+					failed += 1
+					fmt.eprintfln("FAIL fastmem at %08x turn %d: r%d native %x interp %x", at, turn, r, n.d, i.d)
+				}
+			}
+		}
+	}
+	if core.FASTMEM && arch == .X64_SysV && (core.fastmem_faults == faults || core.fastmem_patched == 0) {
+		failed += 1
+		fmt.eprintln("FAIL fastmem: no load faulted or none was patched:", core.fastmem_faults - faults, core.fastmem_patched)
 	}
 	return
 }
@@ -1335,12 +1713,79 @@ check_tail :: proc(arch: native.Arch) -> (failed: int) {
 	}
 	cpu.text_range(A, B + 0x100)
 	cpu.state = {}
-	cpu.state.r[3].d[0] = TURNS
+	cpu.reg(&cpu.state.r, 3).d[0] = TURNS
 	run := cast(proc())rawptr(code.base + uintptr(code.funcs[0].off))
 	run()
-	if got := cpu.state.r[3].d[0]; got != max(u64) {
+	if got := cpu.reg(&cpu.state.r, 3).d[0]; got != max(u64) {
 		failed += 1
 		fmt.eprintfln("FAIL tail branch loop: r3 %x, want %x", got, max(u64))
+	}
+	return
+}
+
+// BEQ, BNE, BLEZ and BGTZ compare all 64 bits of their registers: over
+// every pair of VALS, some equal in one half alone, as rs or rt, and $zero
+// on either side. Each function branches over an ori r3, $zero, 1 to its
+// jr ra, so r3 is 1 when the branch is not taken.
+@(private = "file")
+BRANCH_CHECKS :: 7
+
+@(private = "file")
+check_branch :: proc(arch: native.Arch) -> (failed: int) {
+	AT :: u32(0x00200600)
+	JR_RA :: 0x03e00008
+	ORI_R3 :: 0x0d << 26 | 3 << 16 | 1 // ori r3, $zero, 1
+	Br :: struct {
+		op, rs, rt: u32,
+	}
+	brs := [BRANCH_CHECKS]Br{{0x04, 1, 2}, {0x05, 1, 2}, {0x04, 1, 0}, {0x05, 0, 2}, {0x04, 0, 0}, {0x06, 1, 0}, {0x07, 1, 0}}
+	a := r5900.native_asm(arch)
+	funcs: [len(brs)]native.Blob_Func
+	slow: map[string]int
+	defer delete(slow)
+	for b, k in brs {
+		at := AT + 0x20 * u32(k)
+		// The offset 2 reaches the jr ra past the delay slot and the ori.
+		words := [?]u32{b.op << 26 | b.rs << 21 | b.rt << 16 | 2, 0, ORI_R3, JR_RA, 0}
+		data: [len(words) * 4]u8
+		for w, n in words {
+			data[4 * n], data[4 * n + 1], data[4 * n + 2], data[4 * n + 3] = u8(w), u8(w >> 8), u8(w >> 16), u8(w >> 24)
+		}
+		f := mips.func_make(at, at + len(data))
+		mips.discover(r5900.RULES, {base = at, data = data[:]}, f, {})
+		funcs[k] = {at, r5900.native_func(&a, f, {}, 1, &slow)[0].off}
+		free_all(context.temp_allocator)
+	}
+	code, err := core.native_load(native.make_blob(&a, funcs[:], {}), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("native_load:", err)
+		os.exit(1)
+	}
+	for b, k in brs {
+		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
+		for x in VALS {
+			for y in VALS {
+				reg := [3]u64{0, x, y}
+				s, t := reg[b.rs], reg[b.rt]
+				taken: bool
+				switch b.op {
+				case 0x04: taken = s == t
+				case 0x05: taken = s != t
+				case 0x06: taken = i64(s) <= 0
+				case 0x07: taken = i64(s) > 0
+				}
+				cpu.state = {}
+				cpu.reg(&cpu.state.r, 1).d = {x, ~x}
+				cpu.reg(&cpu.state.r, 2).d = {y, ~y}
+				run()
+				want := u64(0) if taken else 1
+				if got := cpu.reg(&cpu.state.r, 3).d[0]; got != want {
+					failed += 1
+					if failed > 20 {continue}
+					fmt.eprintfln("FAIL branch %02x rs %d rt %d: rs %016x rt %016x, r3 %x, want %x", b.op, b.rs, b.rt, x, y, got, want)
+				}
+			}
+		}
 	}
 	return
 }
@@ -1391,19 +1836,19 @@ check_jalr :: proc(arch: native.Arch) -> (failed: int) {
 		os.exit(1)
 	}
 	cpu.text_range(OUT, 0x00201400)
-	cpu.register(OUT, proc() {cpu.state.r[3].d[0] += 0x100})
+	cpu.register(OUT, proc() {cpu.reg(&cpu.state.r, 3).d[0] += 0x100})
 	for p, k in progs {
 		cpu.state = {}
 		ret := u64(p.at + 8)
-		cpu.state.r[4].d[0] = p.self ? ret : u64(OUT)
-		cpu.state.r[7].d[0] = ret
+		cpu.reg(&cpu.state.r, 4).d[0] = p.self ? ret : u64(OUT)
+		cpu.reg(&cpu.state.r, 7).d[0] = ret
 		run := cast(proc())rawptr(code.base + uintptr(code.funcs[k].off))
 		run()
 		want := [2]u64{p.self ? 0 : 0x100, ret}
-		got := [2]u64{cpu.state.r[3].d[0], cpu.state.r[31].d[0]}
+		got := [2]u64{cpu.reg(&cpu.state.r, 3).d[0], cpu.reg(&cpu.state.r, 31).d[0]}
 		if got != want {
 			failed += 1
-			fmt.eprintfln("FAIL jalr r4 = %x, slot %08x: r3 ra %x, want %x", cpu.state.r[4].d[0], p.slot, got, want)
+			fmt.eprintfln("FAIL jalr r4 = %x, slot %08x: r3 ra %x, want %x", cpu.reg(&cpu.state.r, 4).d[0], p.slot, got, want)
 		}
 	}
 	return
@@ -1423,9 +1868,9 @@ check_mem :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 				vf:    [32]u128,
 				q:     u128,
 			}
-			start: cpu.Cpu
-			start.r[1].d = {u64(at + MEM_BACK), 0x0123_4567_89ab_cdef}
-			start.r[2].d = {u64(at), ~u64(at)}
+			start := cpu.Cpu{next_event = max(u64)}
+			cpu.reg(&start.r, 1).d = {u64(at + MEM_BACK), 0x0123_4567_89ab_cdef}
+			cpu.reg(&start.r, 2).d = {u64(at), ~u64(at)}
 			got: [2]Got
 			for interp in 0 ..< 2 {
 				for &v, n in vu.vu0.vf[1:] {v.q = u128(at) << 64 | u128(n + 1) * 0x0101_0101_0101_0101}
@@ -1474,9 +1919,9 @@ check_unaligned :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) ->
 			q0 := base &~ 15
 			for watch in ([?]u8{0, 1}) {
 				for v in ([?]u64{0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210}) {
-					start: cpu.Cpu
-					start.r[1].d = {0x5a5a_5a5a_0000_0000 | u64(at - u32(i32(i16(c.w)))), ~v}
-					start.r[2].d = {v, v ~ 0x5555}
+					start := cpu.Cpu{next_event = max(u64)}
+					cpu.reg(&start.r, 1).d = {0x5a5a_5a5a_0000_0000 | u64(at - u32(i32(i16(c.w)))), ~v}
+					cpu.reg(&start.r, 2).d = {v, v ~ 0x5555}
 					for &f, n in start.f {f.u = 0x5a5a0000 | u32(n)}
 					start.f[2].u = u32(v >> 16)
 					got: [2]struct {
@@ -1523,7 +1968,7 @@ check_fpu :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 		for y in F_VALS {
 			for acc in ACC_VALS {
 				for cond in ([?]u32{0, cpu.FCR31_C}) {
-					start: cpu.Cpu
+					start := cpu.Cpu{next_event = max(u64)}
 					for &f, n in start.f {f.u = 0x5a5a0000 | u32(n)}
 					start.f[1].u, start.f[2].u = x, y
 					start.acc.u = acc
@@ -1560,8 +2005,13 @@ check_fpu :: proc(c: Case, addr: u32, run: proc(), failed, checks: int) -> (int,
 // The fields where native and interp differ.
 @(private = "file")
 diff :: proc(n, i: cpu.Cpu) {
+	if n.cycles != i.cycles || n.next_event != i.next_event || n.unwinding != i.unwinding {
+		fmt.eprintfln("  cycles, next_event, unwinding native %d %d %v interp %d %d %v", n.cycles, n.next_event, n.unwinding, i.cycles, i.next_event, i.unwinding)
+	}
+	nr, ir := n.r, i.r
 	for r in 0 ..< 32 {
-		if n.r[r].q != i.r[r].q {fmt.eprintfln("  r%d native %032x interp %032x", r, n.r[r].q, i.r[r].q)}
+		a, b := cpu.reg(&nr, r).q, cpu.reg(&ir, r).q
+		if a != b {fmt.eprintfln("  r%d native %032x interp %032x", r, a, b)}
 	}
 	if n.hi.q != i.hi.q {fmt.eprintfln("  hi native %032x interp %032x", n.hi.q, i.hi.q)}
 	if n.lo.q != i.lo.q {fmt.eprintfln("  lo native %032x interp %032x", n.lo.q, i.lo.q)}

@@ -119,8 +119,9 @@ platform_init :: proc(title: cstring) -> bool {
 		a, _, rest := strings.partition(v, ",")
 		b, _, path := strings.partition(rest, ",")
 		statetest = {strconv.parse_int(a) or_else 0, strconv.parse_int(b) or_else 0}
-		core.state_path = strings.clone(path) // env strings last one vblank
+		statetest_path = strings.clone(path) // env strings last one vblank
 	}
+	if !state_keys_init() {return false}
 	if v, ok := core.env_lookup("RBTEST"); ok {
 		for f, i in strings.split(v, ",", context.temp_allocator) {
 			if i < len(rbtest) {rbtest[i] = strconv.parse_int(f) or_else 0}
@@ -130,6 +131,14 @@ platform_init :: proc(title: cstring) -> bool {
 	core.snap_add(&frame)
 	core.snap_add(&next_shot)
 	core.snap_add(&vblank)
+	// next_shot indexes this run's SHOT list, which a state file's run may
+	// not share: from a file, the first shot not yet due (vblank is the one
+	// state_keys_frame loads at, its shots still to come).
+	append(&core.snap_hooks, core.Snap_Hook{save = proc(_: int) {}, load = proc(id: int) {
+		if id != core.STATE_HOOK_ID {return}
+		next_shot = 0
+		for next_shot < len(shots) && shots[next_shot] < vblank {next_shot += 1}
+	}})
 	// Headless runs take input from PRESS only, so they replay exactly, and
 	// open no audio device (a runner may have none).
 	subsystems := sdl.InitFlags{.VIDEO, .AUDIO, .GAMECONTROLLER}
@@ -199,7 +208,7 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	if !net_init() {return false}
 	// Snapshot and rollback runs draw every frame (gs.replays).
-	gs.replays = snaptest != {} || statetest != {} || rbtest[1] > 0 || net_on
+	gs.replays = snaptest != {} || statetest != {} || len(key_presses) > 0 || rbtest[1] > 0 || net_on
 	gs.state.write = gs.write
 	gs.state.transfer = gs.transfer
 	// The boot chains Boot.vblank after this (ps2/boot.odin): set here
@@ -271,6 +280,7 @@ vblank_frame :: proc() {
 		if ev.type == .QUIT {quit(0)}
 		// Hotplug; also fires at startup for pads already plugged in.
 		core.input_event(ev)
+		if ev.type == .KEYDOWN {state_key(ev.key)}
 	}
 	// A compat probe's branch: emulated, and nothing else (probe.odin).
 	if probe_running() {
@@ -317,6 +327,7 @@ vblank_frame :: proc() {
 		core.input_script_frame(u64(frame), mem.ram)
 		snaptest_frame()
 		if statetest != {} {statetest_frame()}
+		state_keys_frame()
 		if rbtest[1] > 0 {rbtest_frame()}
 		if stats && frame % STATS_FRAMES == 0 {print_stats()}
 		if frame % STATS_FRAMES == 0 {vu.vu_stats_window(frame)}
@@ -451,11 +462,18 @@ print_stats :: proc() {
 	@(static) audio_samples0: int
 	@(static) haz0: type_of(gs.band_stats)
 	@(static) xfer0: type_of(gs.xfer_stats)
+	@(static) fault0, patch0: u64
 	@(static) bidle0: [gs.BAND_MAX + 1]gs.Band_Idle
 	bidle: [gs.BAND_MAX + 1]gs.Band_Idle
 	pidle, nw := gs.band_idle_stats(bidle[1:])
 	bidle[0] = pidle
-	if t0 == {} {fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)}
+	if t0 == {} {
+		fmt.eprintfln("stats: band spin %d", gs.BAND_SPIN)
+		// The first line has no window: faults so far, from boot or a state load.
+		if core.fastmem_faults != 0 {
+			fmt.eprintfln("stats: fastmem faults %d before frame %d  sites patched %d", core.fastmem_faults, frame, core.fastmem_patched)
+		}
+	}
 	now := time.tick_now()
 	tsc := cpu.prof_now()
 	rb := core.rb_stats().total
@@ -495,6 +513,11 @@ print_stats :: proc() {
 				f64(xs.px24 - xfer0.px24) / f64(STATS_FRAMES),
 				f64(xs.px - xfer0.px) / f64(STATS_FRAMES))
 		}
+		// Fastmem loads that faulted off the window (core/fastmem.odin): a site's
+		// first, which patches it, or each one once the thunk room is full.
+		if f := core.fastmem_faults; f != fault0 {
+			fmt.eprintfln("stats: fastmem faults/frame %.2f  sites patched %d", f64(f - fault0) / f64(STATS_FRAMES), core.fastmem_patched - patch0)
+		}
 		if gs.haz_on {
 			st := gs.band_stats
 			per := 1 / f64(STATS_FRAMES)
@@ -508,6 +531,7 @@ print_stats :: proc() {
 	bidle0 = bidle
 	haz0 = gs.band_stats
 	xfer0 = gs.xfer_stats
+	fault0, patch0 = core.fastmem_faults, core.fastmem_patched
 	t0, cyc0, idle0, spin0, tsc0, prof0 = now, cpu.state.cycles, kernel.idle_cycles, cpu.spin_cycles, tsc, cpu.prof
 	top0, pace0, rb0 = cpu.prof_top, stats_pace, rb
 	audio_total0, audio_samples0 = audio_speed_total, audio_speed_samples
@@ -560,13 +584,17 @@ snaptest_frame :: proc() {
 }
 
 // STATE=<save>,<load>,<path>: write a state file to <path> at presented
-// frame <save>, and load it once at frame <load>, in this process (the file
-// holds state only the process that wrote it can load). The frames after
-// the load must match a plain run's, as SNAPTEST's do.
+// frame <save>, and load it once at frame <load>. The frames after the load
+// must match a plain run's, as SNAPTEST's do. A frame no run reaches (-1)
+// skips that step: STATE=-1,30,<path> loads a file at frame 30, under FLAT
+// one any run of the game wrote (a native build's file holds host stacks,
+// so only the process that wrote it loads it).
 @(private)
 statetest: [2]int
 @(private)
 statetest_loaded: bool
+@(private)
+statetest_path: string
 
 @(private)
 statetest_frame :: proc() {
@@ -575,6 +603,7 @@ statetest_frame :: proc() {
 	if frame == statetest[1] && !statetest_loaded {op = .State_Load; statetest_loaded = true}
 	if op != .None {
 		core.snap_op = op
+		core.state_path = statetest_path // a state key may have pointed it at a slot
 		core.state_frame = u64(frame)
 	}
 }

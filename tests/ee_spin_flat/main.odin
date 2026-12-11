@@ -26,6 +26,7 @@ import "core:os"
 import "core:strings"
 import "ps:core"
 import "ps:ps2"
+import "ps:tests/capture"
 import cpu "ps:ps2/cpu"
 import kernel "ps:ps2/kernel"
 import "ps:ps2/mem"
@@ -186,7 +187,7 @@ main :: proc() {
 	for c in CASES {
 		got: [2][]string
 		for on, n in ([2]string{"on", "off"}) {
-			state, out, errs, perr := os.process_exec({command = {self, c.name, on}}, context.temp_allocator)
+			state, out, errs, perr := capture.exec({command = {self, c.name, on}}, context.temp_allocator)
 			lines := strings.split_lines(strings.trim_space(string(out)), context.temp_allocator)
 			if perr != nil || state.exit_code != 0 || len(lines) != 2 {
 				fmt.eprintfln("FAIL %s %s: %v exit %d, said %q %q", c.name, on, perr, state.exit_code, string(out), string(errs))

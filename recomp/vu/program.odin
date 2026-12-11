@@ -202,9 +202,11 @@ vih_entry :: proc(uw, lw: u32) -> u32 {
 // other branch stops at the pair before it, which wrote no VI it reads, or
 // was run by the interpreter, which enters every pair. A jump to a pair either marks clears Vu.vih, as the
 // interpreter's jumps do, and so does every JR and JALR. Both are in the
-// temp allocator.
+// temp allocator. A branch fixed marks (native's fix_branches) stays
+// delayed but enters no pairs: compiled code works out at compile time
+// which value it reads, and no reader of Vu.vih looks back into its pairs.
 @(private)
-delay_pairs :: proc(pairs: []Pair, ext: []bool) -> (delayed, enter: []bool) {
+delay_pairs :: proc(pairs: []Pair, ext: []bool, fixed: []bool = nil) -> (delayed, enter: []bool) {
 	n := len(pairs)
 	delayed = make([]bool, n, context.temp_allocator)
 	enter = make([]bool, n, context.temp_allocator)
@@ -228,6 +230,7 @@ delay_pairs :: proc(pairs: []Pair, ext: []bool) -> (delayed, enter: []bool) {
 		if ext != nil && !ext[before] {writes = true}
 		if !writes && !leave_pair(pairs, i) {continue}
 		delayed[i] = true
+		if fixed != nil && fixed[i] {continue}
 		for k in 1 ..= 4 {enter[(i + n - k) % n] = true}
 	}
 	return
@@ -360,6 +363,9 @@ classify :: proc(lw, uw: u32) -> Pair {
 	case 0x18, 0x1a, 0x1b: // FMEQ/FMAND/FMOR
 		p.mode = .Lower_First
 		p.reads[.Mac] |= DEPTH_READ
+	case 0x14, 0x16, 0x17: // FSEQ/FSAND/FSOR, sticky bits from the same old value
+		p.mode = .Lower_First
+		p.reads[.Status] |= DEPTH_READ
 	case 0x40:
 		if lw & 63 < 0x3c {
 			p.mode = .Serial
@@ -514,11 +520,11 @@ stall_waits :: proc(p: Pair, w: Waits) -> (after: Waits, stalls: u64) {
 	after = w
 	switch {
 	case q_waits(p):
-		// q_wait cycles, landing Q.
+		// Until Q's cycle (q_at), landing Q.
 		stalls = w.q
 		after.q = 1
 	case p_waits(p):
-		// p_wait - 1 cycles, leaving at most 1.
+		// Until one cycle before P's (p_at), leaving at most 1.
 		stalls = w.p >> 1 &~ 1 | u64(w.p & 3 != 0)
 		after.p = w.p & 1 | u64(w.p &~ 1 != 0) << 1
 		if p_issue(p) != 0 {after.p = 1} // lands the pending P
@@ -546,8 +552,8 @@ issue_waits :: proc(p: Pair, w: Waits) -> Waits {
 }
 
 // Whether pair p, starting with waits w, can find status I and D due from
-// the FDIV unit (vu.vu_q_due) once its stall is done: the last tick left
-// Q's wait at Q_FLAGS, or a stall can carry a longer wait down to it.
+// the FDIV unit (vu.vu_resolve) once its stall is done: Q's wait is at
+// Q_FLAGS, or a stall can carry a longer wait down to it.
 @(private)
 q_due :: proc(p: Pair, w: Waits) -> bool {
 	_, stalls := stall_waits(p, w)
@@ -555,7 +561,9 @@ q_due :: proc(p: Pair, w: Waits) -> bool {
 }
 
 // The waits after pair p, from those it starts with, w: vu_before, the
-// op, then vu_tick.
+// op, then a cycle on. A wait here is the cycles left until the value's
+// cycle (vu.Vu q_at, p_at), so these sets prove at compile time where it
+// has landed.
 @(private)
 waits_after :: proc(p: Pair, w: Waits) -> Waits {
 	mid, _ := stall_waits(p, w)
@@ -886,18 +894,18 @@ STATUS_ALL :: 0xfff
 STATUS_LOW :: 0x00f
 
 // The status bits a unit's programs read, in any pair, compiled or not:
-// every bit on VU0, where the EE reads status with CFC2 and macro ops set
-// it; on VU1 those of FSAND's immediate, and every bit for FSEQ and FSOR,
-// which compare the whole status. VU1 status is otherwise never read: the
-// EE has no path to it, and VU0 reaches it only through its window onto
-// VU1's registers (the runtime's vu0_window_load), at an address with bit
-// 0x400 set that no captured VU0 program uses; such a read sees the status
-// VU1 last stored. Code no program covers runs in the interpreter, which
-// computes status itself. Either read of a bit compiled VU1 code did not
-// keep (status_kept) is a compat row (the runtime's vu1_status_read).
+// those of FSAND's immediate, and every bit for FSEQ and FSOR, which
+// compare the whole status. VU1 status is otherwise never read: the EE has
+// no path to it, and VU0 reaches it only through its window onto VU1's
+// registers (the runtime's vu0_window_load), at an address with bit 0x400
+// set that no captured VU0 program uses; such a read sees the status VU1
+// last stored. The EE reads VU0 status with CFC2, but on the gate discs
+// not after a program whose code drops it, and macro ops write bits 0-3
+// whole. Code no program covers runs in the interpreter, which computes
+// status itself. A read of a bit compiled code did not keep (status_kept)
+// is a compat row (the runtime's vu1_status_read and vu0_status_read).
 @(private)
 reads_status :: proc(progs: []Prog, unit: Unit) -> (bits: u32) {
-	if unit == .VU0 {return STATUS_ALL}
 	for p in progs {bits |= words_reads_status(p.words[:])}
 	return bits
 }
@@ -965,11 +973,11 @@ analyze :: proc(words: []u32, ext: []bool, entries: []u32, unit: Unit, status: u
 	if unit == .VU0 {wait_loops(pairs, ext, mask)} // only VU0 parks
 	demand_waits(pairs, ext, mask)
 	demand_flags(pairs, ext, mask, status != 0)
-	// VU0 computes status, VU1 where it is demanded, without the sticky
-	// bits when only STATUS_LOW is kept.
+	// Status where it is demanded, without the sticky bits when only
+	// STATUS_LOW is kept.
 	for &p in pairs {
 		p.flags = status == STATUS_LOW ? .Mac_Status_Low : .Mac_Status
-		if unit == .VU1 && p.out[.Status] & DEPTH_NOW == 0 {p.flags = p.out[.Mac] & DEPTH_NOW != 0 ? .Mac : .None}
+		if p.out[.Status] & DEPTH_NOW == 0 {p.flags = p.out[.Mac] & DEPTH_NOW != 0 ? .Mac : .None}
 	}
 	return pairs, dispatch_targets(pairs, mask, entries)
 }

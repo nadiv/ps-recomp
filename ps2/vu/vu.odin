@@ -55,27 +55,30 @@ Vu :: struct {
 	old_mac:    [3]u32,
 	old_status: [3]u32,
 	old_clip:   [3]u32,
-	// Q as DIV, SQRT or RSQRT leaves it, and the pairs until it lands (0:
-	// none pending). See VU_Q_DIV.
+	// Q as DIV, SQRT or RSQRT leaves it, and the cycle it lands at: the
+	// first pair to start at or past it, after its stall, reads it. See
+	// VU_Q_DIV.
 	q_next: f32,
-	q_wait: u32,
-	// P as an EFU op leaves it, and the pairs until it lands (0: none
-	// pending). See VU_EFU_LATENCY.
+	q_at:   u32,
+	// P as an EFU op leaves it, and the cycle it lands at. See
+	// VU_EFU_LATENCY.
 	p_next: f32,
-	p_wait: u32,
+	p_at:   u32,
 	// Status I (0x10) and D (0x20) of the pending DIV, SQRT or RSQRT, set
-	// by the pair after its wait drops to VU_Q_FLAGS.
+	// by the first pair to start at or past q_at - VU_Q_FLAGS.
 	q_flags: u32,
-	// Nonzero: Q's wait has reached VU_Q_FLAGS and its I and D bits are not
-	// yet in status; the next pair sets them (vu_q_due).
-	q_due:   u32,
+	// What has not yet gone into q, status and p (VU_PEND_Q, VU_PEND_FLAGS,
+	// VU_PEND_P). Nothing counts down per pair: a value lands when a pair
+	// that reads it starts at or past its cycle (vu_resolve), or when the
+	// unit drains (vu_drain).
+	pend:   u32,
 	// The pairs a branch's VI delay looks back over (vi_branch), newest
 	// first, as VIH entries; 0 where control arrived by a jump or the
 	// microprogram started.
 	vih:    [4]u32,
 	// Time in cycles: one at the start of each pair and one for each stall
-	// cycle (vu_wait). Only differences are used, on VU1: how far the GIF
-	// has read a kicked packet (vu1_kick_store).
+	// cycle (vu_wait). Only differences are used: how far the GIF has read
+	// a kicked packet on VU1 (vu1_kick_store), and when Q and P land.
 	cycle:  u32,
 	// VU1: nonzero while an XGKICK's packet is not yet sent (vu1_xgkick).
 	kick:   u32,
@@ -146,7 +149,9 @@ vu0_ctrl_read :: proc(n: u8) -> u32 {
 	cpu.spin_dirty |= cpu.SPIN_SIDE // the spin skip's probe (ps2/spin.odin)
 	switch n {
 	case 0 ..< 16: return u32(vu0.vi[n])
-	case 16: return vu0.status
+	case 16:
+		vu0_status_read(.Cfc2, 0, VU_STATUS_ALL)
+		return vu0.status
 	case 17: return vu0.mac
 	case 18: return vu0.clip
 	case 20: return vu0.r
@@ -168,7 +173,9 @@ vu0_ctrl_write :: proc(n: u8, v: u32) {
 		vu0.vi[n] = u16(v)
 		// What a parked microprogram waits for: it goes on from its loop.
 		if vu0_parked {vu0_exec(vu0.tpc, true)}
-	case 16: vu0.status = v
+	case 16:
+		vu0.status = v
+		vu0_status_stale = 0 // every bit written whole
 	case 18: vu0.clip = v
 	case 20: vu0.r = v & 0x7fffff
 	case 21: vu0.i = transmute(f32)v
@@ -226,8 +233,12 @@ vu0_macro :: proc(w: u32) {
 	cpu.spin_dirty |= cpu.SPIN_SIDE // the spin skip's probe (ps2/spin.odin)
 	when cpu.FALLBACK_COUNT {cpu.fallback_vu0[cpu.cop2_key(w)] += 1}
 	if vu0_parked {vu0_park_note(.Macro)}
+	// Macro mode lands Q and P at once: their due cycles stay as they were,
+	// as native code (recomp/vu native_macro) leaves them.
+	q_at, p_at := vu0.q_at, vu0.p_at
 	vu_op(&vu0, w)
 	vu_drain(&vu0) // macro mode waits for Q, and sets I and D at once
+	vu0.q_at, vu0.p_at = q_at, p_at
 }
 
 // One operation in COP2 layout. Macro instructions, micro-mode upper
@@ -401,14 +412,11 @@ vu_op :: proc(v: ^Vu, w: u32, pc: u32 = VU_PC_MACRO) #no_bounds_check {
 		if w & 3 == 1 && it != 0 {v.vi[it] += 1}
 		v.vi[0] = 0
 	case 0x38: // VDIV
-		v.q_flags = vu_div_bits(s[fsf], t[ftf])
-		v.q_next, v.q_wait = cpu.fdiv(s[fsf], t[ftf]), VU_Q_DIV
+		vu_q_issue(v, cpu.fdiv(s[fsf], t[ftf]), vu_div_bits(s[fsf], t[ftf]), VU_Q_DIV)
 	case 0x39: // VSQRT
-		v.q_flags = vu_div_bits(1, t[ftf] < 0 ? 0 : 1)
-		v.q_next, v.q_wait = math.sqrt(abs(ct[ftf])), VU_Q_DIV
+		vu_q_issue(v, math.sqrt(abs(ct[ftf])), vu_div_bits(1, t[ftf] < 0 ? 0 : 1), VU_Q_DIV)
 	case 0x3a: // VRSQRT
-		v.q_flags = vu_div_bits(s[fsf], t[ftf])
-		v.q_next, v.q_wait = cpu.frsqrt(s[fsf], t[ftf]), VU_Q_RSQRT
+		vu_q_issue(v, cpu.frsqrt(s[fsf], t[ftf]), vu_div_bits(s[fsf], t[ftf]), VU_Q_RSQRT)
 	case 0x3b: // VWAITQ
 	case 0x3c: if it != 0 {v.vi[it] = u16(v.vf[fs].u[fsf])} // VMTIR
 	case 0x3d: // VMFIR
@@ -441,20 +449,20 @@ vu_op :: proc(v: ^Vu, w: u32, pc: u32 = VU_PC_MACRO) #no_bounds_check {
 	case 0x6c: // XGKICK (VU1 only)
 		if v != &vu1 {cpu.fatal("vu0: XGKICK %08x does not exist on VU0", w)}
 		vu1_xgkick(v.vi[is])
-	case 0x70: v.p_next, v.p_wait = vclamp(cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), VU_EFU_LATENCY[0x0] // ESADD
-	case 0x71: v.p_next, v.p_wait = cpu.fdiv(1, cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), VU_EFU_LATENCY[0x1] // ERSADD
-	case 0x72: v.p_next, v.p_wait = math.sqrt(cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), VU_EFU_LATENCY[0x2] // ELENG
-	case 0x73: v.p_next, v.p_wait = cpu.frsqrt(1, cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), VU_EFU_LATENCY[0x3] // ERLENG
-	case 0x74: v.p_next, v.p_wait = math.atan(cpu.fdiv(cs.y, cs.x)), VU_EFU_LATENCY[0x4] // EATANxy
-	case 0x75: v.p_next, v.p_wait = math.atan(cpu.fdiv(cs.z, cs.x)), VU_EFU_LATENCY[0x5] // EATANxz
-	case 0x76: v.p_next, v.p_wait = vclamp(cs.x + cs.y + cs.z + cs.w), VU_EFU_LATENCY[0x6] // ESUM
-	case 0x78: v.p_next, v.p_wait = math.sqrt(abs(cs[fsf])), VU_EFU_LATENCY[0x8] // ESQRT
-	case 0x79: v.p_next, v.p_wait = cpu.frsqrt(1, cs[fsf]), VU_EFU_LATENCY[0x9] // ERSQRT
-	case 0x7a: v.p_next, v.p_wait = cpu.fdiv(1, cs[fsf]), VU_EFU_LATENCY[0xa] // ERCPR
+	case 0x70: vu_p_issue(v, vclamp(cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), 0x0) // ESADD
+	case 0x71: vu_p_issue(v, cpu.fdiv(1, cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), 0x1) // ERSADD
+	case 0x72: vu_p_issue(v, math.sqrt(cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), 0x2) // ELENG
+	case 0x73: vu_p_issue(v, cpu.frsqrt(1, cs.x * cs.x + cs.y * cs.y + cs.z * cs.z), 0x3) // ERLENG
+	case 0x74: vu_p_issue(v, math.atan(cpu.fdiv(cs.y, cs.x)), 0x4) // EATANxy
+	case 0x75: vu_p_issue(v, math.atan(cpu.fdiv(cs.z, cs.x)), 0x5) // EATANxz
+	case 0x76: vu_p_issue(v, vclamp(cs.x + cs.y + cs.z + cs.w), 0x6) // ESUM
+	case 0x78: vu_p_issue(v, math.sqrt(abs(cs[fsf])), 0x8) // ESQRT
+	case 0x79: vu_p_issue(v, cpu.frsqrt(1, cs[fsf]), 0x9) // ERSQRT
+	case 0x7a: vu_p_issue(v, cpu.fdiv(1, cs[fsf]), 0xa) // ERCPR
 	case 0x7b: // WAITP
-	case 0x7c: v.p_next, v.p_wait = math.sin(cs[fsf]), VU_EFU_LATENCY[0xc] // ESIN
-	case 0x7d: v.p_next, v.p_wait = math.atan(cs[fsf]), VU_EFU_LATENCY[0xd] // EATAN
-	case 0x7e: v.p_next, v.p_wait = vclamp(math.exp(-cs[fsf])), VU_EFU_LATENCY[0xe] // EEXP
+	case 0x7c: vu_p_issue(v, math.sin(cs[fsf]), 0xc) // ESIN
+	case 0x7d: vu_p_issue(v, math.atan(cs[fsf]), 0xd) // EATAN
+	case 0x7e: vu_p_issue(v, vclamp(math.exp(-cs[fsf])), 0xe) // EEXP
 	case:
 		cpu.fatal("vu%d: unknown op %08x", v == &vu1 ? 1 : 0, w)
 	}
@@ -485,11 +493,13 @@ vu_put_flags :: proc(v: ^Vu, dst: ^Vf, dest: u32, r: [4]f32) #no_bounds_check {
 	if mac & 0x0f != 0 {st |= 1}
 	if mac & 0xf0 != 0 {st |= 2}
 	v.status = (v.status &~ 0xf) | st | st << 6
+	// Z, S, U and O written whole; the sticky copies are OR'd and stay stale.
+	if v == &vu0 {vu0_status_stale &= ~u32(VU_STATUS_LOW)}
 }
 
 // Status I/D bits for DIV-family ops of a / b: 0/0 is invalid (0x10), x/0
-// divide by zero (0x20). Held in q_flags until the pair after the wait
-// drops to VU_Q_FLAGS (vu_q_due).
+// divide by zero (0x20). Held in q_flags until the first pair at or past
+// q_at - VU_Q_FLAGS (vu_resolve).
 @(private)
 vu_div_bits :: proc "contextless" (a, b: f32) -> u32 {
 	if b != 0 {return 0}
@@ -692,11 +702,11 @@ vu1_status_stale: u32
 @(private)
 vu1_status_warned: bool
 
-// Who read VU1's status after compiled code left it stale: a VU0 micro
+// Who read a VU's status after compiled code left it stale: a VU0 micro
 // load through its window onto VU1's registers (VU0_WINDOW), an EE macro
-// load the same way, or FSEQ, FSAND or FSOR in VU1 code the interpreter
-// runs.
-Vu_Status_Reader :: enum u32 {Window, Macro, Fs}
+// load the same way, FSEQ, FSAND or FSOR in code the interpreter runs, or
+// an EE CFC2 of VU0's vi16.
+Vu_Status_Reader :: enum u32 {Window, Macro, Fs, Cfc2}
 
 // Note a read of the status bits bits of VU1 by reader at pc (0 for Macro,
 // which has no micro address) when one is stale.
@@ -706,6 +716,28 @@ vu1_status_read :: proc(reader: Vu_Status_Reader, pc: u32, bits: u32) {
 	if !vu1_status_warned {
 		vu1_status_warned = true
 		fmt.eprintfln("vu1: status read (%v, pc %04x) after compiled code that does not compute it", reader, pc)
+	}
+}
+
+// VU0's twin of vu1_status_stale: compiled VU0 code keeps only the status
+// bits of its program's kept, and the others are stale once it has run,
+// until a write sets them whole: CTC2 of vi16 (vu0_ctrl_write) every bit,
+// FSSET the sticky bits 6-11, and an upper op that writes MAC, in the
+// interpreter (vu_put_flags) or EE macro code, Z, S, U and O (bits 0-3; it
+// ORs the sticky copies, which stay stale). A read of a stale bit is a
+// compat row (Vu0_Status) on every run, and said once on stderr.
+vu0_status_stale: u32
+@(private)
+vu0_status_warned: bool
+
+// Note a read of the status bits bits of VU0 by reader (Cfc2 or Fs) at pc
+// (0 for Cfc2: the EE pc is not kept in native code) when one is stale.
+vu0_status_read :: proc(reader: Vu_Status_Reader, pc: u32, bits: u32) {
+	if vu0_status_stale & bits == 0 {return}
+	core.compat_unknown(.Vu0_Status, u32(reader), pc, pc = pc)
+	if !vu0_status_warned {
+		vu0_status_warned = true
+		fmt.eprintfln("vu0: status read (%v, pc %04x) after compiled code that does not compute it", reader, pc)
 	}
 }
 
@@ -738,21 +770,20 @@ vu1_register :: proc(code: []u32, run: Vu_Run, kept: u32 = VU_STATUS_ALL) {
 	vu1_register_ranges({{0, code}}, run, kept)
 }
 
-// A program compiled from the given runs of micro memory. VU0 code keeps
-// every status bit; VU1 code those of kept (Vu_Program.kept).
-vu0_register_ranges :: proc(ranges: []Vu_Range, run: Vu_Run) {
-	micro_register(&vu0_table, ranges, run, kept = VU_STATUS_ALL)
+// A program compiled from the given runs of micro memory, whose code keeps
+// the status bits of kept (Vu_Program.kept).
+vu0_register_ranges :: proc(ranges: []Vu_Range, run: Vu_Run, kept: u32 = VU_STATUS_ALL) {
+	micro_register(&vu0_table, ranges, run, kept = kept)
 }
 vu1_register_ranges :: proc(ranges: []Vu_Range, run: Vu_Run, kept: u32 = VU_STATUS_ALL) {
 	micro_register(&vu1_table, ranges, run, kept = kept)
 }
 
 // A program in native code (ps2/native.odin load_native, unless VUNATIVE=0),
-// from the given runs of unit's micro memory. kept as vu1_register_ranges;
-// VU0's is every bit.
+// from the given runs of unit's micro memory. kept as vu1_register_ranges.
 vu_register_native :: proc(unit: int, ranges: []Vu_Range, native: Vu_Native, kept: u32 = VU_STATUS_ALL) {
 	if unit == 0 {
-		micro_register(&vu0_table, ranges, nil, native, VU_STATUS_ALL)
+		micro_register(&vu0_table, ranges, nil, native, kept)
 	} else {
 		micro_register(&vu1_table, ranges, nil, native, kept)
 	}
@@ -1005,7 +1036,7 @@ micro_exec :: #force_inline proc(v: ^Vu, t: ^Micro_Table($N), gen: ^u32, pairs: 
 		// the interpreter. Compiled code starts with no Q or P pending
 		// (recomp/vu's demand_waits): until both land, the interpreter runs.
 		last: ^Vu_Program
-		for compiled && t.stop[pc / 8] && v.q_wait | v.p_wait == 0 {
+		for compiled && t.stop[pc / 8] && vu_settled(v) {
 			prog := micro_lookup(t, v.micro, gen^, pc)
 			if prog == nil || prog == last {break}
 			last = prog
@@ -1034,7 +1065,7 @@ micro_exec :: #force_inline proc(v: ^Vu, t: ^Micro_Table($N), gen: ^u32, pairs: 
 					cpu.fallback_vu_unlabelled[{v == &vu0 ? 0 : 1, u32(index), pc}] += 1
 				}
 			}
-			if v == &vu1 {vu1_status_stale |= ~prog.kept & VU_STATUS_ALL}
+			if v == &vu1 {vu1_status_stale |= ~prog.kept & VU_STATUS_ALL} else {vu0_status_stale |= ~prog.kept & VU_STATUS_ALL}
 			if exit == .End {return pc, true, false}
 			// Parked as the interpreter parks: the pipeline drained.
 			if park && exit == .Park {
@@ -1103,7 +1134,7 @@ vu_interp :: #force_inline proc(v: ^Vu, pairs: []Vu_Pair_Info, pc: u32, stop: []
 		pre := [3]u32{v.mac, v.status, v.clip}
 		e := info.vih
 		if e & VIH_WRITE != 0 {e |= u32(v.vi[(e >> 16) & 15])}
-		vu_q_due(v)
+		vu_resolve(v)
 		if info.serial {
 			vu_op(v, uw)
 			taken, dst = vu_lower(v, lw, pc)
@@ -1111,7 +1142,6 @@ vu_interp :: #force_inline proc(v: ^Vu, pairs: []Vu_Pair_Info, pc: u32, stop: []
 			taken, dst = vu_pair(v, uw, lw, pc)
 		}
 		vu_flags_shift(v, pre)
-		vu_tick(v)
 		v.vih = {e, v.vih[0], v.vih[1], v.vih[2]}
 		if park && !info.idle {idle = false}
 		if jumping { // that was the delay slot
@@ -1119,7 +1149,7 @@ vu_interp :: #force_inline proc(v: ^Vu, pairs: []Vu_Pair_Info, pc: u32, stop: []
 			jumping = false
 			v.vih = {}
 			if park && !taken {
-				if next == land && idle && v.q_wait | v.p_wait | v.q_due == 0 {
+				if next == land && idle && vu_settled(v) {
 					vu_flags_seed(v)
 					return next, false, true
 				}
@@ -1133,7 +1163,7 @@ vu_interp :: #force_inline proc(v: ^Vu, pairs: []Vu_Pair_Info, pc: u32, stop: []
 		if ending {return next, true, false}
 		if uw & (1 << 30) != 0 {ending = true}
 		pc = next
-		if !jumping && !ending && v.q_wait | v.p_wait == 0 && int(pc / 8) < len(stop) && stop[pc / 8] {break}
+		if !jumping && !ending && int(pc / 8) < len(stop) && stop[pc / 8] && vu_settled(v) {break}
 	}
 	return pc, false, false
 }
@@ -1152,18 +1182,19 @@ vu_flags_seed :: proc "contextless" (v: ^Vu) {
 // so with no stall the pair VU_Q_DIV (VU_Q_RSQRT) after the DIV is the
 // first to read the new Q and the ones before read the old. The FDIV unit
 // keeps one op: a WAITQ, or a DIV, SQRT or RSQRT while one is pending,
-// stalls until it lands (q_wait cycles, as microVU's mVUanalyzeFDIV and
+// stalls until it lands (to q_at, as microVU's mVUanalyzeFDIV and
 // WAITQ stall regs.q), and that pair's upper op reads the new Q. Status I
-// and D of the op are set by the first pair to start after its wait drops
-// to VU_Q_FLAGS, after that pair's stall, as microVU's mVUincCycles sets
+// and D of the op are set by the first pair to start, after its stall, at
+// or past q_at - VU_Q_FLAGS, as microVU's mVUincCycles sets
 // doDivFlag once q is 4 or less (counting the pair's own cycle and its
 // stall) and mVUdivSet then writes them into that pair's status: the third
 // pair after a DIV or SQRT, the ninth after an RSQRT, so with no stall FSAND
 // reads the non-sticky and sticky bits alike at +7 (+13). The end of a
 // microprogram (E bit) drains the unit, as microVU's
 // mVUendProgram does, and macro mode reads the newest Q and status. Every
-// backend runs vu_before before a pair and vu_tick after it, compiled code
-// only where a DIV or an EFU op can be pending.
+// backend runs vu_before before a pair, and lands what is due (vu_resolve)
+// before a pair that reads it; compiled code only where a DIV or an EFU op
+// can be pending.
 VU_Q_DIV :: 7
 VU_Q_RSQRT :: 13
 VU_Q_FLAGS :: 4
@@ -1198,59 +1229,98 @@ VU_EFU_LATENCY :: [15]u32 {
 // op), and an EFU op's landing of the pending P.
 @(private)
 vu_before :: #force_inline proc "contextless" (v: ^Vu, uw, lw: u32) {
-	if v.q_wait | v.p_wait == 0 || uw & (1 << 31) != 0 || lw >> 25 != 0x40 || lw & 0x3c != 0x3c {return}
+	if v.pend & (VU_PEND_Q | VU_PEND_P) == 0 || uw & (1 << 31) != 0 || lw >> 25 != 0x40 || lw & 0x3c != 0x3c {return}
 	switch ((lw >> 4) & 0x7c) | (lw & 3) {
-	case 0x38 ..= 0x3b: if v.q_wait != 0 {vu_wait(v, v.q_wait)}
-	case 0x7b: if v.p_wait > 1 {vu_wait(v, v.p_wait - 1)}
+	case 0x38 ..= 0x3b: if v.pend & VU_PEND_Q != 0 && i32(v.q_at - v.cycle) > 0 {vu_wait(v, v.q_at - v.cycle)}
+	case 0x7b: if v.pend & VU_PEND_P != 0 && i32(v.p_at - v.cycle) > 1 {vu_wait(v, v.p_at - v.cycle - 1)}
 	case 0x70 ..= 0x76, 0x78 ..= 0x7a, 0x7c ..= 0x7e:
-		if v.p_wait > 1 {vu_wait(v, v.p_wait - 1)}
-		if v.p_wait != 0 {v.p, v.p_wait = v.p_next, 0}
+		if v.pend & VU_PEND_P == 0 {return}
+		if i32(v.p_at - v.cycle) > 1 {vu_wait(v, v.p_at - v.cycle - 1)}
+		v.p = v.p_next
+		v.pend &~= VU_PEND_P
 	}
 }
 
-// s stall cycles: each shifts the flags as an empty pair would and moves
-// the pending Q and P on.
+// s stall cycles: each shifts the flags as an empty pair would. Q and P
+// need no move: their cycles are absolute.
 vu_wait :: proc "contextless" (v: ^Vu, s: u32) {
 	v.cycle += s
-	for _ in 0 ..< s {
-		vu_flags_shift(v, {v.mac, v.status, v.clip})
-		vu_tick(v)
+	for _ in 0 ..< s {vu_flags_shift(v, {v.mac, v.status, v.clip})}
+}
+
+// The bits of Vu.pend.
+VU_PEND_Q :: 1
+VU_PEND_FLAGS :: 2
+VU_PEND_P :: 4
+
+// Whether cycle now has reached at, in Vu.cycle's wrapping count.
+@(private)
+vu_reached :: #force_inline proc "contextless" (now, at: u32) -> bool {
+	return i32(now - at) >= 0
+}
+
+// A DIV, SQRT or RSQRT issued by the pair running now: q (I and D bits
+// flags) lands lat cycles on.
+@(private)
+vu_q_issue :: #force_inline proc "contextless" (v: ^Vu, q: f32, flags, lat: u32) {
+	v.q_next, v.q_flags, v.q_at = q, flags, v.cycle + lat
+	v.pend |= VU_PEND_Q | VU_PEND_FLAGS
+}
+
+// An EFU op (key - 0x70 k) issued by the pair running now: p lands
+// VU_EFU_LATENCY[k] cycles on.
+@(private)
+vu_p_issue :: #force_inline proc "contextless" (v: ^Vu, p: f32, k: u32) {
+	lat := VU_EFU_LATENCY
+	v.p_next, v.p_at = p, v.cycle + lat[k]
+	v.pend |= VU_PEND_P
+}
+
+// Land what is pending and due by cycle now: I and D from q_at -
+// VU_Q_FLAGS, Q from q_at, P from p_at.
+vu_land :: proc "contextless" (v: ^Vu, now: u32) {
+	if v.pend & VU_PEND_FLAGS != 0 && vu_reached(now, v.q_at - VU_Q_FLAGS) {
+		vu_q_flags(v)
+		v.pend &~= VU_PEND_FLAGS
+	}
+	if v.pend & VU_PEND_Q != 0 && vu_reached(now, v.q_at) {
+		v.q = v.q_next
+		v.pend &~= VU_PEND_Q
+	}
+	if v.pend & VU_PEND_P != 0 && vu_reached(now, v.p_at) {
+		v.p = v.p_next
+		v.pend &~= VU_PEND_P
 	}
 }
 
-// One cycle of the FDIV unit and the EFU, after a pair or a stall cycle.
-@(private)
-vu_tick :: #force_inline proc "contextless" (v: ^Vu) {
-	if v.q_wait != 0 {
-		v.q_wait -= 1
-		if v.q_wait == VU_Q_FLAGS {
-			v.q_due = 1
-		} else if v.q_wait == 0 {
-			v.q = v.q_next
-		}
-	}
-	if v.p_wait != 0 {
-		v.p_wait -= 1
-		if v.p_wait == 0 {v.p = v.p_next}
-	}
+// At the start of a pair, after its stall and once the flags it starts
+// with are taken: land the Q, P, I and D due by its cycle.
+vu_resolve :: #force_inline proc "contextless" (v: ^Vu) {
+	if v.pend != 0 {vu_land(v, v.cycle)}
+}
+
+// Between pairs: whether nothing is left pending for the next pair, which
+// starts at cycle + 1; if so what is due by then lands now. I and D still
+// pending mean Q is too (they fall due VU_Q_FLAGS cycles first, and the
+// pair before took them). Native code from recomp/vu calls it at a park.
+vu_settled :: #force_inline proc "contextless" (v: ^Vu) -> bool {
+	if v.pend == 0 {return true}
+	next := v.cycle + 1
+	if v.pend & VU_PEND_FLAGS != 0 {return false}
+	if v.pend & VU_PEND_Q != 0 && !vu_reached(next, v.q_at) {return false}
+	if v.pend & VU_PEND_P != 0 && !vu_reached(next, v.p_at) {return false}
+	vu_land(v, next)
+	return true
 }
 
 // Land the pending Q and P, setting I and D if not yet set: at the E-bit
 // end, and before macro or EE code reads the registers.
 vu_drain :: #force_inline proc "contextless" (v: ^Vu) {
-	if v.q_due != 0 || v.q_wait > VU_Q_FLAGS {vu_q_flags(v)}
-	if v.q_wait != 0 {v.q = v.q_next}
-	v.q_wait, v.q_due = 0, 0
-	if v.p_wait != 0 {v.p, v.p_wait = v.p_next, 0}
-}
-
-// I and D due from the FDIV unit, set at the start of a pair, after its
-// stall and once the flags it starts with are taken.
-vu_q_due :: #force_inline proc "contextless" (v: ^Vu) {
-	if v.q_due != 0 {
-		vu_q_flags(v)
-		v.q_due = 0
-	}
+	if v.pend == 0 {return}
+	if v.pend & VU_PEND_FLAGS != 0 {vu_q_flags(v)}
+	if v.pend & VU_PEND_Q != 0 {v.q = v.q_next}
+	if v.pend & VU_PEND_P != 0 {v.p = v.p_next}
+	v.pend = 0
 }
 
 // Status I and D, each also sticky (bits 10 and 11), from q_flags.
@@ -1323,9 +1393,9 @@ vu1_compare :: proc(addr: u32) {
 // Run v's program at addr with exec in the interpreter, then compiled from
 // the same state with XGKICK muted, and report differences; mem is v's data
 // memory, mem0 and mem1 scratch of its size, entry the program compiled at
-// addr. Status is compared in the bits the compiled run kept: all on VU0,
-// and on VU1 those every program it ran keeps (Vu_Program.kept, as the
-// stale bits it left); compiled VU1 code leaves the rest alone. q_flags, which hold I and D, is
+// addr. Status is compared in the bits the compiled run kept: those every
+// program it ran keeps (Vu_Program.kept, as the stale bits it left);
+// compiled code leaves the rest alone. q_flags, which hold I and D, is
 // compared when status keeps those. Where the run stopped is compared too: tpc,
 // and whether VU0 parked. The interpreter's results are kept.
 @(private)
@@ -1342,11 +1412,12 @@ vu_compare :: proc(v: ^Vu, mem, mem0, mem1: []u8, programs: []^Vu_Program, entry
 	vu1_kick_hash, vu1_kick_mute = 0, true
 	// The interpreter's status is kept, so the compiled run's stale bits
 	// only say what to compare.
-	stale := vu1_status_stale
-	vu1_status_stale = 0
+	stale_of := v == &vu1 ? &vu1_status_stale : &vu0_status_stale
+	stale := stale_of^
+	stale_of^ = 0
 	exec(addr, true)
-	status := v == &vu1 ? VU_STATUS_ALL &~ vu1_status_stale : VU_STATUS_ALL
-	vu1_status_stale = stale
+	status := VU_STATUS_ALL &~ stale_of^
+	stale_of^ = stale
 	vu1_kick_mute = false
 	v2, kick2 := v^, vu1_kick_hash
 	unit := v == &vu1 ? 1 : 0
@@ -1357,8 +1428,8 @@ vu_compare :: proc(v: ^Vu, mem, mem0, mem1: []u8, programs: []^Vu_Program, entry
 	prog := -1
 	for p, k in programs {if p == entry {prog = k}}
 	bad := kick1 != kick2 || mem_bad || vf_bad || v1.vi != v2.vi ||
-		v1.acc.q != v2.acc.q || v1.q != v2.q || v1.q_next != v2.q_next || v1.q_wait != v2.q_wait || v1.q_due != v2.q_due || v1.p != v2.p ||
-		v1.p_next != v2.p_next || v1.p_wait != v2.p_wait || v1.i != v2.i ||
+		v1.acc.q != v2.acc.q || v1.q != v2.q || v1.q_next != v2.q_next || v1.pend != v2.pend || v1.p != v2.p ||
+		v1.p_next != v2.p_next || v1.i != v2.i ||
 		v1.r != v2.r || v1.clip != v2.clip || v1.mac != v2.mac || status_bad || v1.tpc != v2.tpc || parked1 != vu0_parked
 	if bad && reported < 20 {
 		reported += 1
@@ -1387,16 +1458,15 @@ vu0_lower :: proc(lw, pc: u32) {
 	when cpu.FALLBACK_COUNT {cpu.fallback_vu0_lower[lw >> 25 == 0x40 ? 128 + cpu.cop2_key(lw) : lw >> 25] += 1}
 	vu_lower(&vu0, lw, pc)
 }
-// A whole pair, so these stall, shift the flags and tick Q and P too, as
-// vu_interp does.
+// A whole pair, so these stall, shift the flags and land what Q and P are
+// due too, as vu_interp does; compiled code has counted the pair's cycle.
 vu0_pair :: proc(uw, lw, pc: u32) {
 	when cpu.FALLBACK_COUNT {cpu.fallback_vu0_pair += 1}
 	vu_before(&vu0, uw, lw)
 	pre := [3]u32{vu0.mac, vu0.status, vu0.clip}
-	vu_q_due(&vu0)
+	vu_resolve(&vu0)
 	vu_pair(&vu0, uw, lw, pc)
 	vu_flags_shift(&vu0, pre)
-	vu_tick(&vu0)
 }
 // s stall cycles before a pair, for compiled code: as vu_before stalls.
 vu0_wait :: proc(s: u32) {vu_wait(&vu0, s)}
@@ -1412,10 +1482,9 @@ vu1_pair :: proc(uw, lw, pc: u32) {
 	when cpu.FALLBACK_COUNT {cpu.fallback_vu1_pair += 1}
 	vu_before(&vu1, uw, lw)
 	pre := [3]u32{vu1.mac, vu1.status, vu1.clip}
-	vu_q_due(&vu1)
+	vu_resolve(&vu1)
 	vu_pair(&vu1, uw, lw, pc)
 	vu_flags_shift(&vu1, pre)
-	vu_tick(&vu1)
 }
 // s stall cycles before a pair, for compiled code: as vu_before stalls.
 vu1_wait :: proc(s: u32) {vu_wait(&vu1, s)}
@@ -1656,14 +1725,16 @@ vu_lower :: proc(v: ^Vu, w, pc: u32) -> (taken: bool, target: u32) #no_bounds_ch
 	case 0x12: vi[1] = u16(clip & imm24 != 0) // FCAND
 	case 0x13: vi[1] = u16((clip | imm24) & 0xffffff == 0xffffff) // FCOR
 	case 0x14: // FSEQ
-		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)}
+		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)} else {vu0_status_read(.Fs, pc, VU_STATUS_ALL)}
 		set_vi(vi, it, u16(status & 0xfff == imm12))
-	case 0x15: v.status = (v.status & 0x3f) | (imm12 & 0xfc0) // FSSET
+	case 0x15: // FSSET
+		v.status = (v.status & 0x3f) | (imm12 & 0xfc0)
+		if v == &vu0 {vu0_status_stale &= 0x3f}
 	case 0x16: // FSAND
-		if v == &vu1 {vu1_status_read(.Fs, pc, imm12)}
+		if v == &vu1 {vu1_status_read(.Fs, pc, imm12)} else {vu0_status_read(.Fs, pc, imm12)}
 		set_vi(vi, it, u16(status & imm12))
 	case 0x17: // FSOR
-		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)}
+		if v == &vu1 {vu1_status_read(.Fs, pc, VU_STATUS_ALL)} else {vu0_status_read(.Fs, pc, VU_STATUS_ALL)}
 		set_vi(vi, it, u16((status | imm12) & 0xfff == 0xfff))
 	case 0x18: set_vi(vi, it, u16(mac & 0xffff == u32(vi[is]))) // FMEQ
 	case 0x1a: set_vi(vi, it, u16(mac) & vi[is]) // FMAND
@@ -1925,6 +1996,7 @@ vu_snap :: proc() {
 	core.snap_add(&vu0_parked)
 	core.snap_add(&vu1_overrun)
 	core.snap_add(&vu1_status_stale)
+	core.snap_add(&vu0_status_stale)
 	core.snap_add(&vu0_micro_gen)
 	core.snap_add(&vu1_micro_gen)
 	core.snap_add(&vu0_pairs)
@@ -1934,4 +2006,14 @@ vu_snap :: proc() {
 	core.snap_add(&vu1_kick_addr)
 	core.snap_add(&vu1_kick_cycle)
 	core.snap_add(&vu1_kick_dropped)
+	// A state file's generations were handed out by the process that saved
+	// it, so they may name generations this one already used for other
+	// micro memory, and a pick cached under one would be taken for the
+	// loaded programs: both take new ones. A snapshot's came from this
+	// process and keep their picks.
+	append(&core.snap_hooks, core.Snap_Hook{save = proc(_: int) {}, load = proc(id: int) {
+		if id != core.STATE_HOOK_ID {return}
+		vu0_micro_touch()
+		vu1_micro_touch()
+	}})
 }

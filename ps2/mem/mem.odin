@@ -15,7 +15,11 @@ SPR_BASE :: 0x70000000
 SPR_SIZE :: 16 << 10
 
 ram: []u8
-spr: [SPR_SIZE]u8
+// The scratchpad: spr_mem, or with core.FASTMEM its page of the fastmem
+// window at SPR_BASE (spr_map), where native loads reach it as RAM.
+spr: ^[SPR_SIZE]u8 = &spr_mem
+@(private)
+spr_mem: [SPR_SIZE]u8
 
 // Base of `ram` and the bound below which an address is plain RAM, for the
 // fast path each recompiled file inlines (FAST_HELPERS in tools/recomp). The
@@ -92,10 +96,29 @@ hw_write128: proc(a: u32, v: u128)
 vu_mem_addr: proc(a: u32) -> rawptr
 trace_store: proc(a: u32, v: u128)
 
+// Zeroed RAM. With core.FASTMEM RAM is the fastmem window's first 32 MB,
+// so native code reads it at the guest address (core/fastmem.odin); a
+// second call zeroes the same pages and registers them no second time.
 mem_init :: proc() {
-	ram = core.snap_area(RAM_SIZE, "ee.ram")
+	when core.FASTMEM {
+		fresh := ram == nil
+		ram = core.fastmem_map(0, RAM_SIZE)
+		if fresh {core.snap_area_add(ram, "ee.ram")}
+		spr_map()
+	} else {
+		ram = core.snap_area(RAM_SIZE, "ee.ram")
+	}
 	ram_base = raw_data(ram)
 	fast_lim = RAM_SIZE
+}
+
+// Move the scratchpad into the fastmem window, once, before anything
+// registers or reads it (mem_snap runs ahead of mem_init).
+@(private)
+spr_map :: proc() {
+	when core.FASTMEM {
+		if spr == &spr_mem {spr = (^[SPR_SIZE]u8)(raw_data(core.fastmem_map(SPR_BASE, SPR_SIZE)))}
+	}
 }
 
 // Host pointer for a guest address that is plain memory, or nil for a
@@ -283,5 +306,6 @@ SDR :: proc(a: u32, rt: u64) {
 
 // Emulated state, saved and restored by snapshots (snap.odin).
 mem_snap :: proc() {
-	core.snap_add(&spr)
+	spr_map()
+	core.snap_add(spr, "&spr")
 }

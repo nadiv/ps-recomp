@@ -121,7 +121,7 @@ col4 := [16][32]u32 {
 	{401, 409, 433, 441, 465, 473, 497, 505, 403, 411, 435, 443, 467, 475, 499, 507, 405, 413, 437, 445, 469, 477, 501, 509, 407, 415, 439, 447, 471, 479, 503, 511},
 }
 
-is_z :: #force_inline proc(psm: u32) -> bool {return psm & 0x30 == 0x30}
+is_z :: #force_inline proc "contextless" (psm: u32) -> bool {return psm & 0x30 == 0x30}
 
 // Word index of a 32-bit pixel; `bp` in 256-byte blocks, `bw` in 64 pixels.
 // addr32, addr16, addr8 and addr4 are unchecked: every table index is
@@ -339,7 +339,7 @@ write_raw :: #force_inline proc(psm, bp, bw, x, y, v: u32) #no_bounds_check {
 }
 
 // Bits per pixel of a transfer format.
-psm_bits :: proc(psm: u32) -> u32 {
+psm_bits :: proc "contextless" (psm: u32) -> u32 {
 	switch psm {
 	case PSMCT32, PSMZ32: return 32
 	case PSMCT24, PSMZ24: return 24
@@ -363,9 +363,10 @@ xfer: struct {
 }
 
 // TRXDIR write: start a host-to-local or local-to-host transfer, or run a
-// local copy.
+// local copy. Kept out of line: inlined into write, which every GS register
+// write calls, it gave write six pushes and a 0xf8 B frame before its switch.
 @(private)
-xfer_start :: proc(dir: u32) {
+xfer_start :: #force_no_inline proc(dir: u32) {
 	blt := state.regs[0x50]
 	pos := state.regs[0x51]
 	reg := state.regs[0x52]
@@ -859,8 +860,14 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 	// CSM2 reads one row of a cbw-wide buffer; CSM1 at most 4 blocks.
 	if csm2 {shown_read(cbp, cbw, cpsm, cov, 1)} else {shown_read_blocks(cbp, cbp + 4)}
 	if csm2 {band_read(cpsm, cbp, cbw, cou * 16, cov, n, 1)} else {band_read_blocks(cbp, cbp + 4)}
+	// A load that changes what a draw reads moves ctx_gen: draw keeps its
+	// context, hw_state its CLUT copy and the texture cache its decoded
+	// tiles while ctx_gen holds. Here: the copy named (a hit or a dispatch
+	// moves clut_off); in software, the entries.
 	if hw_on {
+		off, ok, exact := hw.clut_off, hw.clut_ok, hw.clut_exact
 		hw_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
+		ctx_gen += u64(hw.clut_off != off || hw.clut_ok != ok || hw.clut_exact != exact)
 		// The texture dump and pack (texdump.odin) note where the load read
 		// from, and fill clut from their copy of local memory only for a
 		// texture they hash: games load CLUTs thousands of times a frame.
@@ -871,7 +878,10 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 	// the entry last compared, so it moves only when a stored word differs
 	// from the one it replaces: a load of what is there already leaves every
 	// entry's last verdict standing.
-	if clut_copy(cpsm, cbp, cbw, cou, cov, csm2, base, 0, n) != 0 {clut_gen += 1}
+	if clut_copy(cpsm, cbp, cbw, cou, cov, csm2, base, 0, n) != 0 {
+		clut_gen += 1
+		ctx_gen += 1
+	}
 }
 
 // Entries lo..hi of a CLUT load of (cpsm, cbp, cbw, cou, cov, csm2) at

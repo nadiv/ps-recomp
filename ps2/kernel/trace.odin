@@ -59,14 +59,14 @@ trace_call :: proc(addr: u32) {
 	cpu.spin_dirty |= cpu.SPIN_SIDE // its lines are output
 	if !trace_fns[addr] || k.frame < trace_lo || k.frame > trace_hi {return}
 	fmt.eprintf("trace f_%08x a0 %x a1 %x a2 %x a3 %x", addr,
-		u32(cpu.state.r[4].d[0]), u32(cpu.state.r[5].d[0]), u32(cpu.state.r[6].d[0]), u32(cpu.state.r[7].d[0]))
+		u32(cpu.reg(&cpu.state.r, 4).d[0]), u32(cpu.reg(&cpu.state.r, 5).d[0]), u32(cpu.reg(&cpu.state.r, 6).d[0]), u32(cpu.reg(&cpu.state.r, 7).d[0]))
 	trace_tail()
 }
 
 trace_syscall :: proc(n: i32) {
 	if !trace_sys[abs(n)] || k.frame < trace_lo || k.frame > trace_hi {return}
 	fmt.eprintf("syscall %x a0 %x a1 %x a2 %x a3 %x", n,
-		u32(cpu.state.r[4].d[0]), u32(cpu.state.r[5].d[0]), u32(cpu.state.r[6].d[0]), u32(cpu.state.r[7].d[0]))
+		u32(cpu.reg(&cpu.state.r, 4).d[0]), u32(cpu.reg(&cpu.state.r, 5).d[0]), u32(cpu.reg(&cpu.state.r, 6).d[0]), u32(cpu.reg(&cpu.state.r, 7).d[0]))
 	trace_tail()
 }
 
@@ -79,8 +79,8 @@ trace_store :: proc(a: u32, v: u128) {
 @(private = "file")
 trace_tail :: proc() {
 	cur := k.current != nil ? k.current.id : -1
-	fmt.eprintf(" ra %x thread %d frame %d cyc %d stack", u32(cpu.state.r[31].d[0]), cur, k.frame, cpu.state.cycles)
-	sp := u32(cpu.state.r[29].d[0]) & (mem.RAM_SIZE - 1) &~ 3
+	fmt.eprintf(" ra %x thread %d frame %d cyc %d stack", u32(cpu.reg(&cpu.state.r, 31).d[0]), cur, k.frame, cpu.state.cycles)
+	sp := u32(cpu.reg(&cpu.state.r, 29).d[0]) & (mem.RAM_SIZE - 1) &~ 3
 	for o: u32 = 0; o < 0x200 && sp + o < mem.RAM_SIZE; o += 4 {
 		w := (^u32)(&mem.ram[sp + o])^
 		if w >= cpu.text_lo && w < cpu.text_hi && w & 3 == 0 {fmt.eprintf(" %x", w)}

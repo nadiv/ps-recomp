@@ -6,7 +6,9 @@
 // Once what the job loads from (the VU captures, the LEARN records) has
 // stopped growing for MIDLOAD_FRAMES vblanks, the job starts making code
 // from it as it is, and at a later vblank, the job done, the run loads what
-// it made. Counting vblanks, not time, keeps when a job starts the same from
+// it made. A job with age (the EE's learned functions) also starts once
+// what it loads from has grown for MIDLOAD_AGE vblanks, still growing.
+// Counting vblanks, not time, keeps when a job starts the same from
 // run to run; when the load comes depends on the job, except when the run
 // waits for it at the vblank that starts it: with MIDLOAD_WAIT=1, and in a
 // run whose output is compared with another's (DUMP, SHOT), so its dumps
@@ -32,6 +34,14 @@ import "ps:core"
 // wasm32 build waits less: on SO3 web, 20 left 530 VU starts to the
 // interpreter against 60's 1634, for one more small conversion (WASM-VU).
 MIDLOAD_FRAMES :: 20 when core.NATIVE_ARCH == core.NATIVE_ARCH_WASM32 else 60
+
+// The vblanks a job whose Midload_Job.age is on waits, from the first growth
+// after its last start, before it starts while what it loads from still
+// grows. Cold gt4's race had 3112 of its 3160 EE records by vblank 2320,
+// then a record or a few every 6 to 27 vblanks kept MIDLOAD_FRAMES from ever
+// passing quiet until 2672, the interpreter running all the while; with
+// 120 the job that takes them starts at 2350.
+MIDLOAD_AGE :: 120
 
 // How long a job may take, as convert_store's would in a compat run
 // (several minutes for the largest disc's whole conversion; a VU-only one
@@ -61,10 +71,12 @@ Midload_Poll :: enum {
 // up to timeout for the job, taking what it made when it has ended. stop:
 // end a running job (false: it may still run, said unless quit). cleanup:
 // what it leaves (at quit, on a fatal error, after a stop). report: the
-// quit line, given the failed loads.
+// quit line, given the failed loads. age: whether it also starts once it
+// has grown MIDLOAD_AGE vblanks, quiet or not.
 @(private)
 Midload_Job :: struct {
 	what, noun: string,
+	age:        bool,
 	grown:      proc() -> u64,
 	start:      proc() -> Midload_Start,
 	poll:       proc(timeout: time.Duration) -> Midload_Poll,
@@ -84,7 +96,9 @@ Midload :: struct {
 	stuck:   bool, // a job could not be stopped or waited for, or none can start: none other of its kind starts
 	count:   u64, // job.grown() at the last vblank
 	pending: bool, // grown since the last job started
+	since:   u64, // the vblank it first grew after the last job started (or one left part for another)
 	quiet:   int, // vblanks since it last grew
+	grow:    bool, // COMMIT=test, MIDLOAD_GROW=1: grown() counts each vblank too (tests/play)
 	again:   bool, // the last job left part for another: the next starts without waiting MIDLOAD_FRAMES
 	fails:   int, // jobs that failed or were stopped
 }
@@ -130,6 +144,7 @@ midload_begin :: proc(job: Midload_Job) -> bool {
 		}
 	}
 	mls[n_mls] = {job = job, wait = why != ""}
+	when core.COMMIT == "test" {mls[n_mls].grow = core.env("MIDLOAD_GROW") == "1"}
 	n_mls += 1
 	if why != "" {
 		fmt.eprintfln("play: mid-run %s loading on, each %s waited for (%s%s)", job.what, job.noun, core.ENV_PREFIX, why)
@@ -141,7 +156,8 @@ midload_begin :: proc(job: Midload_Job) -> bool {
 }
 
 // Boot.vblank: for each job, take a finished one's code, then start one
-// once what it loads from has been quiet MIDLOAD_FRAMES vblanks.
+// once what it loads from has been quiet MIDLOAD_FRAMES vblanks, or, for a
+// job with age, has grown for MIDLOAD_AGE.
 midload_vblank :: proc() {
 	ml_vblanks += 1
 	for &ml in mls[:n_mls] {midload_step(&ml)}
@@ -151,14 +167,19 @@ midload_vblank :: proc() {
 midload_step :: proc(ml: ^Midload) {
 	if ml.stuck {return}
 	if ml.running {midload_poll(ml, 0)}
-	if n := ml.job.grown(); n != ml.count {
+	n := ml.job.grown()
+	when core.COMMIT == "test" {if ml.grow {n += ml_vblanks}}
+	if n != ml.count {
 		ml.count = n
+		if !ml.pending {ml.since = ml_vblanks}
 		ml.pending = true
 		ml.quiet = 0
-		return
+	} else {
+		ml.quiet += 1
 	}
-	ml.quiet += 1
-	if !ml.pending || ml.running || (ml.quiet < MIDLOAD_FRAMES && !ml.again) {return}
+	quiet := ml.quiet >= MIDLOAD_FRAMES || (ml.again && ml.quiet > 0)
+	aged := ml.job.age && ml_vblanks - ml.since >= MIDLOAD_AGE
+	if !ml.pending || ml.running || !(quiet || aged) {return}
 	ml.pending = false
 	ml.again = false
 	switch ml.job.start() {
@@ -206,6 +227,7 @@ midload_poll :: proc(ml: ^Midload, timeout: time.Duration) {
 		ml.running = false
 		if state == .More {
 			ml.pending = true
+			ml.since = ml_vblanks
 			ml.again = true
 		}
 		fmt.eprintfln("play: mid-run %s %s done at vblank %d", ml.job.what, ml.job.noun, ml_vblanks)

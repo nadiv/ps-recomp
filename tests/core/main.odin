@@ -66,9 +66,16 @@ presses: map[int]Press_State
 
 // A wait from 12 (met at 16, moving the rest 4 later), then a repeat from
 // 18 every 3 pressing LUp until frame 39 (moving the rest 21 later), Start
-// at 40, and a wait from 50 that times out at 55: the load at 30 replays the
-// first wait and the repeat's presses, the rewind at 40 the repeat's end.
+// at 40, and a wait from 50: the load at 30 replays the first wait and the
+// repeat's presses, the rewind at 40 the repeat's end.
 PRESS :: "Cross@12?u8[80000010]==1~10,LUp@14*3?u8[80000011]==0~30,Start@15,Circle@25?u16[80000012]==1~5"
+
+// The script loaded before the state file (saved at 20 under PRESS) loads at
+// 50, which must drive the frames after it, not the file's: Square at 22
+// (its wait met at once), then a wait from 30 that times out at 33.
+PRESS2 :: "Square@22?u8[80000010]==1~5,@30?u8[80000011]==5~3"
+// The press script's state after each frame from the state file's load.
+presses2: map[int]Press_State
 
 // Run the press script's frame, with its RAM bytes set by the frame.
 press_frame :: proc() {
@@ -84,12 +91,13 @@ press_frame :: proc() {
 		fail    = core.input_watch_failed(),
 	}
 	for s, i in core.input.script {st.at[i] = s.at}
-	if v, ok := presses[frame]; ok {
+	m := &presses2 if state_loaded else &presses
+	if v, ok := m[frame]; ok {
 		if v != st {
 			fmt.eprintln("FAIL press script replayed frame", frame, "as", st, "first", v)
 			os.exit(1)
 		}
-	} else {presses[frame] = st}
+	} else {m[frame] = st}
 }
 
 // The press script's run checked at a few frames, once at frame 60.
@@ -97,12 +105,19 @@ press_check :: proc() {
 	ok := presses[15].buttons == {} && presses[16].buttons == {.Cross} && presses[17].buttons == {.Cross} && presses[18].buttons == {}
 	ok &&= presses[18].left == {0, -1} && presses[20].left == {} && presses[37].left == {0, -1} && presses[39].left == {}
 	ok &&= presses[38].watch.repeats == 7 && presses[40].buttons == {.Start} && presses[40].watch.gate == 3
-	ok &&= presses[54].fail == "" && presses[55].fail != ""
 	if !ok {
-		fmt.eprintln("FAIL press script run:", presses[15], presses[16], presses[38], presses[40], presses[55])
+		fmt.eprintln("FAIL press script run:", presses[15], presses[16], presses[38], presses[40])
 		os.exit(1)
 	}
 	fmt.println("ok press script across load and rewind")
+	p := presses2
+	ok = p[21].buttons == {} && p[21].left == {} && p[22].buttons == {.Square} && p[23].buttons == {.Square} && p[24].buttons == {}
+	ok &&= p[24].left == {} && p[32].fail == "" && p[33].fail != ""
+	if !ok {
+		fmt.eprintln("FAIL press script after the state file's load:", p[21], p[22], p[24], p[33])
+		os.exit(1)
+	}
+	fmt.println("ok the process's press script drives after a state file's load")
 }
 
 // Floats live across switches: xmm6-xmm15 and MXCSR must survive.
@@ -145,7 +160,11 @@ game :: proc(_: rawptr) {
 		case frame == 40 && rewound == 0: core.snap_op, core.rb_back = .Rewind, 3; rewound = frame
 		case frame == 20 && !loaded: core.snap_op, core.state_path = .State_Save, STATE_PATH
 		case frame == 45 && bad_at == 0: state_bad(); bad_at = frame
-		case frame == 50 && !state_loaded: core.snap_op, core.state_path = .State_Load, STATE_PATH; state_loaded = true
+		case frame == 50 && !state_loaded:
+			os.set_env(core.env_name("PRESS"), PRESS2)
+			assert(core.input_script_load(2, u32(len(ram))) && len(core.input.script) == 2, "second press script not loaded")
+			core.snap_op, core.state_path = .State_Load, STATE_PATH
+			state_loaded = true
 		case frame == 60:
 			assert(state_loaded && bad_at == -1, "state file not loaded, or the changed one not refused")
 			_ = os.remove(STATE_PATH)
@@ -263,6 +282,7 @@ main :: proc() {
 		os.exit(1)
 	}
 	presses = make(map[int]Press_State, core.host_allocator)
+	presses2 = make(map[int]Press_State, core.host_allocator)
 	context.allocator = core.emu_allocator()
 	core.co_allocator = context.allocator
 	heap_val = new([64]u64)

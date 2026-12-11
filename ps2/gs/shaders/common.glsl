@@ -16,8 +16,6 @@ layout(set = 0, binding = 0, std430) coherent buffer VramWords {
 };
 #endif
 
-#include "tables.glsl"
-
 #define PSMCT32 0x00u
 #define PSMCT24 0x01u
 #define PSMCT16 0x02u
@@ -39,29 +37,40 @@ uint LB;  // word offset of the current layer
 
 bool is_z(uint psm) { return (psm & 0x30u) == 0x30u; }
 
+// The swizzle tables of ../mem.odin as bit formulas (each output bit one
+// bit of x or y, col8/col4's bit 5/6 an XOR), proved equal to the tables at
+// every index by tests/gs_swizzle. Each reads only the bits its table
+// indexes by, so callers pass x and y unmasked.
+uint sw_block32(uint x, uint y) { return (x & 1u) | (y & 1u) << 1 | (x & 2u) << 1 | (y & 2u) << 2 | (x & 4u) << 2; }
+uint sw_block16(uint x, uint y) { return (y & 1u) | (x & 1u) << 1 | (y & 2u) << 1 | (x & 2u) << 2 | (y & 4u) << 2; }
+uint sw_block16s(uint x, uint y) { return (y & 1u) | (x & 1u) << 1 | (y & 4u) | (y & 2u) << 2 | (x & 2u) << 3; }
+uint sw_col32(uint x, uint y) { return (x & 1u) | (y & 1u) << 1 | (x & 6u) << 1 | (y & 6u) << 3; }
+uint sw_col16(uint x, uint y) { return (x >> 3 & 1u) | (x & 1u) << 1 | (y & 1u) << 2 | (x & 6u) << 2 | (y & 6u) << 4; }
+uint sw_col8(uint x, uint y) { return (y >> 1 & 1u) | (x >> 2 & 2u) | (x & 1u) << 2 | (y & 1u) << 3 | (x & 2u) << 3 | ((x >> 2 ^ y >> 1 ^ y >> 2) & 1u) << 5 | (y & 12u) << 4; }
+uint sw_col4(uint x, uint y) { return (y >> 1 & 1u) | (x >> 2 & 6u) | (x & 1u) << 3 | (y & 1u) << 4 | (x & 2u) << 4 | ((x >> 2 ^ y >> 1 ^ y >> 2) & 1u) << 6 | (y & 12u) << 5; }
+
 uint addr32(uint psm, uint bp, uint bw, uint x, uint y) {
-	uint b = block32[((y >> 3) & 3u) * 8u + ((x >> 3) & 7u)];
+	uint b = sw_block32(x >> 3, y >> 3);
 	if (is_z(psm)) b ^= 24u;
 	uint blk = bp + ((y >> 5) * bw + (x >> 6)) * 32u + b;
-	return ((blk << 6) + col32[(y & 7u) * 8u + (x & 7u)]) & (VRAM_WORDS - 1u);
+	return ((blk << 6) + sw_col32(x, y)) & (VRAM_WORDS - 1u);
 }
 
 uint addr16(uint psm, uint bp, uint bw, uint x, uint y) {
-	uint i = ((y >> 3) & 7u) * 4u + ((x >> 4) & 3u);
-	uint b = (psm == PSMCT16S || psm == PSMZ16S) ? block16s[i] : block16[i];
+	uint b = (psm == PSMCT16S || psm == PSMZ16S) ? sw_block16s(x >> 4, y >> 3) : sw_block16(x >> 4, y >> 3);
 	if (is_z(psm)) b ^= 24u;
 	uint blk = bp + ((y >> 6) * bw + (x >> 6)) * 32u + b;
-	return ((blk << 7) + col16[(y & 7u) * 16u + (x & 15u)]) & (2u * VRAM_WORDS - 1u);
+	return ((blk << 7) + sw_col16(x, y)) & (2u * VRAM_WORDS - 1u);
 }
 
 uint addr8(uint bp, uint bw, uint x, uint y) {
-	uint blk = bp + ((y >> 6) * (bw >> 1) + (x >> 7)) * 32u + block32[((y >> 4) & 3u) * 8u + ((x >> 4) & 7u)];
-	return ((blk << 8) + col8[(y & 15u) * 16u + (x & 15u)]) & (4u * VRAM_WORDS - 1u);
+	uint blk = bp + ((y >> 6) * (bw >> 1) + (x >> 7)) * 32u + sw_block32(x >> 4, y >> 4);
+	return ((blk << 8) + sw_col8(x, y)) & (4u * VRAM_WORDS - 1u);
 }
 
 uint addr4(uint bp, uint bw, uint x, uint y) {
-	uint blk = bp + ((y >> 7) * (bw >> 1) + (x >> 7)) * 32u + block16[((y >> 4) & 7u) * 4u + ((x >> 5) & 3u)];
-	return ((blk << 9) + col4[(y & 15u) * 32u + (x & 31u)]) & (8u * VRAM_WORDS - 1u);
+	uint blk = bp + ((y >> 7) * (bw >> 1) + (x >> 7)) * 32u + sw_block16(x >> 5, y >> 4);
+	return ((blk << 9) + sw_col4(x, y)) & (8u * VRAM_WORDS - 1u);
 }
 
 uint word(uint i) {
@@ -124,6 +133,25 @@ void store(Pixel p, uint v) {
 #endif
 	}
 	else if (p.m != 0u) store_bits(p.i, p.m << p.sh, v << p.sh);
+}
+
+// store, for a pixel whose bits hold `old` (as load reads them) until this
+// store: inside prim.frag's interlock, which orders every write of the
+// pixel's bits. A partial store flips the bits that change in one atomic
+// (store_bits takes two), leaving the neighbours' bits of the word as they
+// stand, and a store that changes nothing touches no memory.
+void store_old(Pixel p, uint old, uint v) {
+	if (p.m == 0xffffffffu) {
+		store(p, v);
+		return;
+	}
+	uint x = (old ^ v) & p.m;
+	if (x == 0u) return;
+#ifdef VRAM_DESCRIPTOR
+	atomicXor(vram_w[LB + p.i], x << p.sh);
+#else
+	atomicXor(VR.w[LB + p.i], x << p.sh);
+#endif
 }
 
 uint read_raw(uint psm, uint bp, uint bw, uint x, uint y) { return load(pixel(psm, bp, bw, x, y)); }
