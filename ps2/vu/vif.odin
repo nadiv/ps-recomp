@@ -26,8 +26,14 @@ Vif :: struct {
 	// the rest of the quadword a DMA stall stopped in (at most 3 words), a
 	// command split across spans, and what FIFO writes and the MFIFO drain
 	// hand over while it is stalled. Empty in the steady state: DMA spans
-	// run in place from guest RAM (vif_span).
+	// run in place from guest RAM (vif_span). While a split DIRECT feeds
+	// (direct_left), hold's head is that DIRECT's data not yet fed: a tail
+	// short of a quadword, or what waits for the GIF.
 	hold:        [dynamic]u8,
+	// A DIRECT split across spans, fed to the GIF as its data comes
+	// (vif_direct_rest): the words it still owes and its code.
+	direct_left: int,
+	direct_code: u32,
 }
 
 // The VIFs' registers, VIF1's 0x400 after VIF0's.
@@ -97,13 +103,20 @@ vif_span :: proc(v: ^Vif, data: []u8) -> int {
 	t := cpu.prof_start()
 	defer cpu.prof_end(.VIF, t)
 	off := 0
+	if v.direct_left != 0 {
+		off = vif_direct_rest(v, data)
+		if v.direct_left != 0 || vif_busy(v) {return off}
+	}
 	if len(v.hold) != 0 {
-		off = vif_hold_run(v, data)
-		if len(v.hold) != 0 || vif_busy(v) {return off}
+		off += vif_hold_run(v, data[off:])
+		if len(v.hold) != 0 || vif_busy(v) || v.direct_left != 0 {return off}
 	}
 	rest := data[off:]
 	used := vif_run(v, ([^]u32)(raw_data(rest))[:len(rest) / 4]) * 4
 	if used < len(rest) && !vif_busy(v) {
+		if vif_direct_split(v, (^u32)(&rest[used])^) {
+			return off + used + 4 + vif_direct_rest(v, rest[used + 4:])
+		}
 		append(&v.hold, ..rest[used:])
 		used = len(rest)
 	}
@@ -121,6 +134,10 @@ vif_hold_run :: proc(v: ^Vif, data: []u8) -> int {
 	remove_range(&v.hold, 0, ran * 4)
 	if len(v.hold) == 0 || vif_busy(v) {return 0}
 	code := (^u32)(raw_data(v.hold))^
+	if vif_direct_split(v, code) {
+		remove_range(&v.hold, 0, 4)
+		return vif_direct_rest(v, data)
+	}
 	have := len(v.hold) / 4
 	take := (vif_need(v, code) - have) * 4
 	if take > len(data) {
@@ -138,6 +155,62 @@ vif_hold_run :: proc(v: ^Vif, data: []u8) -> int {
 	ran = vif_run(v, ([^]u32)(raw_data(v.hold))[:len(v.hold) / 4])
 	remove_range(&v.hold, 0, ran * 4)
 	return take
+}
+
+// A DIRECT whose data runs past the span: when no other GIF path waits
+// (gif_p2_alone), it starts here and feeds its data as it comes
+// (vif_direct_rest), not copied whole into hold. False leaves the code to
+// wait in hold as any split command does.
+@(private)
+vif_direct_split :: proc(v: ^Vif, code: u32) -> bool {
+	cmd := (code >> 24) & 0x7f
+	if (cmd != 0x50 && cmd != 0x51) || !gif.gif_p2_alone() {return false}
+	mem.hw_reg(VIF0_CODE + 0x400 * u32(v.id))^ = code
+	v.direct_left, v.direct_code = vif_need(v, code) - 1, code
+	return true
+}
+
+// Feed a split DIRECT's data to the GIF in whole quadwords: what hold has
+// of it, then the head of data read in place; returns the bytes of data
+// taken. A tail short of a quadword waits in hold for the next span. The
+// code's i-bit acts once its last quadword is fed. A GIF that refuses a
+// piece (gif_wait) stops it at the first byte not taken.
+@(private)
+vif_direct_rest :: proc(v: ^Vif, data: []u8) -> int {
+	hl := (v.direct_code >> 24) & 0x7f == 0x51
+	off := 0
+	if len(v.hold) != 0 {
+		// Complete hold's last quadword; hold may also run past the DIRECT,
+		// with the codes after it that a GIF wait left there (vif_feed).
+		off = max(0, min(v.direct_left * 4 - len(v.hold), (16 - len(v.hold) % 16) % 16, len(data)))
+		append(&v.hold, ..data[:off])
+		q := min(len(v.hold), v.direct_left * 4) &~ 15
+		if q != 0 {
+			if !gif.gif_feed(1, v.hold[:q], hl) {
+				v.gif_wait = true
+				return off
+			}
+			v.direct_left -= q / 4
+			remove_range(&v.hold, 0, q)
+		}
+		if v.direct_left != 0 && len(v.hold) != 0 {return off} // data ran out short of a quadword
+	}
+	n := min(len(data) - off, v.direct_left * 4) &~ 15
+	if n != 0 {
+		if !gif.gif_feed(1, data[off:][:n], hl) {
+			v.gif_wait = true
+			return off
+		}
+		v.direct_left -= n / 4
+		off += n
+	}
+	if v.direct_left == 0 {
+		vif_ibit(v, v.direct_code)
+		return off
+	}
+	r := min(len(data) - off, v.direct_left * 4)
+	append(&v.hold, ..data[off:][:r])
+	return off + r
 }
 
 // Execute VIF codes; returns the words consumed. No bounds checks: i stays
@@ -223,14 +296,19 @@ vif_cmd :: #force_inline proc(v: ^Vif, code: u32, arg: []u32) -> bool #no_bounds
 			fmt.eprintfln("vif%d: unknown code %08x", v.id, code)
 		}
 	}
-	// The i-bit: retail interrupts once the code is done, data and all,
-	// and stalls before the next code.
+	vif_ibit(v, code)
+	return true
+}
+
+// The i-bit: retail interrupts once the code is done, data and all, and
+// stalls before the next code.
+@(private)
+vif_ibit :: #force_inline proc(v: ^Vif, code: u32) {
 	if code & 0x80000000 != 0 && mem.hw_reg(VIF0_ERR + 0x400 * u32(v.id))^ & VIF_ERR_MII == 0 {
 		mem.hw_reg(VIF0_STAT + 0x400 * u32(v.id))^ |= VIF_STAT_VIS | VIF_STAT_INT
 		v.stalled = true
 		mem.intc_raise(mem.INTC_VIF0 + u32(v.id))
 	}
-	return true
 }
 
 // A write to VIF id's FBRST: RST drops the codes the VIF holds (a split
@@ -243,7 +321,7 @@ vif_fbrst :: proc(id: int, w: u32) {
 	v := &vifs[id]
 	if w & 1 != 0 {
 		clear(&v.hold)
-		v.stalled, v.gif_wait = false, false
+		v.stalled, v.gif_wait, v.direct_left = false, false, 0
 		if id == 1 {gif.gif_vif1_reset()}
 		mem.hw_reg(VIF0_STAT + 0x400 * u32(id))^ &~= VIF_STAT_STALL
 		if vif_dma_hook != nil {vif_dma_hook(id, true)}

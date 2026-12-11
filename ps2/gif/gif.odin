@@ -204,6 +204,14 @@ gif_p3_masked :: #force_inline proc() -> bool {
 @(private)
 gif_p3_image :: #force_inline proc() -> bool {return gif_paths[2].flg >= 2 && gif_paths[2].nloop != 0}
 
+// No other path waits to take the GIF: no PATH1 or PATH3 data queued and no
+// PATH3 packet cut short. A DIRECT split across VIF1 spans then feeds its
+// pieces one by one (vu.vif_direct_rest) with the result of feeding it
+// whole: between pieces the arbiter finds no one to hand the GIF to.
+gif_p2_alone :: proc() -> bool {
+	return len(gif_q1) == 0 && len(gif_q3) == gif_arb.q3_head && !gif_busy(&gif_paths[2])
+}
+
 // Whether path (0-2) may put data into the GIF now.
 @(private)
 gif_can :: proc(path: int, hl: bool) -> bool {

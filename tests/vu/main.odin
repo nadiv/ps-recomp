@@ -2454,6 +2454,58 @@ vif_dma :: proc() {
 	mem.intc_stat, mem.intc_pending = 0, 0
 }
 
+// One DIRECT 3 split across two VIF1 chains, each ended by an end tag whose
+// upper words carry two of its data words: the first chain feeds the GIF
+// its tag and first A+D (GS 40), with the 2 words short of a quadword held;
+// the second feeds the last A+D (GS 41), and the BASE after it runs. No
+// copy into hold (vif_hold_copies). With the DIRECT's i-bit set, VIF1
+// stalls after its last data, and STC runs the BASE. With PATH3 data queued
+// behind MSKPATH3 the split DIRECT is copied whole as before, with the same
+// GS writes, and the PATH3 packet runs once the mask lifts.
+@(private = "file")
+vif_dma_direct_split :: proc() {
+	v := &vu.vifs[1]
+	t, a, b := gif_tag(2), gif_ad(0x40, 0x1111), gif_ad(0x41, 0x2222)
+	for c in 0 ..< 3 {
+		gif_clear()
+		code := u32(0x50000003) | (c == 1 ? V_IBIT : 0)
+		queued := [2][4]u32{gif_tag(1), gif_ad(0x42, 0x3333)}
+		if c == 2 {
+			gif.gif_mskpath3(true)
+			gif.gif_feed(2, ([^]u8)(&queued)[:32])
+		}
+		copies := vu.vif_hold_copies
+		vtag(0x4900, 1, 1, V_NOP, code)
+		vwords(0x4910, ..t[:])
+		vtag(0x4920, 7, 1, a[0], a[1])
+		vwords(0x4930, a[2], a[3], b[0], b[1])
+		vchain(0x4900)
+		r := &gs.state.regs
+		if c != 2 && (r[0x40] != 0x1111 || r[0x41] != 0 || v.direct_left != 4 || len(v.hold) != 8) {
+			fail("VIF1 DMA DIRECT split (%d), first chain: GS 40 %x 41 %x, %d words owed, %d bytes held, want 1111 0 4 8", c, r[0x40], r[0x41], v.direct_left, len(v.hold))
+		}
+		vtag(0x4a00, 7, 1, b[2], b[3])
+		vwords(0x4a10, v_base(12), V_NOP, V_NOP, V_NOP)
+		vchain(0x4a00)
+		if c == 1 {
+			if !v.stalled || v.base == 12 || r[0x41] != 0x2222 {fail("VIF1 DMA DIRECT split, i-bit: stalled %v base %d GS 41 %x, want true, not 12, 2222", v.stalled, v.base, r[0x41])}
+			vu.vif_fbrst(1, 8)
+			mem.intc_stat, mem.intc_pending = 0, 0
+		}
+		str, _, _, _ := vregs()
+		want_copies := copies + (c == 2 ? 1 : 0)
+		if r[0x40] != 0x1111 || r[0x41] != 0x2222 || v.base != 12 || str || v.stalled || v.direct_left != 0 || len(v.hold) != 0 || vu.vif_hold_copies != want_copies {
+			fail("VIF1 DMA DIRECT split (%d): GS 40 %x 41 %x base %d STR %v stalled %v owed %d held %d copies %d, want 1111 2222 12 false false 0 0 %d", c, r[0x40], r[0x41], v.base, str, v.stalled, v.direct_left, len(v.hold), vu.vif_hold_copies, want_copies)
+		}
+		if c == 2 {
+			if r[0x42] != 0 {fail("VIF1 DMA DIRECT split behind a masked PATH3: GS 42 %x before the mask lifts", r[0x42])}
+			gif.gif_mskpath3(false)
+			if r[0x42] != 0x3333 {fail("VIF1 DMA DIRECT split behind a masked PATH3: GS 42 %x after the mask lifts, want 3333", r[0x42])}
+		}
+	}
+	gif_clear()
+}
+
 // A save state mid-stall brings back the stalled channel and what the VIF
 // held: after the load, STC ends the transfer as it did after the save.
 // Run in the snapshot coroutine (native) or inline (FLAT), last.
@@ -2531,6 +2583,7 @@ main :: proc() {
 	gif_paths()
 	gif_tte()
 	vif_dma()
+	vif_dma_direct_split()
 	spr_interleave()
 	spr_high()
 	mfifo()
