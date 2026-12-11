@@ -199,7 +199,7 @@ get :: proc(a: ^native.Asm, dst: native.Reg, n: u8, high := false) {
 events :: proc(a: ^native.Asm) {
 	skip := native.new_label(a)
 	native.br_state64_below_field(a, CYCLES, NEXT_EVENT, skip)
-	native.call(a, "kernel.run_events")
+	native.call_cold(a, "kernel.run_events") // rare: when an event is due
 	native.bind(a, skip)
 }
 
@@ -216,7 +216,8 @@ spin :: proc(a: ^native.Asm, pc: u32) {
 	native.alu_imm(a, .Sub, .A, 1)
 	native.imp_store(a, "ps2.spin_tick", .A)
 	native.br_zero(a, .A, skip, nonzero = true)
-	call_imm(a, "ps2.spin_probe", pc)
+	native.mov_imm(a, .A, pc)
+	native.call_cold(a, "ps2.spin_probe", .A) // rare: once per spin_tick count
 	native.bind(a, skip)
 }
 

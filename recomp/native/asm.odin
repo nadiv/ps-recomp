@@ -482,12 +482,14 @@ SET_SHIFT :: 17
 SETS_MAX :: 1 << (31 - SET_SHIFT)
 
 // x86-64 SysV wide: a function's cached 64-bit fields (Asm.sets), the n
-// first offs, as the functions of rbx bias bias name them.
+// first offs, as the functions of rbx bias bias name them, and its store
+// and load stubs (x64_cache_stubs) for call_cold.
 @(private)
 Cache_Set :: struct {
-	offs: [CACHE_MAX]u32,
-	n:    int,
-	bias: u32,
+	offs:            [CACHE_MAX]u32,
+	n:               int,
+	bias:            u32,
+	store_at, load_at: Label,
 }
 
 // Guest RAM that load and store reach in place, without calling the bus
@@ -624,6 +626,7 @@ cache_set :: proc(a: ^Asm) -> int {
 		a.cached = nil
 		return 0
 	}
+	s.store_at, s.load_at = new_label(a), new_label(a)
 	append(&a.sets, s)
 	k := len(a.sets) - 1
 	a.set_index[key] = k
@@ -1679,6 +1682,23 @@ call_no_float :: proc(a: ^Asm, name: string, args: ..Reg) {
 	a.round_zero = false
 	call_leave(a, nil, name, ..args)
 	a.round_zero = saved
+}
+
+// call, at a site rarely run (kernel.run_events, ps2.spin_probe): in a
+// wide Asm on x86-64 SysV the cached fields go to the state and come back
+// through calls of their set's stubs (x64_cache_stubs), 5 bytes each, in
+// place of a mov of each field inline (4 or 7 bytes) either side.
+call_cold :: proc(a: ^Asm, name: string, args: ..Reg) {
+	if a.arch != .X64_SysV || !a.wide || a.set_cur == 0 {
+		call(a, name, ..args)
+		return
+	}
+	s := a.sets[a.set_cur]
+	assert(s.n == len(a.cached) && s.bias == a.rbx_bias, "native: call_cold's set")
+	assert(len(args) <= 3, "native: too many arguments")
+	x64_call_stub(a, s.store_at)
+	x64_call(a, imp(a, name), args)
+	x64_call_stub(a, s.load_at)
 }
 
 // call; then, with leave given, when the state byte at offset leave is

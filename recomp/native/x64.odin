@@ -494,6 +494,14 @@ x64_slow_set_call :: proc(a: ^Asm, store: bool) {
 	a.dx = 0
 }
 
+// A call of the stub at l (Cache_Set's store_at or load_at), which moves
+// only the cached registers: MXCSR, rcx and rdx stay.
+x64_call_stub :: proc(a: ^Asm, l: Label) {
+	emit8(a, 0xe8)
+	append(&a.jumps, Fixup{at = len(a.code), target = int(l), kind = .Rel32})
+	emit32(a, 0)
+}
+
 // The stubs of Asm.sets: the stores, one per 32 bytes from set_store, then
 // the loads from set_load. Set 0's are a bare ret.
 x64_cache_stubs :: proc(a: ^Asm) {
@@ -502,6 +510,7 @@ x64_cache_stubs :: proc(a: ^Asm) {
 		bind(a, a.set_store if store else a.set_load)
 		for s in a.sets {
 			at := len(a.code)
+			if s.n > 0 {bind(a, s.store_at if store else s.load_at)}
 			a.rbx_bias = s.bias
 			for k in 0 ..< s.n {x64_cache_sync64(a, k, s.offs[k], store)}
 			emit8(a, 0xc3)
