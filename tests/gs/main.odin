@@ -8,6 +8,8 @@
 // SIGNAL and LABEL: their IDs read back from SIGLBLID, which the EE can also
 // write; a SIGNAL masked in IMR sets CSR without interrupting, and an IMR
 // write that unmasks a CSR event still set interrupts then, once.
+// Feedback: a context sampling the page it draws into reads its own draws
+// across a same-value register write.
 package main
 
 import "base:runtime"
@@ -138,9 +140,52 @@ main :: proc() {
 	signal_test()
 	snap_cur_test()
 	strip_test()
+	feedback_test()
 
 	if failed > 0 {os.exit(1)}
 	fmt.println("ok gs")
+}
+
+// A context that samples the page it draws into, with a write of the value
+// TEST holds between its draws (no new context since the gate on ctx_gen):
+// the software texture cache must not keep a tile the context's own draw
+// rewrote. Page F, 64x32: tile 0 (x 0..15) is c0, tile 1 (x 16..31) c1.
+// A1 samples tile 1 into tile 2, A2 tile 0 into tile 1, then B samples
+// tile 1 into tile 3, which holds c0 now. Covered by tc_resolve's bypass of
+// a level whose pages the context writes; without it the cache gives c1.
+@(private = "file")
+feedback_test :: proc() {
+	F :: 0xc0
+	C0, C1 :: u32(0x0000aa), u32(0x00bb00)
+	gs.skip_wanted = false
+	defer gs.skip_wanted = true
+	gs.gs_write(0x4c, F | 1 << 16) // FRAME_1: FBP, FBW 1, PSMCT32
+	gs.gs_write(0x4e, Z | 1 << 32) // ZBUF_1: ZMSK
+	gs.gs_write(0x40, 63 << 16 | 31 << 48) // SCISSOR_1: 64x32
+	gs.gs_write(0x18, 0) // XYZOFFSET_1
+	gs.gs_write(0x1a, 1) // PRMODECONT: attributes from PRIM
+	gs.gs_write(0x47, 0) // TEST_1
+	// Sprite from (x, 0) to (x + 16, 16), UV from (u, 0) when textured.
+	spr :: proc(prim, x, u: u64, col: u32) {
+		gs.gs_write(0x00, prim)
+		gs.gs_write(0x01, u64(col))
+		gs.gs_write(0x03, u << 4) // UV
+		gs.gs_write(0x05, x << 4)
+		gs.gs_write(0x03, (u + 16) << 4 | (16 << 4) << 16)
+		gs.gs_write(0x05, (x + 16) << 4 | (16 << 4) << 16)
+	}
+	FLAT, TEX :: u64(6 | 1 << 8), u64(6 | 1 << 8 | 1 << 4) // SPRITE, FST; + TME
+	spr(FLAT, 0, 0, C0)
+	spr(FLAT, 16, 0, C1)
+	// TEX0_1: page F, TBW 1, PSMCT32, 64x32, TCC, DECAL.
+	gs.gs_write(0x06, F * 32 | 1 << 14 | 6 << 26 | 5 << 30 | 1 << 34 | 1 << 35)
+	spr(TEX, 32, 16, 0) // A1: tile 1 into tile 2
+	spr(TEX, 16, 0, 0) // A2: tile 0 into tile 1
+	gs.gs_write(0x47, gs.state.regs[0x47]) // TEST_1: the value it holds
+	spr(TEX, 48, 16, 0) // B: tile 1 into tile 3
+	got := [3]u32{gs.read_raw(0, F * 32, 1, 40, 8), gs.read_raw(0, F * 32, 1, 24, 8), gs.read_raw(0, F * 32, 1, 56, 8)}
+	if got[0] & 0xffffff != C1 || got[1] & 0xffffff != C0 {fail("feedback setup: tile 2 %x tile 1 %x", got[0], got[1])}
+	if got[2] & 0xffffff != C0 {fail("feedback after a same-value TEST: tile 3 %x, want %x (the draw rewrote tile 1)", got[2], C0)}
 }
 
 // The GS's snapshot regions, as a save state takes them.
