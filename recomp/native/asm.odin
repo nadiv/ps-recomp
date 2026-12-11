@@ -1986,7 +1986,8 @@ out_of_line :: proc(a: ^Asm, body: proc(a: ^Asm)) -> (far, done: Label) {
 // runs with the cached registers saved on the stack instead of in the
 // state, as no Asm.cached set is in force there: its callee must read and
 // write no state field a function caches. The call loses rcx and rdx as a
-// host call does.
+// host call does; any call loses rdx (an import's address, Asm.dx), which
+// a body that reads through an import sets.
 call_shared :: proc(a: ^Asm, body: proc(a: ^Asm, done: Label), host: bool) {
 	assert(a.arch == .X64_SysV, "native: call_shared is x86-64 SysV's")
 	key := Shared{body = body, host = host, state = a.state, bias = a.rbx_bias}
@@ -2010,7 +2011,7 @@ call_shared :: proc(a: ^Asm, body: proc(a: ^Asm, done: Label), host: bool) {
 	emit8(a, 0xe8) // call rel32
 	append(&a.jumps, Fixup{at = len(a.code), target = int(at), kind = .Rel32})
 	emit32(a, 0)
-	if host {a.dx = 0}
+	a.dx = 0
 }
 
 // call_shared's routines. A host one saves the cached registers rsi, rdi,

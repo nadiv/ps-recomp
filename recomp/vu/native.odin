@@ -1293,8 +1293,29 @@ round_zero :: proc(a: ^native.Asm) -> bool {return a.round_zero && a.near == 0}
 // makes the largest; below 2^-126 the sum is exact, so denormal, which the
 // clamp makes zero. Operands not infinite, NaN or denormal, except that an
 // infinite V0 (a product) gives an infinite or the largest. Uses V0-V4.
+// On x86-64 SysV a call of one routine its sites share (call_shared), as
+// inline it was about 143 bytes a site: the call keeps MXCSR, so the
+// routine of the site's rounding runs in it. Uses rdx there too.
 @(private = "file")
 ps2_add :: proc(a: ^native.Asm) {
+	rz := round_zero(a)
+	if a.arch == .X64_SysV {
+		native.call_shared(a, add_rz if rz else add_near, host = false)
+		return
+	}
+	add_body(a, rz)
+}
+
+// ps2_add's shared routines, in round toward zero (rz) and to nearest.
+@(private = "file")
+add_rz :: proc(a: ^native.Asm, done: native.Label) {add_body(a, true)}
+
+@(private = "file")
+add_near :: proc(a: ^native.Asm, done: native.Label) {add_body(a, false)}
+
+// ps2_add's code, for the rounding rz says.
+@(private = "file")
+add_body :: proc(a: ^native.Asm, rz: bool) {
 	// big in V0, small in V1: swapped where |V1| > |V0|
 	native.vec_load(a, .V2, VU_ABS, K)
 	native.vec_copy(a, .V3, .V0)
@@ -1329,7 +1350,7 @@ ps2_add :: proc(a: ^native.Asm) {
 	native.vec_load(a, .V2, VU_ABS, K)
 	native.vec_op(a, .And, .V4, .V2)
 	native.vec_op(a, .Andn, .V4, .V1)
-	if round_zero(a) {
+	if rz {
 		// addps rounds the cut sum toward zero (tests/vu_rz)
 		native.vec_op(a, .Fadd, .V0, .V4)
 		return
