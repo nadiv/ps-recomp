@@ -12,7 +12,6 @@ package ps2
 import "base:intrinsics"
 import "core:fmt"
 import "core:math"
-import "core:os"
 import "core:strings"
 
 import "ps:core"
@@ -24,16 +23,18 @@ import vu "vu"
 
 // The native code addresses cpu.state by these offsets
 // (recomp/r5900/native.odin).
-#assert(offset_of(cpu.Cpu, r) == 0)
+#assert(offset_of(cpu.Cpu, cycles) == 0)
+#assert(offset_of(cpu.Cpu, next_event) == 8)
+#assert(offset_of(cpu.Cpu, unwinding) == 16)
+#assert(offset_of(cpu.Cpu, r) == 32)
 #assert(size_of(cpu.Gpr) == 16)
-#assert(offset_of(cpu.Cpu, hi) == 512)
-#assert(offset_of(cpu.Cpu, lo) == 528)
-#assert(offset_of(cpu.Cpu, sa) == 544)
-#assert(offset_of(cpu.Cpu, f) == 548 && size_of(cpu.Fpr) == 4)
-#assert(offset_of(cpu.Cpu, acc) == 676)
-#assert(offset_of(cpu.Cpu, fcr31) == 680)
-#assert(offset_of(cpu.Cpu, cop0) == 684)
-#assert(offset_of(cpu.Cpu, cycles) == 816)
+#assert(offset_of(cpu.Cpu, hi) == 544)
+#assert(offset_of(cpu.Cpu, lo) == 560)
+#assert(offset_of(cpu.Cpu, sa) == 576)
+#assert(offset_of(cpu.Cpu, f) == 580 && size_of(cpu.Fpr) == 4)
+#assert(offset_of(cpu.Cpu, acc) == 708)
+#assert(offset_of(cpu.Cpu, fcr31) == 712)
+#assert(offset_of(cpu.Cpu, cop0) == 716)
 // wasm32 native code's exit record, and its reasons' values.
 #assert(offset_of(cpu.Native_Exit, reason) == 0 && offset_of(cpu.Native_Exit, pc) == 4)
 #assert(offset_of(cpu.Native_Exit, arg) == 8 && offset_of(cpu.Native_Exit, back) == 12)
@@ -53,11 +54,11 @@ import vu "vu"
 #assert(offset_of(vu.Vu, old_status) - offset_of(vu.Vu, vf) == 600)
 #assert(offset_of(vu.Vu, old_clip) - offset_of(vu.Vu, vf) == 612)
 #assert(offset_of(vu.Vu, q_next) - offset_of(vu.Vu, vf) == 624)
-#assert(offset_of(vu.Vu, q_wait) - offset_of(vu.Vu, vf) == 628)
+#assert(offset_of(vu.Vu, q_at) - offset_of(vu.Vu, vf) == 628)
 #assert(offset_of(vu.Vu, p_next) - offset_of(vu.Vu, vf) == 632)
-#assert(offset_of(vu.Vu, p_wait) - offset_of(vu.Vu, vf) == 636)
+#assert(offset_of(vu.Vu, p_at) - offset_of(vu.Vu, vf) == 636)
 #assert(offset_of(vu.Vu, q_flags) - offset_of(vu.Vu, vf) == 640)
-#assert(offset_of(vu.Vu, q_due) - offset_of(vu.Vu, vf) == 644)
+#assert(offset_of(vu.Vu, pend) - offset_of(vu.Vu, vf) == 644)
 #assert(offset_of(vu.Vu, vih) - offset_of(vu.Vu, vf) == 648)
 #assert(offset_of(vu.Vu, cycle) - offset_of(vu.Vu, vf) == 664)
 #assert(offset_of(vu.Vu, kick) - offset_of(vu.Vu, vf) == 668)
@@ -135,24 +136,24 @@ fast_store :: #force_inline proc "contextless" (a: u32) -> rawptr #no_bounds_che
 @(private = "file")
 ld :: proc(a, n: u32) {
 	p := fast(a)
-	cpu.state.r[n].d[0] = p != nil ? intrinsics.unaligned_load((^u64)(p)) : mem.rd64(a)
+	cpu.reg(&cpu.state.r, n).d[0] = p != nil ? intrinsics.unaligned_load((^u64)(p)) : mem.rd64(a)
 }
 @(private = "file")
 sd :: proc(a, n: u32) {
 	if p := fast_store(a); p != nil {
-		intrinsics.unaligned_store((^u64)(p), cpu.state.r[n].d[0])
+		intrinsics.unaligned_store((^u64)(p), cpu.reg(&cpu.state.r, n).d[0])
 	} else {
-		mem.wr64(a, cpu.state.r[n].d[0])
+		mem.wr64(a, cpu.reg(&cpu.state.r, n).d[0])
 	}
 }
 @(private = "file")
 lq :: proc(a, n: u32) {
 	p := fast(a &~ 15)
-	cpu.state.r[n].q = p != nil ? intrinsics.unaligned_load((^u128)(p)) : mem.rd128(a)
+	cpu.reg(&cpu.state.r, n).q = p != nil ? intrinsics.unaligned_load((^u128)(p)) : mem.rd128(a)
 }
 @(private = "file")
 sq :: proc(a, n: u32) {
-	v := n == 0 ? 0 : cpu.state.r[n].q
+	v := n == 0 ? 0 : cpu.reg(&cpu.state.r, n).q
 	if p := fast_store(a &~ 15); p != nil {
 		intrinsics.unaligned_store((^u128)(p), v)
 	} else {
@@ -177,21 +178,21 @@ sqc2 :: proc(a, n: u32) {
 // The unaligned accesses, with guest register n, through the mem
 // procedures as the Odin code calls them; the loads have n not zero.
 @(private = "file")
-lwl :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LWL(a, cpu.state.r[n].d[0])}
+lwl :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LWL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-lwr :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LWR(a, cpu.state.r[n].d[0])}
+lwr :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LWR(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-ldl :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LDL(a, cpu.state.r[n].d[0])}
+ldl :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LDL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-ldr :: proc(a, n: u32) {cpu.state.r[n].d[0] = mem.LDR(a, cpu.state.r[n].d[0])}
+ldr :: proc(a, n: u32) {cpu.reg(&cpu.state.r, n).d[0] = mem.LDR(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-swl :: proc(a, n: u32) {mem.SWL(a, cpu.state.r[n].d[0])}
+swl :: proc(a, n: u32) {mem.SWL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-swr :: proc(a, n: u32) {mem.SWR(a, cpu.state.r[n].d[0])}
+swr :: proc(a, n: u32) {mem.SWR(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-sdl :: proc(a, n: u32) {mem.SDL(a, cpu.state.r[n].d[0])}
+sdl :: proc(a, n: u32) {mem.SDL(a, cpu.reg(&cpu.state.r, n).d[0])}
 @(private = "file")
-sdr :: proc(a, n: u32) {mem.SDR(a, cpu.state.r[n].d[0])}
+sdr :: proc(a, n: u32) {mem.SDR(a, cpu.reg(&cpu.state.r, n).d[0])}
 
 // exec for an instruction the recompiler decoded, which passes its op; the
 // fields come straight from the word, without decoding it again.
@@ -219,9 +220,17 @@ exec_op :: proc(pc, w, op: u32) {
 // scales, the bits of the largest f32 below 2^31, and those of the
 // smallest normal f32; then for the PS2 add and multiply, 23, the bits of
 // 1.0, and in f64 lanes the mask of the bits above the low 29, the
-// magnitude and the bits of 2^-126.
+// magnitude and the bits of 2^-126; then ITOF's lane range test in a
+// round_zero function: 2^24 + 2^31 to add, and 2^25 - 1 + 2^31 to compare
+// with as signed. 16-byte aligned: x86-64 native code takes a mask as the
+// memory operand of a legacy SSE op (native.vec_op_field), which faults on
+// an unaligned one.
 @(private = "file")
-vu_k: [5 + 16 + 13][4]u32
+Vu_K :: struct #align (16) {
+	k: [5 + 16 + 15][4]u32,
+}
+@(private = "file")
+vu_k: Vu_K
 
 // The runtime procedures and variables native code imports, by name; with
 // types, each procedure's type too, for the signatures wasm32 calls with.
@@ -232,24 +241,26 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 		if types != nil {types[name] = T}
 	}
 	m := make(map[string]u64, context.temp_allocator)
-	vu_k[0], vu_k[1], vu_k[2], vu_k[3] = 0x7f800000, 0x80000000, 0x7f7fffff, 0x7fffffff
+	vu_k.k[0], vu_k.k[1], vu_k.k[2], vu_k.k[3] = 0x7f800000, 0x80000000, 0x7f7fffff, 0x7fffffff
 	for d in u32(0) ..< 16 {
-		for k in u32(0) ..< 4 {vu_k[5 + d][k] = d & (8 >> k) != 0 ? max(u32) : 0}
+		for k in u32(0) ..< 4 {vu_k.k[5 + d][k] = d & (8 >> k) != 0 ? max(u32) : 0}
 	}
 	for x, n in ([6]f32{1.0 / 16, 1.0 / 4096, 1.0 / 32768, 16, 4096, 32768}) {
 		u := transmute(u32)x
-		vu_k[21 + n] = {u, u, u, u}
+		vu_k.k[21 + n] = {u, u, u, u}
 	}
-	vu_k[27] = {0x4effffff, 0x4effffff, 0x4effffff, 0x4effffff}
-	vu_k[28] = {0x00800000, 0x00800000, 0x00800000, 0x00800000}
-	vu_k[29] = {23, 23, 23, 23}
-	vu_k[30] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000}
-	vu_k[31] = {0xe0000000, 0xffffffff, 0xe0000000, 0xffffffff}
-	vu_k[32] = {0xffffffff, 0x7fffffff, 0xffffffff, 0x7fffffff}
-	vu_k[33] = {0, 0x38100000, 0, 0x38100000}
+	vu_k.k[27] = {0x4effffff, 0x4effffff, 0x4effffff, 0x4effffff}
+	vu_k.k[28] = {0x00800000, 0x00800000, 0x00800000, 0x00800000}
+	vu_k.k[29] = {23, 23, 23, 23}
+	vu_k.k[30] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000}
+	vu_k.k[31] = {0xe0000000, 0xffffffff, 0xe0000000, 0xffffffff}
+	vu_k.k[32] = {0xffffffff, 0x7fffffff, 0xffffffff, 0x7fffffff}
+	vu_k.k[33] = {0, 0x38100000, 0, 0x38100000}
+	vu_k.k[34] = {0x81000000, 0x81000000, 0x81000000, 0x81000000}
+	vu_k.k[35] = {0x81ffffff, 0x81ffffff, 0x81ffffff, 0x81ffffff}
 	m["mem.ram"] = p(mem.ram_base)
 	m["mem.code_pages"] = p(&mem.code_pages)
-	m["mem.spr"] = p(&mem.spr)
+	m["mem.spr"] = p(mem.spr)
 	m["ps2.funnel"] = p(&funnel)
 	m["mem.watch_on"] = p(&mem.watch_on)
 	f(&m, types, "ps2.rd8", rd8)
@@ -261,7 +272,7 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 	f(&m, types, "ps2.wr16", wr16)
 	f(&m, types, "ps2.wr32", wr32)
 	m["cpu.state"] = p(&cpu.state)
-	m["cpu.next_event"] = p(&cpu.next_event)
+	m["cpu.next_event"] = p(&cpu.state.next_event)
 	m["cpu.native_exit"] = p(&cpu.native_exit)
 	m["cpu.fn_table"] = p(cpu.fn_table_at())
 	m["cpu.text_lo"] = p(&cpu.text_lo)
@@ -276,7 +287,6 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 	m["cpu.wasm_fall_depth"] = p(&cpu.wasm_fall_depth)
 	m["cpu.flat_returns"] = p(&cpu.flat_returns)
 	f(&m, types, "cpu.wasm_pend", cpu.wasm_pend)
-	m["cpu.unwinding"] = p(&cpu.unwinding)
 	f(&m, types, "cpu.call", cpu.call)
 	f(&m, types, "ps2.mod_call_original", mod_call_original)
 	f(&m, types, "ps2.learned_jr", learned_jr)
@@ -333,6 +343,7 @@ native_imports :: proc(types: ^map[string]typeid = nil) -> map[string]u64 {
 	m["vu.i"] = p(&vu.vu0.i)
 	m["vu.mac"] = p(&vu.vu0.mac)
 	m["vu.status"] = p(&vu.vu0.status)
+	m["vu.status_stale"] = p(&vu.vu0_status_stale) // macro ops clear bits 0-3
 	m["vu.clip"] = p(&vu.vu0.clip)
 	m["vu.r"] = p(&vu.vu0.r)
 	m["vu.tpc"] = p(&vu.vu0.tpc)
@@ -417,12 +428,12 @@ load_native :: proc(path: string, hooked: u64 = 0) -> bool {
 		fmt.eprintln("native: load_native comes after init, which maps RAM")
 		return false
 	}
-	blob, err := os.read_entire_file(path, context.allocator)
+	blob, err := core.blob_read(path)
 	if err != nil {
 		fmt.eprintfln("native: %s: %v", path, err)
 		return false
 	}
-	defer delete(blob)
+	defer core.blob_free(blob)
 	if e := native_hooked_check(blob, hooked); e != "" {
 		fmt.eprintfln("native: %s: %s", path, e)
 		return false
@@ -496,39 +507,47 @@ load_native :: proc(path: string, hooked: u64 = 0) -> bool {
 @(private = "file")
 register_vus :: proc(code: ^core.Native_Code) {
 	if len(code.spans) == 0 || core.env("VUNATIVE") == "0" {return}
-	vu1, kept := blob_vu1_kept(code)
-	vu1_kept = vu1 ? kept : vu.VU_STATUS_ALL
+	kept := blob_kept(code)
+	for k in 0 ..< 2 {
+		if kept[k].has {vus_kept[k] = kept[k].kept} else {vus_kept[k] = vu.VU_STATUS_ALL}
+	}
 	n := 0
 	for s in code.spans {
 		if s.kind != .Vu0 && s.kind != .Vu1 {continue} // not this runtime's
-		vu.vu_register_native(s.kind == .Vu0 ? 0 : 1, span_ranges(code, s), span_native(code, s), kept)
+		u := s.kind == .Vu0 ? 0 : 1
+		vu.vu_register_native(u, span_ranges(code, s), span_native(code, s), kept[u].kept)
 		n += 1
 	}
 	fmt.eprintfln("native: %d VU microprograms", n)
 }
 
-// Whether code has VU1 programs, and the status bits its VU1 code surely
-// keeps: recomp keeps, for every VU1 program of a blob, the bits
-// status_kept gives for what the programs it read read; those of the
-// blob's programs give a floor (a program read but not compiled, or
-// status_all, can have made it keep more). A floor leaves more bits stale
-// and compares fewer, never the reverse. The blob does not record the
-// bits itself.
+// Whether code has programs of each VU (VU0, VU1), and the status bits
+// each unit's code surely keeps: recomp keeps, for every program of a
+// unit in a blob, the bits status_kept gives for what the unit's programs
+// it read read; those of the blob's programs give a floor (a program read
+// but not compiled, or status_all, can have made it keep more). A floor
+// leaves more bits stale and compares fewer, never the reverse. The blob
+// does not record the bits itself.
 @(private = "file")
-blob_vu1_kept :: proc(code: ^core.Native_Code) -> (vu1: bool, kept: u32) {
-	reads: u32
+blob_kept :: proc(code: ^core.Native_Code) -> (units: [2]struct {
+		has:  bool,
+		kept: u32,
+	}) {
+	reads: [2]u32
 	for s in code.spans {
-		if s.kind != .Vu1 {continue}
-		vu1 = true
-		reads |= vu.vu_status_reads(span_ranges(code, s))
+		if s.kind != .Vu0 && s.kind != .Vu1 {continue}
+		u := s.kind == .Vu0 ? 0 : 1
+		units[u].has = true
+		reads[u] |= vu.vu_status_reads(span_ranges(code, s))
 	}
-	return vu1, vu.vu_status_kept(reads)
+	for k in 0 ..< 2 {units[k].kept = vu.vu_status_kept(reads[k])}
+	return
 }
 
-// The status bits the startup blob's VU1 code surely keeps
-// (blob_vu1_kept).
+// The status bits the startup blob's VU0 and VU1 code surely keeps
+// (blob_kept).
 @(private = "file")
-vu1_kept: u32 = vu.VU_STATUS_ALL
+vus_kept := [2]u32{vu.VU_STATUS_ALL, vu.VU_STATUS_ALL}
 
 // The VU ranges of span s, its words in code's pool (which they keep).
 @(private = "file")
@@ -552,8 +571,8 @@ span_native :: proc(code: ^core.Native_Code, s: core.Native_Span) -> vu.Vu_Nativ
 // vblank (kernel.run_events), since a VU runs each microprogram to its end
 // within the EE instruction that starts it. Programs already registered
 // (the same addresses and words) are left, and counted in known; added
-// counts the rest. When those VU1 programs read status bits the startup
-// blob's VU1 code may not keep (vu1_kept), none is registered (skipped):
+// counts the rest. When those programs read status bits the startup
+// blob's code for their unit may not keep (vus_kept), none is registered (skipped):
 // code that does not keep them would then run beside code that reads them. The blob's code stays mapped while a program
 // of it is registered; blob itself may be freed after. False, with the
 // reason printed, when the blob cannot be loaded.
@@ -565,25 +584,27 @@ load_native_vus :: proc(blob: []u8, name: string) -> (added, known: int, skipped
 	}
 	ok = true
 	news := make([dynamic]core.Native_Span, 0, len(code.spans), context.temp_allocator)
-	reads: u32
+	reads: [2]u32
 	for s in code.spans {
 		if s.kind != .Vu0 && s.kind != .Vu1 {continue} // not this runtime's
+		u := s.kind == .Vu0 ? 0 : 1
 		ranges := span_ranges(&code, s)
-		if vu.vu_registered(s.kind == .Vu0 ? 0 : 1, ranges) {
+		if vu.vu_registered(u, ranges) {
 			known += 1
 			continue
 		}
 		append(&news, s)
-		if s.kind == .Vu1 {reads |= vu.vu_status_reads(ranges)}
+		reads[u] |= vu.vu_status_reads(ranges)
 	}
-	skipped = vu.vu_status_kept(reads) & ~vu1_kept != 0
+	for k in 0 ..< 2 {skipped ||= vu.vu_status_kept(reads[k]) & ~vus_kept[k] != 0}
 	if skipped || len(news) == 0 {
 		core.native_free(&code)
 		return
 	}
-	_, kept := blob_vu1_kept(&code)
+	kept := blob_kept(&code)
 	for s in news {
-		vu.vu_register_native(s.kind == .Vu0 ? 0 : 1, span_ranges(&code, s), span_native(&code, s), kept)
+		u := s.kind == .Vu0 ? 0 : 1
+		vu.vu_register_native(u, span_ranges(&code, s), span_native(&code, s), kept[u].kept)
 	}
 	added = len(news)
 	// The ranges keep the pool and the mapping; the rest goes.

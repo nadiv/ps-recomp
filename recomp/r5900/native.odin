@@ -16,28 +16,47 @@
 package r5900
 
 import "core:slice"
+import isa "../../ps2/r5900"
 import "../native"
 import "../vu"
 
 // Field offsets in cpu.Cpu; the loader checks them.
 @(private = "file")
-GPR :: 16 // bytes per register; the low word of r[n] is at GPR * n
+CYCLES :: 0
 @(private = "file")
-HI :: 512
+NEXT_EVENT :: 8
 @(private = "file")
-LO :: 528
+R0 :: 32
 @(private = "file")
-SA :: 544
+GPR :: 16 // bytes per register slot; GPR n's low word is at gpr_off(n)
 @(private = "file")
-FPR :: 548 // f[0], 4 bytes each
+HI :: 544
 @(private = "file")
-ACC :: 676
+LO :: 560
 @(private = "file")
-FCR31 :: 680
+SA :: 576
 @(private = "file")
-COP0 :: 684 // cop0[0], 4 bytes each
+FPR :: 580 // f[0], 4 bytes each
 @(private = "file")
-CYCLES :: 816
+ACC :: 708
+@(private = "file")
+FCR31 :: 712
+@(private = "file")
+COP0 :: 716 // cop0[0], 4 bytes each
+// x86-64 addresses the state through rbx = cpu.state + this bias (in the
+// slot name, decimal): fields -0x8 to 0xf7, cycles, the header and the
+// first 14 register slots, are in a one-byte displacement's reach, where a
+// census of the NT blob's state accesses found the most
+// (native.state_bias). Which GPRs those slots hold is isa.GPR_SLOT's
+// choice.
+@(private = "file")
+STATE_SLOT :: "cpu.state+120"
+
+// The offset in cpu.Cpu of GPR n's low word, in its slot (isa.GPR_SLOT).
+@(private = "file")
+gpr_off :: proc(n: $T) -> u32 {
+	return R0 + GPR * u32(isa.gpr_slot[n & 31])
+}
 
 // The runtime procedures native code calls, as wasm32 calls them: the
 // count of their i32 arguments and whether they return one. ps2's
@@ -149,6 +168,17 @@ native_ram :: proc() -> native.Ram {
 // count kept in a local (native.make_asm's cached64).
 native_asm :: proc(arch: native.Arch) -> native.Asm {
 	a := native.make_asm(arch, native_ram(), cached64 = CYCLES)
+	native.state_bias(&a, STATE_SLOT)
+	// x86-64 SysV: near entries for calls between EE functions, host
+	// entries through the trampoline. Not Win64, whose callee-saved rsi,
+	// rdi and xmm6-15 the trampoline does not hold.
+	if arch == .X64_SysV {a.near_state = "cpu.state"}
+	// x86-64 SysV: each function keeps its most used GPRs, all 64 bits of
+	// them, in host registers (native_func, cache_choice).
+	a.wide = arch == .X64_SysV
+	// Linux x86-64: loads test no address, a non-RAM one faults into
+	// core/fastmem_linux.odin's handler (Asm.fastmem).
+	a.fastmem = arch == .X64_SysV && ODIN_OS == .Linux
 	// wasm32 calls the runtime by these; every EE Asm (a disc's, learned
 	// runs', mods') makes the same calls.
 	a.sigs = EE_SIGS[:]
@@ -161,15 +191,15 @@ get :: proc(a: ^native.Asm, dst: native.Reg, n: u8, high := false) {
 	if n == 0 {
 		native.mov_imm(a, dst, 0)
 	} else {
-		native.state_load(a, dst, GPR * u32(n) + (high ? 4 : 0))
+		native.state_load(a, dst, gpr_off(n) + (high ? 4 : 0))
 	}
 }
 
 @(private = "file")
 events :: proc(a: ^native.Asm) {
 	skip := native.new_label(a)
-	native.br_state64_below(a, CYCLES, "cpu.next_event", skip)
-	native.call(a, "kernel.run_events")
+	native.br_state64_below_field(a, CYCLES, NEXT_EVENT, skip)
+	native.call_cold(a, "kernel.run_events") // rare: when an event is due
 	native.bind(a, skip)
 }
 
@@ -186,23 +216,32 @@ spin :: proc(a: ^native.Asm, pc: u32) {
 	native.alu_imm(a, .Sub, .A, 1)
 	native.imp_store(a, "ps2.spin_tick", .A)
 	native.br_zero(a, .A, skip, nonzero = true)
-	call_imm(a, "ps2.spin_probe", pc)
+	native.mov_imm(a, .A, pc)
+	native.call_cold(a, "ps2.spin_probe", .A) // rare: once per spin_tick count
 	native.bind(a, skip)
 }
 
+// Whether native code checks kernel.trace_on at each function entry: set
+// by the caller when TRACE names EE functions (play's ee_trace), so a blob
+// for an untraced run carries no check, and the blob's key says which
+// (play's ee_key).
+trace_entries: bool
+
 @(private = "file")
 trace :: proc(a: ^native.Asm, entry: u32) {
+	if !trace_entries {return}
 	skip := native.new_label(a)
 	native.br_byte_clear(a, "kernel.trace_on", "", skip)
 	call_imm(a, "kernel.trace_call", entry)
 	native.bind(a, skip)
 }
 
-// The byte native code tests after each guest call (native.call_leave):
-// cpu.unwinding, set while an interpreted `jr $ra` unwinds to an outer call
-// (ps2 interp_call), so each native function between returns at once.
+// The state byte native code tests after each guest call
+// (native.call_leave): cpu.state.unwinding, set while an interpreted
+// `jr $ra` unwinds to an outer call (ps2 interp_call), so each native
+// function between returns at once.
 @(private = "file")
-UNWINDING :: "cpu.unwinding"
+UNWINDING :: u32(16)
 
 @(private = "file")
 call_imm :: proc(a: ^native.Asm, name: string, v: u32) {
@@ -213,15 +252,52 @@ call_imm :: proc(a: ^native.Asm, name: string, v: u32) {
 // The low (or high) word of guest register n = src; n is not zero.
 @(private = "file")
 put :: proc(a: ^native.Asm, n: u8, src: native.Reg, high := false) {
-	native.state_store(a, GPR * u32(n) + (high ? 4 : 0), src)
+	native.state_store(a, gpr_off(n) + (high ? 4 : 0), src)
 }
 
 // Guest register n = src sign-extended; loses src.
 @(private = "file")
 put_sx :: proc(a: ^native.Asm, n: u8, src: native.Reg) {
+	if a.wide {
+		native.state_store_sx(a, gpr_off(n), src)
+		return
+	}
 	put(a, n, src)
 	native.alu_imm(a, .Sar, src, 31)
 	put(a, n, src, high = true)
+}
+
+// Guest register n = src zero-extended; n is not zero. Changes src's high
+// word on a wide Asm.
+@(private = "file")
+put_zx :: proc(a: ^native.Asm, n: u8, src: native.Reg) {
+	if a.wide {
+		native.state_store_zx(a, gpr_off(n), src)
+		return
+	}
+	put(a, n, src)
+	native.state_store_imm(a, gpr_off(n) + 4, 0)
+}
+
+// Wide (native.Asm.wide): dst = guest register n's low doubleword.
+@(private = "file")
+get64 :: proc(a: ^native.Asm, dst: native.Reg, n: u8) {
+	if n == 0 {
+		native.mov_imm(a, dst, 0)
+	} else {
+		native.state_load64(a, dst, gpr_off(n))
+	}
+}
+
+// Guest register n's low doubleword = v sign-extended; n is not zero.
+@(private = "file")
+put_imm :: proc(a: ^native.Asm, n: u8, v: i32) {
+	if a.wide {
+		native.state_store_imm64(a, gpr_off(n), v)
+		return
+	}
+	native.state_store_imm(a, gpr_off(n), u32(v))
+	native.state_store_imm(a, gpr_off(n) + 4, u32(v >> 31))
 }
 
 // The low doublewords of LO and HI (unit 0) or the high ones (8) = their
@@ -238,6 +314,11 @@ sx_lohi :: proc(a: ^native.Asm, unit: u32) {
 // The 64-bit state field at dst = the one at src. Uses A.
 @(private = "file")
 copy64 :: proc(a: ^native.Asm, dst, src: u32) {
+	if a.wide {
+		native.state_load64(a, .A, src)
+		native.state_store64(a, dst, .A)
+		return
+	}
 	native.state_load(a, .A, src)
 	native.state_store(a, dst, .A)
 	native.state_load(a, .A, src + 4)
@@ -249,11 +330,10 @@ copy64 :: proc(a: ^native.Asm, dst, src: u32) {
 move :: proc(a: ^native.Asm, d, s: u8) {
 	if d == s {return}
 	if s == 0 {
-		native.state_store_imm(a, GPR * u32(d), 0)
-		native.state_store_imm(a, GPR * u32(d) + 4, 0)
+		put_imm(a, d, 0)
 		return
 	}
-	copy64(a, GPR * u32(d), GPR * u32(s))
+	copy64(a, gpr_off(d), gpr_off(s))
 }
 
 // Code for i in place of the interpreter's, or false to leave it there.
@@ -266,6 +346,18 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	imm := u32(i.imm)
 	// rd = op(rs, rt) on each word
 	logic :: proc(a: ^native.Asm, op: native.Alu, d, s, t: u8, invert := false) {
+		if a.wide {
+			get64(a, .A, s)
+			if t == 0 {
+				native.mov_imm(a, .B, 0)
+				native.alu64(a, op, .A, .B)
+			} else {
+				native.state_alu64(a, op, .A, gpr_off(t))
+			}
+			if invert {native.not64(a, .A)}
+			native.state_store64(a, gpr_off(d), .A)
+			return
+		}
 		for high in ([2]bool{false, true}) {
 			get(a, .A, s, high)
 			get(a, .B, t, high)
@@ -306,8 +398,25 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	// d = s < (B, LD) as doublewords, signed or not
 	less64 :: proc(a: ^native.Asm, d, s: u8, signed: bool) {
 		less64_cond(a, s, signed)
-		put(a, d, .A)
-		native.state_store_imm(a, GPR * u32(d) + 4, 0)
+		put_zx(a, d, .A)
+	}
+	// Wide: d = s < (rt's register t, or v when t is zero) as doublewords,
+	// signed or not
+	less64_wide :: proc(a: ^native.Asm, d, s, t: u8, v: i32, signed: bool) {
+		get64(a, .B, s)
+		if t == 0 {
+			native.cond64_imm(a, .Lt if signed else .Ltu, .A, .B, v)
+		} else {
+			native.cond64(a, .Lt if signed else .Ltu, .A, .B, gpr_off(t))
+		}
+		native.state_store64(a, gpr_off(d), .A) // 0 or 1, from a cleared A
+	}
+	// Wide: d = s's low doubleword op v (an add of v sign-extended or a
+	// shift by v)
+	op64_imm :: proc(a: ^native.Asm, op: native.Alu, d, s: u8, v: i32) {
+		get64(a, .A, s)
+		native.alu64_imm(a, op, .A, v)
+		native.state_store64(a, gpr_off(d), .A)
 	}
 	#partial switch i.op {
 	case .SLL, .SRL, .SRA:
@@ -329,13 +438,17 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put_sx(a, rd, .A)
 	case .ADDI, .ADDIU:
 		if rt == 0 {return true}
+		// li: from $zero, rt is the immediate (no add, no overflow)
+		if rs == 0 {
+			put_imm(a, rt, i32(simm))
+			return true
+		}
 		get(a, .A, rs)
 		if simm != 0 {native.alu_imm(a, .Add, .A, simm)}
 		put_sx(a, rt, .A)
 	case .LUI:
 		if rt == 0 {return true}
-		native.state_store_imm(a, GPR * u32(rt), imm << 16)
-		native.state_store_imm(a, GPR * u32(rt) + 4, u32(i32(imm << 16) >> 31))
+		put_imm(a, rt, i32(imm << 16))
 	case .AND:
 		if rd == 0 {return true}
 		logic(a, .And, rd, rs, rt)
@@ -358,10 +471,22 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rt == 0 {return true}
 		get(a, .A, rs)
 		native.alu_imm(a, .And, .A, imm)
-		put(a, rt, .A)
-		native.state_store_imm(a, GPR * u32(rt) + 4, 0)
+		put_zx(a, rt, .A)
 	case .ORI, .XORI:
 		if rt == 0 {return true}
+		// from $zero, rt is the zero-extended immediate
+		if rs == 0 {
+			put_imm(a, rt, i32(imm))
+			return true
+		}
+		if a.wide {
+			if imm == 0 {
+				move(a, rt, rs)
+			} else {
+				op64_imm(a, .Or if i.op == .ORI else .Xor, rt, rs, i32(imm))
+			}
+			return true
+		}
 		get(a, .A, rs)
 		if imm != 0 {native.alu_imm(a, .Or if i.op == .ORI else .Xor, .A, imm)}
 		put(a, rt, .A)
@@ -376,6 +501,10 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 			move(a, rd, rs)
 		} else if rs == 0 && !sub {
 			move(a, rd, rt)
+		} else if a.wide {
+			get64(a, .A, rs)
+			native.state_alu64(a, .Sub if sub else .Add, .A, gpr_off(rt))
+			native.state_store64(a, gpr_off(rd), .A)
 		} else {
 			get(a, .B, rt)
 			get(a, .LD, rt, high = true)
@@ -383,8 +512,12 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		}
 	case .DADDI, .DADDIU:
 		if rt == 0 {return true}
-		if simm == 0 {
+		if rs == 0 {
+			put_imm(a, rt, i32(simm))
+		} else if simm == 0 {
 			move(a, rt, rs)
+		} else if a.wide {
+			op64_imm(a, .Add, rt, rs, i32(simm))
 		} else {
 			native.mov_imm(a, .B, simm)
 			native.mov_imm(a, .LD, simm_hi)
@@ -392,11 +525,19 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		}
 	case .SLT, .SLTU:
 		if rd == 0 {return true}
+		if a.wide {
+			less64_wide(a, rd, rs, rt, 0, i.op == .SLT)
+			return true
+		}
 		get(a, .B, rt)
 		get(a, .LD, rt, high = true)
 		less64(a, rd, rs, i.op == .SLT)
 	case .SLTI, .SLTIU:
 		if rt == 0 {return true}
+		if a.wide {
+			less64_wide(a, rt, rs, 0, i32(simm), i.op == .SLTI)
+			return true
+		}
 		native.mov_imm(a, .B, simm)
 		native.mov_imm(a, .LD, simm_hi)
 		less64(a, rt, rs, i.op == .SLTI)
@@ -404,6 +545,10 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rd == 0 {return true}
 		if sa == 0 {
 			move(a, rd, rt)
+			return true
+		}
+		if a.wide {
+			op64_imm(a, .Shl if i.op == .DSLL else .Shr if i.op == .DSRL else .Sar, rd, rt, i32(sa))
 			return true
 		}
 		get(a, .A, rt)
@@ -427,18 +572,26 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put(a, rd, .B, high = true)
 	case .DSLL32:
 		if rd == 0 {return true}
+		if a.wide {
+			op64_imm(a, .Shl, rd, rt, i32(32 + sa))
+			return true
+		}
 		get(a, .A, rt)
 		if sa != 0 {native.alu_imm(a, .Shl, .A, sa)}
 		put(a, rd, .A, high = true)
-		native.state_store_imm(a, GPR * u32(rd), 0)
+		native.state_store_imm(a, gpr_off(rd), 0)
 	case .DSRL32, .DSRA32:
 		if rd == 0 {return true}
+		if a.wide {
+			op64_imm(a, .Shr if i.op == .DSRL32 else .Sar, rd, rt, i32(32 + sa))
+			return true
+		}
 		get(a, .A, rt, high = true)
 		native.mov(a, .B, .A)
 		if i.op == .DSRL32 {
 			if sa != 0 {native.alu_imm(a, .Shr, .A, sa)}
 			put(a, rd, .A)
-			native.state_store_imm(a, GPR * u32(rd) + 4, 0)
+			native.state_store_imm(a, gpr_off(rd) + 4, 0)
 		} else {
 			if sa != 0 {native.alu_imm(a, .Sar, .A, sa)}
 			native.alu_imm(a, .Sar, .B, 31)
@@ -496,17 +649,23 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	case .MOVZ, .MOVN:
 		if rd == 0 {return true}
 		skip := native.new_label(a)
-		get(a, .A, rt)
-		get(a, .B, rt, high = true)
-		native.alu(a, .Or, .A, .B)
-		native.br_zero(a, .A, skip, nonzero = i.op == .MOVZ)
+		if a.wide {
+			get64(a, .A, rt)
+			native.cond64_imm(a, .Ne, .B, .A, 0)
+			native.br_zero(a, .B, skip, nonzero = i.op == .MOVZ)
+		} else {
+			get(a, .A, rt)
+			get(a, .B, rt, high = true)
+			native.alu(a, .Or, .A, .B)
+			native.br_zero(a, .A, skip, nonzero = i.op == .MOVZ)
+		}
 		move(a, rd, rs)
 		native.bind(a, skip)
 	case .MFHI, .MFLO, .MFHI1, .MFLO1:
 		// The 1 forms read the second pipeline's halves of HI and LO.
 		if rd == 0 {return true}
 		unit: u32 = 8 if i.op == .MFHI1 || i.op == .MFLO1 else 0
-		copy64(a, GPR * u32(rd), (HI if i.op == .MFHI || i.op == .MFHI1 else LO) + unit)
+		copy64(a, gpr_off(rd), (HI if i.op == .MFHI || i.op == .MFHI1 else LO) + unit)
 	case .MTHI, .MTLO, .MTHI1, .MTLO1:
 		unit: u32 = 8 if i.op == .MTHI1 || i.op == .MTLO1 else 0
 		at := (HI if i.op == .MTHI || i.op == .MTHI1 else LO) + unit
@@ -514,7 +673,7 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 			native.state_store_imm(a, at, 0)
 			native.state_store_imm(a, at + 4, 0)
 		} else {
-			copy64(a, at, GPR * u32(rs))
+			copy64(a, at, gpr_off(rs))
 		}
 	case .MULT, .MULTU, .MULT1, .MULTU1:
 		// MULT1 and MULTU1 use the second pipeline's halves of LO and HI.
@@ -523,7 +682,7 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		get(a, .B, rt)
 		native.mul_wide(a, i.op == .MULT || i.op == .MULT1, LO + unit, HI + unit, .A, .B)
 		sx_lohi(a, unit)
-		if rd != 0 {copy64(a, GPR * u32(rd), LO + unit)}
+		if rd != 0 {copy64(a, gpr_off(rd), LO + unit)}
 	case .MADD, .MADDU, .MADD1, .MADDU1:
 		// cpu.madd: hi:lo (low words) + the product, each half sign-extended.
 		unit: u32 = 8 if i.op == .MADD1 || i.op == .MADDU1 else 0
@@ -541,7 +700,7 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		native.alu(a, .Add, .B, .A)
 		native.state_store(a, HI + unit, .B)
 		sx_lohi(a, unit)
-		if rd != 0 {copy64(a, GPR * u32(rd), LO + unit)}
+		if rd != 0 {copy64(a, gpr_off(rd), LO + unit)}
 	case .PLZCW:
 		// As cpu.plzcw: each word of rs's low doubleword, inverted when
 		// negative, has its leading zeros less one; 0 and -1 give 31 as
@@ -557,8 +716,8 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 				native.clz(a, r)
 				native.alu_imm(a, .Sub, r, 1)
 			}
-			native.state_store(a, GPR * u32(rd), .A)
-			native.state_store(a, GPR * u32(rd) + 4, .B)
+			native.state_store(a, gpr_off(rd), .A)
+			native.state_store(a, gpr_off(rd) + 4, .B)
 		}
 	case .DIV, .DIVU, .DIV1, .DIVU1:
 		// As cpu.div and cpu.divu; DIV1 and DIVU1 use the second pipeline's
@@ -572,18 +731,27 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		if rt == 0 {return true} // no access, as emit_op
 		get(a, .A, rs)
 		if simm != 0 {native.alu_imm(a, .Add, .A, simm)}
+		// A wide Asm's load extends to 64 bits itself, straight into rt
+		// (load_field). LW's sign counts only there: the narrow slow
+		// routines stay as they were.
+		w: native.Width
+		slow: string
 		#partial switch i.op {
-		case .LB:  native.load(a, .B8, true, "ps2.rd8s")
-		case .LBU: native.load(a, .B8, false, "ps2.rd8")
-		case .LH:  native.load(a, .B16, true, "ps2.rd16s")
-		case .LHU: native.load(a, .B16, false, "ps2.rd16")
-		case:      native.load(a, .B32, false, "ps2.rd32")
+		case .LB:  w, slow = .B8, "ps2.rd8s"
+		case .LBU: w, slow = .B8, "ps2.rd8"
+		case .LH:  w, slow = .B16, "ps2.rd16s"
+		case .LHU: w, slow = .B16, "ps2.rd16"
+		case:      w, slow = .B32, "ps2.rd32"
 		}
-		if i.op == .LB || i.op == .LH || i.op == .LW {
+		if a.wide {
+			signed := i.op == .LB || i.op == .LH || i.op == .LW
+			native.load_field(a, w, signed, slow, gpr_off(rt))
+		} else if i.op == .LB || i.op == .LH || i.op == .LW {
+			native.load(a, w, i.op != .LW, slow)
 			put_sx(a, rt, .A)
 		} else {
-			put(a, rt, .A)
-			native.state_store_imm(a, GPR * u32(rt) + 4, 0)
+			native.load(a, w, false, slow)
+			put_zx(a, rt, .A)
 		}
 	case .LWC1:
 		get(a, .A, rs)
@@ -611,10 +779,10 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		w: native.Width = i.op == .LQ || i.op == .SQ ? .B128 : .B64
 		if w == .B128 {native.alu_imm(a, .And, .A, ~u32(15))}
 		#partial switch i.op {
-		case .LD: native.load_state(a, w, GPR * u32(rt), u32(rt), "ps2.ld")
-		case .LQ: native.load_state(a, w, GPR * u32(rt), u32(rt), "ps2.lq")
-		case .SD: native.store_state(a, w, GPR * u32(rt), u32(rt), "ps2.sd", rt == 0)
-		case:     native.store_state(a, w, GPR * u32(rt), u32(rt), "ps2.sq", rt == 0)
+		case .LD: native.load_state(a, w, gpr_off(rt), u32(rt), "ps2.ld")
+		case .LQ: native.load_state(a, w, gpr_off(rt), u32(rt), "ps2.lq")
+		case .SD: native.store_state(a, w, gpr_off(rt), u32(rt), "ps2.sd", rt == 0)
+		case:     native.store_state(a, w, gpr_off(rt), u32(rt), "ps2.sq", rt == 0)
 		}
 	case .LWL, .LWR, .LDL, .LDR, .SWL, .SWR, .SDL, .SDR:
 		// The aligned word or doubleword, read and merged (and written) in
@@ -625,31 +793,32 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		get(a, .A, rs)
 		if simm != 0 {native.alu_imm(a, .Add, .A, simm)}
 		#partial switch i.op {
-		case .LWL: native.unaligned(a, .LWL, GPR * u32(rt), u32(rt), "ps2.lwl")
-		case .LWR: native.unaligned(a, .LWR, GPR * u32(rt), u32(rt), "ps2.lwr")
-		case .LDL: native.unaligned(a, .LDL, GPR * u32(rt), u32(rt), "ps2.ldl")
-		case .LDR: native.unaligned(a, .LDR, GPR * u32(rt), u32(rt), "ps2.ldr")
-		case .SWL: native.unaligned(a, .SWL, GPR * u32(rt), u32(rt), "ps2.swl")
-		case .SWR: native.unaligned(a, .SWR, GPR * u32(rt), u32(rt), "ps2.swr")
-		case .SDL: native.unaligned(a, .SDL, GPR * u32(rt), u32(rt), "ps2.sdl")
-		case:      native.unaligned(a, .SDR, GPR * u32(rt), u32(rt), "ps2.sdr")
+		case .LWL: native.unaligned(a, .LWL, gpr_off(rt), u32(rt), "ps2.lwl")
+		case .LWR: native.unaligned(a, .LWR, gpr_off(rt), u32(rt), "ps2.lwr")
+		case .LDL: native.unaligned(a, .LDL, gpr_off(rt), u32(rt), "ps2.ldl")
+		case .LDR: native.unaligned(a, .LDR, gpr_off(rt), u32(rt), "ps2.ldr")
+		case .SWL: native.unaligned(a, .SWL, gpr_off(rt), u32(rt), "ps2.swl")
+		case .SWR: native.unaligned(a, .SWR, gpr_off(rt), u32(rt), "ps2.swr")
+		case .SDL: native.unaligned(a, .SDL, gpr_off(rt), u32(rt), "ps2.sdl")
+		case:      native.unaligned(a, .SDR, gpr_off(rt), u32(rt), "ps2.sdr")
 		}
 	case .QMFC2:
 		if rt == 0 {return true}
 		native.vec_load(a, .V0, 16 * u32(rd), "vu.vf")
-		native.vec_store(a, GPR * u32(rt), .V0)
+		native.vec_store(a, gpr_off(rt), .V0)
 	case .QMTC2:
 		// vf0 is fixed.
 		if rd == 0 {return true}
-		native.vec_load(a, .V0, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rt))
 		native.vec_store(a, 16 * u32(rd), .V0, "vu.vf")
 	case .CFC2:
 		// As vu.vu0_ctrl_read, by register
 		if rt == 0 {return true}
 		if rd < 16 {
 			vu.vi_get(a, .VU0, .A, u32(rd))
-		} else if rd == 29 {
-			// VPU-STAT: whether VU0 is parked
+		} else if rd == 29 || rd == 16 {
+			// VPU-STAT: whether VU0 is parked; status, a compat row when
+			// compiled VU0 code left a bit of it stale
 			native.mov_imm(a, .A, u32(rd))
 			native.call(a, "vu.ctrl_read", .A)
 		} else if f, ok := vu0_ctrl(rd, true); ok {
@@ -660,8 +829,9 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		put_sx(a, rt, .A)
 	case .CTC2:
 		// As vu.vu0_ctrl_write, by register; a write to CMSAR1 starts VU1
-		// and one to vi1-vi15 lets a parked VU0 go on: they stay calls.
-		if rd == 31 || rd != 0 && rd < 16 {
+		// and one to vi1-vi15 lets a parked VU0 go on, and one to status
+		// ends its stale bits: they stay calls.
+		if rd == 31 || rd != 0 && rd <= 16 {
 			get(a, .B, rt)
 			native.mov_imm(a, .A, u32(rd))
 			native.call(a, "vu.ctrl_write", .A, .B)
@@ -790,8 +960,8 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		// rd's low doubleword = SA; the high one stays
 		if rd == 0 {return true}
 		native.state_load(a, .A, SA)
-		native.state_store(a, GPR * u32(rd), .A)
-		native.state_store_imm(a, GPR * u32(rd) + 4, 0)
+		native.state_store(a, gpr_off(rd), .A)
+		native.state_store_imm(a, gpr_off(rd) + 4, 0)
 	case .MTSAB, .MTSAH:
 		// SA = (rs ^ imm) in bytes (MTSAB) or halfwords, as a bit count
 		get(a, .A, rs)
@@ -853,29 +1023,29 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		case .PMINW: v = .Min32
 		case .PPACW: v, x, y = .Even32, rt, rs
 		}
-		native.vec_load(a, .V0, GPR * u32(x))
-		native.vec_load(a, .V1, GPR * u32(y))
+		native.vec_load(a, .V0, gpr_off(x))
+		native.vec_load(a, .V1, gpr_off(y))
 		native.vec_op(a, v, .V0, .V1)
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PSLLH, .PSRLH, .PSRAH:
 		if rd == 0 {return true}
-		native.vec_load(a, .V0, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rt))
 		native.vec_shift16(a, .Shl if i.op == .PSLLH else .Shr if i.op == .PSRLH else .Sar, .V0, sa & 15)
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PSLLW, .PSRLW, .PSRAW:
 		if rd == 0 {return true}
-		native.vec_load(a, .V0, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rt))
 		native.vec_shift32(a, .Shl if i.op == .PSLLW else .Shr if i.op == .PSRLW else .Sar, .V0, sa)
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PABSH, .PABSW:
 		if rd == 0 {return true}
-		native.vec_load(a, .V1, GPR * u32(rt))
+		native.vec_load(a, .V1, gpr_off(rt))
 		native.vec_op(a, .Abs16 if i.op == .PABSH else .Abs32, .V0, .V1)
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PEXEH, .PREVH, .PEXCH, .PEXEW, .PROT3W, .PEXCW:
 		if rd == 0 {return true}
 		// rd's lanes = rt's in the order the interpreter lists them
-		native.vec_load(a, .V0, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rt))
 		#partial switch i.op {
 		case .PEXEH: native.vec_shuf16(a, .V1, .V0, {2, 1, 0, 3})
 		case .PREVH: native.vec_shuf16(a, .V1, .V0, {3, 2, 1, 0})
@@ -884,14 +1054,14 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		case .PROT3W: native.vec_shuf32(a, .V1, .V0, {1, 2, 0, 3})
 		case .PEXCW: native.vec_shuf32(a, .V1, .V0, {0, 2, 1, 3})
 		}
-		native.vec_store(a, GPR * u32(rd), .V1)
+		native.vec_store(a, gpr_off(rd), .V1)
 	case .PINTH, .PINTEH:
 		if rd == 0 {return true}
 		// PINTH: rt's halfwords 0-3 interleaved with rs's 4-7, moved down
 		// by a doubleword zip. PINTEH: rt's even halfwords in the low half
 		// of each word, rs's in the high.
-		native.vec_load(a, .V0, GPR * u32(rt))
-		native.vec_load(a, .V1, GPR * u32(rs))
+		native.vec_load(a, .V0, gpr_off(rt))
+		native.vec_load(a, .V1, gpr_off(rs))
 		if i.op == .PINTH {
 			native.vec_op(a, .Zip_Hi64, .V1, .V1)
 			native.vec_op(a, .Zip_Lo16, .V0, .V1)
@@ -901,19 +1071,19 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 			native.vec_shift32(a, .Shl, .V1, 16)
 			native.vec_op(a, .Or, .V0, .V1)
 		}
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PSLLVW, .PSRLVW, .PSRAVW:
 		if rd == 0 {return true}
 		// The low word of each doubleword of rt shifted by that of rs (the
 		// host masks the count to 5 bits as the guest does), sign-extended.
 		for k in u32(0) ..< 2 {
 			off := 8 * k
-			if rt == 0 {native.mov_imm(a, .A, 0)} else {native.state_load(a, .A, GPR * u32(rt) + off)}
-			if rs == 0 {native.mov_imm(a, .B, 0)} else {native.state_load(a, .B, GPR * u32(rs) + off)}
+			if rt == 0 {native.mov_imm(a, .A, 0)} else {native.state_load(a, .A, gpr_off(rt) + off)}
+			if rs == 0 {native.mov_imm(a, .B, 0)} else {native.state_load(a, .B, gpr_off(rs) + off)}
 			native.alu(a, .Shl if i.op == .PSLLVW else .Shr if i.op == .PSRLVW else .Sar, .A, .B)
-			native.state_store(a, GPR * u32(rd) + off, .A)
+			native.state_store(a, gpr_off(rd) + off, .A)
 			native.alu_imm(a, .Sar, .A, 31)
-			native.state_store(a, GPR * u32(rd) + off + 4, .A)
+			native.state_store(a, gpr_off(rd) + off + 4, .A)
 		}
 	case .PEXT5, .PPAC5:
 		if rd == 0 {return true}
@@ -922,7 +1092,7 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		Field :: struct {from, n, to: u32}
 		EXT :: [4]Field{{0, 5, 3}, {5, 5, 11}, {10, 5, 19}, {15, 1, 31}}
 		PAC :: [4]Field{{3, 5, 0}, {11, 5, 5}, {19, 5, 10}, {31, 1, 15}}
-		native.vec_load(a, .V0, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rt))
 		for f, k in (EXT if i.op == .PEXT5 else PAC) {
 			t: native.Vreg = .V1 if k == 0 else .V4
 			native.vec_copy(a, t, .V0)
@@ -931,31 +1101,31 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 			native.vec_shift32(a, .Shl, t, f.to)
 			if k != 0 {native.vec_op(a, .Or, .V1, .V4)}
 		}
-		native.vec_store(a, GPR * u32(rd), .V1)
+		native.vec_store(a, gpr_off(rd), .V1)
 	case .PADSBH:
 		if rd == 0 {return true}
 		// rs - rt in the low doubleword, rs + rt in the high
-		native.vec_load(a, .V0, GPR * u32(rs))
-		native.vec_load(a, .V1, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rs))
+		native.vec_load(a, .V1, gpr_off(rt))
 		native.vec_copy(a, .V4, .V0)
 		native.vec_op(a, .Sub16, .V0, .V1)
 		native.vec_op(a, .Add16, .V4, .V1)
 		native.vec_op(a, .Zip_Hi64, .V4, .V4)
 		native.vec_op(a, .Zip_Lo64, .V0, .V4)
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PHMADH:
 		// As the interpreter: the sums v in rd, and the product of the odd
 		// halfwords alone, a, with them in LO = {v0, a0, v2, a2} and
 		// HI = {v1, a1, v3, a3}, which are written when rd is 0 too. The
 		// odd halfwords moved down by a word shift give a.
-		native.vec_load(a, .V0, GPR * u32(rs))
-		native.vec_load(a, .V1, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rs))
+		native.vec_load(a, .V1, gpr_off(rt))
 		native.vec_copy(a, .V4, .V0)
 		native.vec_shift32(a, .Shr, .V4, 16)
 		native.vec_op(a, .Madd16, .V0, .V1)
 		native.vec_shift32(a, .Shr, .V1, 16)
 		native.vec_op(a, .Madd16, .V4, .V1)
-		if rd != 0 {native.vec_store(a, GPR * u32(rd), .V0)}
+		if rd != 0 {native.vec_store(a, gpr_off(rd), .V0)}
 		native.vec_copy(a, .V1, .V0)
 		native.vec_op(a, .Zip_Lo32, .V1, .V4) // v0, a0, v1, a1
 		native.vec_op(a, .Zip_Hi32, .V0, .V4) // v2, a2, v3, a3
@@ -967,14 +1137,14 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 	case .PMFHI, .PMFLO:
 		if rd == 0 {return true}
 		native.vec_load(a, .V0, HI if i.op == .PMFHI else LO)
-		native.vec_store(a, GPR * u32(rd), .V0)
+		native.vec_store(a, gpr_off(rd), .V0)
 	case .PMTHI, .PMTLO:
-		native.vec_load(a, .V0, GPR * u32(rs))
+		native.vec_load(a, .V0, gpr_off(rs))
 		native.vec_store(a, HI if i.op == .PMTHI else LO, .V0)
 	case .PMTHL:
 		// rs's words to LO's and HI's even words, alternately
 		for k in u32(0) ..< 4 {
-			native.state_load(a, .A, GPR * u32(rs) + 4 * k)
+			native.state_load(a, .A, gpr_off(rs) + 4 * k)
 			native.state_store(a, (HI if k & 1 != 0 else LO) + 8 * (k >> 1), .A)
 		}
 	case .PMFHL:
@@ -989,14 +1159,14 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		// LW and UW: LO's and HI's even (or odd) words, alternately
 		for k in u32(0) ..< 4 {
 			native.state_load(a, .A, (HI if k & 1 != 0 else LO) + 8 * (k >> 1) + 4 * sa)
-			native.state_store(a, GPR * u32(rd) + 4 * k, .A)
+			native.state_store(a, gpr_off(rd) + 4 * k, .A)
 		}
 	case .PDIVW, .PDIVUW:
 		// As cpu.div and cpu.divu on the low word of each doubleword, into
 		// that doubleword of LO and HI
 		for k in u32(0) ..< 2 {
 			for r in ([2]struct {dst: native.Reg, n: u8}{{.A, rs}, {.B, rt}}) {
-				if r.n == 0 {native.mov_imm(a, r.dst, 0)} else {native.state_load(a, r.dst, GPR * u32(r.n) + 8 * k)}
+				if r.n == 0 {native.mov_imm(a, r.dst, 0)} else {native.state_load(a, r.dst, gpr_off(r.n) + 8 * k)}
 			}
 			native.divide(a, i.op == .PDIVW, LO + 8 * k, HI + 8 * k)
 			sx_lohi(a, 8 * k)
@@ -1038,12 +1208,12 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 		native.alu_imm(a, .And, .C, 7)
 		native.br_zero(a, .C, bits, nonzero = true)
 		native.alu_imm(a, .Shr, .A, 3)
-		native.vec_funnel8(a, GPR * u32(rd), GPR * u32(rt), GPR * u32(rs), "ps2.funnel")
+		native.vec_funnel8(a, gpr_off(rd), gpr_off(rt), gpr_off(rs), "ps2.funnel")
 		native.jmp(a, done)
 		native.bind(a, bits)
-		native.vec_load(a, .V0, GPR * u32(rt))
+		native.vec_load(a, .V0, gpr_off(rt))
 		native.vec_store(a, 0, .V0, "ps2.funnel")
-		native.vec_load(a, .V0, GPR * u32(rs))
+		native.vec_load(a, .V0, gpr_off(rs))
 		native.vec_store(a, 16, .V0, "ps2.funnel")
 		native.mov(a, .LD, .A)
 		native.alu_imm(a, .And, .LD, 31)
@@ -1065,11 +1235,11 @@ inline_op :: proc(a: ^native.Asm, i: Insn) -> bool {
 			native.alu_imm(a, .Shl, .B, 1)
 			native.alu(a, .Shl, .B, .C)
 			native.alu(a, .Or, .A, .B)
-			native.state_store(a, GPR * u32(rd) + 4 * k, .A)
+			native.state_store(a, gpr_off(rd) + 4 * k, .A)
 		}
 		native.jmp(a, done)
 		native.bind(a, zero)
-		for k in u32(0) ..< 4 {native.state_store_imm(a, GPR * u32(rd) + 4 * k, 0)}
+		for k in u32(0) ..< 4 {native.state_store_imm(a, gpr_off(rd) + 4 * k, 0)}
 		native.bind(a, done)
 	case .MFC0:
 		if rt == 0 {return true}
@@ -1210,10 +1380,24 @@ fpu_root :: proc(a: ^native.Asm) {
 
 // Go to l when the f32 bits in r have exponent 0 or 255 and are not +-0, as
 // cpu.fspecial; uses C.
+//
+// A wide Asm (x86-64 SysV) tests 2t, t the bits less the sign, in place of
+// t, with no mask: add C, C drops the sign and sets ZF when t is 0, as the
+// and's test did. With x = t - 0x00800000 (mod 2^32), 2t - 0x01000000 is
+// 2x (mod 2^32). For t >= 0x00800000, x is at most 0x7f7fffff, so 2x does
+// not wrap and x >= 0x7f000000 when 2x >= 0xfe000000. For t below it, x is
+// 0xff800000 or more and 2x (mod 2^32) 0xff000000 or more: both special.
 @(private = "file")
 br_fspecial :: proc(a: ^native.Asm, r: native.Reg, l: native.Label) {
 	ok := native.new_label(a)
 	native.mov(a, .C, r)
+	if a.wide {
+		native.br_double_zero(a, .C, ok)
+		native.alu_imm(a, .Sub, .C, 0x01000000)
+		native.br_cmp_imm(a, .Geu, .C, 0xfe000000, l)
+		native.bind(a, ok)
+		return
+	}
 	native.alu_imm(a, .And, .C, 0x7fffffff)
 	native.br_zero(a, .C, ok)
 	native.alu_imm(a, .Sub, .C, 0x00800000)
@@ -1225,7 +1409,8 @@ br_fspecial :: proc(a: ^native.Asm, r: native.Reg, l: native.Label) {
 // with a divisor of nonzero exponent: the host's result unless an operand
 // or the result is special, then cpu.fpu_slow's, which a Mul has inline
 // (fpu_mul_special) and an Add or Sub too when an operand or the result
-// has exponent 255 (fpu_wide). Uses B, C and LD.
+// has exponent 255 (fpu_wide). Uses B, C and LD. On x86-64 SysV that
+// special path is one routine per op that every site calls (call_shared).
 @(private = "file")
 fpu_calc :: proc(a: ^native.Asm, v: native.Vop, op: Fpu_Op) {
 	slow, done := native.new_label(a), native.new_label(a)
@@ -1237,10 +1422,39 @@ fpu_calc :: proc(a: ^native.Asm, v: native.Vop, op: Fpu_Op) {
 	native.mov(a, .A, .LD)
 	native.jmp(a, done)
 	native.bind(a, slow)
+	if a.arch == .X64_SysV {
+		body: proc(a: ^native.Asm, done: native.Label)
+		switch op {
+		case .Add: body = fpu_rare_add
+		case .Sub: body = fpu_rare_sub
+		case .Mul: body = fpu_rare_mul
+		case .Div: body = fpu_rare_div
+		case .Sqrt: panic("r5900: fpu_calc of a root")
+		}
+		native.call_shared(a, body, host = op != .Mul)
+	} else {
+		fpu_rare(a, op, done)
+	}
+	native.bind(a, done)
+}
+
+@(private = "file")
+fpu_rare_add :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Add, done)}
+@(private = "file")
+fpu_rare_sub :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Sub, done)}
+@(private = "file")
+fpu_rare_mul :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Mul, done)}
+@(private = "file")
+fpu_rare_div :: proc(a: ^native.Asm, done: native.Label) {fpu_rare(a, .Div, done)}
+
+// fpu_calc's path for a special operand or result, from A, B and the
+// host's result in LD: A = cpu.fpu_slow's result, then on to done, or
+// falling through to it.
+@(private = "file")
+fpu_rare :: proc(a: ^native.Asm, op: Fpu_Op, done: native.Label) {
 	switch op {
 	case .Mul:
 		fpu_mul_special(a, done)
-		native.bind(a, done)
 		return
 	case .Add, .Sub:
 		wide, call := native.new_label(a), native.new_label(a)
@@ -1258,7 +1472,6 @@ fpu_calc :: proc(a: ^native.Asm, v: native.Vop, op: Fpu_Op) {
 	}
 	native.mov_imm(a, .C, u32(op))
 	native.call(a, "cpu.fpu_slow", .A, .B, .C)
-	native.bind(a, done)
 }
 
 // A = cpu.fpu_wide of A and B, B negated first for a Sub: the host sum of
@@ -1444,36 +1657,37 @@ branch_cond :: proc(a: ^native.Asm, i: Insn) {
 		native.mov_imm(a, .T, 1)
 		return
 	}
-	// T = 1 when rs as a signed doubleword is <= 0
-	le_zero :: proc(a: ^native.Asm, rs: u8) {
-		get(a, .B, rs)
-		get(a, .C, rs, high = true)
-		native.alu(a, .Or, .B, .C)
-		native.set_cond_imm(a, .Eq, .B, 0)
-		get(a, .T, rs, high = true)
-		native.set_cond_imm(a, .Lt, .T, 0)
-		native.alu(a, .Or, .T, .B)
+	// T = rs c rt as signed doublewords, rt 0 for $zero; rs is not $zero
+	// unless rt is, when the answer is c's of 0 with 0.
+	cmp64 :: proc(a: ^native.Asm, c: native.Cond, rs, rt: u8) {
+		if rs == 0 && rt == 0 {
+			native.mov_imm(a, .T, 1 if c == .Eq || c == .Le else 0)
+			return
+		}
+		native.state64_cond(a, c, .T, gpr_off(rs), gpr_off(rt), zero = rt == 0)
 	}
 	rs, rt := i.rs, i.rt
 	#partial switch i.op {
 	case .BEQ, .BEQL, .BNE, .BNEL:
-		get(a, .T, rs)
-		get(a, .B, rt)
-		native.alu(a, .Xor, .T, .B)
-		get(a, .B, rs, high = true)
-		get(a, .C, rt, high = true)
-		native.alu(a, .Xor, .B, .C)
-		native.alu(a, .Or, .T, .B)
-		native.set_cond_imm(a, .Eq if i.op == .BEQ || i.op == .BEQL else .Ne, .T, 0)
+		if rs == 0 {rs, rt = rt, rs} // equality is symmetric
+		cmp64(a, .Eq if i.op == .BEQ || i.op == .BEQL else .Ne, rs, rt)
 	case .BLEZ, .BLEZL:
-		le_zero(a, rs)
+		cmp64(a, .Le, rs, 0)
 	case .BGTZ, .BGTZL:
-		le_zero(a, rs)
-		native.alu_imm(a, .Xor, .T, 1)
+		cmp64(a, .Gt, rs, 0)
 	case .BLTZ, .BLTZL, .BLTZAL, .BLTZALL:
+		// Wide: the sign of the doubleword, compared in place.
+		if a.wide && rs != 0 {
+			cmp64(a, .Lt, rs, 0)
+			return
+		}
 		get(a, .T, rs, high = true)
 		native.set_cond_imm(a, .Lt, .T, 0)
 	case .BGEZ, .BGEZL, .BGEZAL, .BGEZALL:
+		if a.wide && rs != 0 {
+			cmp64(a, .Ge, rs, 0)
+			return
+		}
 		get(a, .T, rs, high = true)
 		native.set_cond_imm(a, .Ge, .T, 0)
 	case .BC1F, .BC1FL, .BC1T, .BC1TL:
@@ -1537,7 +1751,7 @@ WASM_CALL_MAX :: 64
 WASM_CALL := native.Wasm_Call {
 	state       = "cpu.state",
 	cycles      = CYCLES,
-	sp          = GPR * 29,
+	sp          = R0 + GPR * u32(isa.GPR_SLOT[29]),
 	next_event  = "cpu.next_event",
 	events      = "kernel.events_in_place",
 	mod_on      = "cpu.mod_on",
@@ -1565,7 +1779,7 @@ WASM_CALL := native.Wasm_Call {
 @(private = "file")
 events_exit :: proc(a: ^native.Asm, t: native.Reg) {
 	skip := native.new_label(a)
-	native.br_state64_below(a, CYCLES, "cpu.next_event", skip)
+	native.br_state64_below_field(a, CYCLES, NEXT_EVENT, skip)
 	native.call(a, "kernel.events_in_place", .B)
 	native.br_zero(a, .A, skip, nonzero = true)
 	exit(a, .Events, t)
@@ -1613,7 +1827,7 @@ go :: proc(a: ^native.Asm, f: ^Func, labels: map[u32]native.Label, pc, t: u32, l
 }
 
 // The tail call of cpu.jump_unknown with the function's entry in A and the
-// address in B, then the return. A learned function tests cpu.unwinding
+// address in B, then the return. A learned function tests cpu.state.unwinding
 // after it as after a call: the code it ran may unwind to the function's
 // own call (ps2 learned_left), which the plain return would not end.
 @(private = "file")
@@ -1624,6 +1838,99 @@ jump_out :: proc(a: ^native.Asm, learned: bool) {
 		native.call(a, "cpu.jump_unknown", .A, .B)
 	}
 	native.ret(a)
+}
+
+// The guest registers a wide Asm's function keeps in host ones
+// (native.set_cached): the CACHE_MAX the steps name most, but $zero and
+// any a 128-bit access reaches (LQ, SQ, QMFC2, QMTC2, MMI), which would go
+// through the state around each access, and any named no more often than
+// the function has sync points (cache_syncs), each of which stores or
+// loads every cached one. Counts, not costs: an operand in a loop counts
+// once.
+@(private = "file")
+Cache_Choice :: struct {
+	offs: [native.CACHE_MAX]u32,
+	n:    int,
+}
+
+@(private = "file")
+cache_choice :: proc(steps: []Step) -> (c: Cache_Choice) {
+	count: [32]int
+	vec: [32]bool
+	syncs := 1 // the entry's loads
+	for s in steps {
+		i := s.i
+		syncs += cache_syncs(s)
+		#partial switch s.kind {
+		case .Op:
+			major := i.w >> 26
+			if i.op == .LQ || i.op == .SQ || i.op == .QMFC2 || i.op == .QMTC2 {
+				vec[i.rt] = true
+				continue
+			}
+			if major == 0x1c { // MMI
+				vec[i.rs], vec[i.rt], vec[i.rd] = true, true, true
+				continue
+			}
+			count[i.rs] += 1
+			count[i.rt] += 1
+			if major == 0 {count[i.rd] += 1} // SPECIAL: rd is a register
+		case .Branch:
+			count[i.rs] += 1
+			count[i.rt] += 1
+		case .Link, .Jump_Reg:
+			if s.n < 32 {count[s.n] += 1}
+		}
+	}
+	// $zero is never picked; left counted, its count (every nop names it
+	// three times) would be the bar the others must pass.
+	count[0] = 0
+	regs: [native.CACHE_MAX]u32
+	for _ in 0 ..< native.CACHE_MAX {
+		best := 0
+		for r in 1 ..< 32 {
+			if !vec[r] && count[r] > count[best] {best = r}
+		}
+		if best == 0 || count[best] <= syncs {break}
+		regs[c.n] = u32(best)
+		count[best] = 0
+		c.n += 1
+	}
+	// set_cached wants the offsets sorted; GPR_SLOT does not keep register
+	// order, so sort the offsets, not the registers.
+	for r, k in regs[:c.n] {c.offs[k] = gpr_off(r)}
+	slice.sort(c.offs[:c.n])
+	return
+}
+
+// The sync points of step s, as native_func emits it on a wide Asm: the
+// calls (of guest functions and the host's), the exits and the due-events
+// checks, around each of which the cached registers go to the state and
+// back (native.cache_sync). The host calls are the ones op and inline_op
+// make for the operation itself; ps2.exec_op's fallback is not counted.
+@(private = "file")
+cache_syncs :: proc(s: Step) -> int {
+	#partial switch s.kind {
+	case .Call, .Call_Reg, .Return, .Goto_Reg, .Leave:
+		return 1
+	case .Goto:
+		return 1 if s.check else 0
+	case .Op:
+		i := s.i
+		#partial switch i.op {
+		case .SYSCALL, .BREAK, .EI, .VU0, .TGE, .TGEU, .TLT, .TLTU, .TEQ, .TNE, .TRAPI:
+			return 1
+		case .ADD_S, .SUB_S, .DIV_S, .ADDA_S, .SUBA_S, .RSQRT_S:
+			return 1 // fpu_calc's cpu.fpu_slow
+		case .MADD_S, .MSUB_S, .MADDA_S, .MSUBA_S:
+			return 1
+		case .CFC2:
+			return 1 if i.rd == 16 || i.rd == 29 else 0
+		case .CTC2:
+			return 1 if i.rd == 31 || i.rd != 0 && i.rd <= 16 else 0
+		}
+	}
+	return 0
 }
 
 // Machine code for f into a: its entry, then one for each of entries (the
@@ -1641,7 +1948,7 @@ jump_out :: proc(a: ^native.Asm, learned: bool) {
 // jumps as the interpreter's does: static native code's never needs to.
 // Where the delay slot may write $ra, the address is $ra as it was before
 // the slot (ps2.learned_jr_to), as the interpreter reads it.
-// And a learned function that leaves with cpu.unwinding set, after a call
+// And a learned function that leaves with cpu.state.unwinding set, after a call
 // or a jump out of its words, calls ps2.learned_left before it returns: an
 // unwind to its own call ends there. That call is past the epilogue, so a
 // call that returns runs what it ran without it.
@@ -1656,8 +1963,11 @@ jump_out :: proc(a: ^native.Asm, learned: bool) {
 // lower f for it: f is interpreted.
 native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow: ^map[string]int, funcs: map[u32]native.Label = nil, mods := false, learned := false) -> []native.Blob_Func {
 	wasm := a.arch == .Wasm32
-	steps := lower(f, cycles, quiet = true, exact = wasm, each = true, learned = learned) // emit_func warned
+	steps := lower(f, cycles, quiet = true, exact = wasm, each = true, learned = learned, access_seen = true) // emit_func warned
 	if steps == nil {return nil}
+	// An access's runtime call sees the cycles still pending (Step.seen).
+	a.charge_at = CYCLES
+	defer a.charge = 0
 	labels := make(map[u32]native.Label, context.temp_allocator)
 	pcs := make([dynamic]u32, context.temp_allocator)
 	for s in steps {
@@ -1668,6 +1978,11 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 	}
 	slice.sort(pcs[:])
 	fs := make([dynamic]native.Blob_Func, 0, 1 + len(entries), context.temp_allocator)
+	if a.wide {
+		set := cache_choice(steps)
+		native.set_cached(a, set.offs[:set.n])
+	}
+	defer if a.wide {native.set_cached(a, nil)}
 	at := u32(native.func_begin(a, "cpu.state"))
 	append(&fs, native.Blob_Func{f.entry, at})
 	lookup := native.Label(-1)
@@ -1701,7 +2016,7 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 			native.jmp(a, lookup)
 		}
 	} else {
-		if l, ok := funcs[f.entry]; ok {native.bind_at(a, l, int(at))}
+		if l, ok := funcs[f.entry]; ok {native.bind_at(a, l, native.func_near(a))}
 		trace(a, f.entry)
 		events(a)
 		go(a, f, labels, f.entry, f.entry, learned)
@@ -1727,7 +2042,11 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 		case .Op:
 			if wasm && s.i.op == .SYSCALL {
 				sys_exit(a, s.i.pc)
-			} else if op(a, s.i) {count_slow(slow, s.i)}
+			} else {
+				a.charge = s.seen
+				if op(a, s.i) {count_slow(slow, s.i)}
+				a.charge = 0
+			}
 		case .Cycles:
 			native.state_add64(a, CYCLES, s.n)
 		case .Return:
@@ -1787,8 +2106,12 @@ native_func :: proc(a: ^native.Asm, f: ^Func, entries: []u32, cycles: int, slow:
 			branch_cond(a, s.i)
 			append(&ifs, -1)
 		case .Link:
-			native.state_store_imm(a, GPR * s.n, s.target)
-			native.state_store_imm(a, GPR * s.n + 4, 0)
+			if a.wide && s.target < 1 << 31 {
+				put_imm(a, u8(s.n), i32(s.target))
+			} else {
+				native.state_store_imm(a, gpr_off(s.n), s.target)
+				native.state_store_imm(a, gpr_off(s.n) + 4, 0)
+			}
 		case .If_Taken:
 			skip := native.new_label(a)
 			native.br_zero(a, .T, skip)

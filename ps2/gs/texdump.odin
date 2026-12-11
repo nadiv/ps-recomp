@@ -318,6 +318,7 @@ tdump_upload :: proc(psm, bp, bw, x0, y0, w, start: u32, px: []u32) {
 // hw_flush_upload marked span with seq for an upload.
 @(private)
 tdump_flushed :: proc(span: [2]u32) {
+	hw.pw_live = false
 	for i in 0 ..< span[1] {tdump.up_seq[(span[0] + i) % PAGES] = hw.seq}
 }
 

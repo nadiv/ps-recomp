@@ -57,9 +57,8 @@ FSAND :: 0x16
 FSOR :: 0x17
 fs_op :: proc "contextless" (op, t, imm12: u32) -> u32 {return op << 25 | (imm12 >> 11) << 21 | t << 16 | imm12 & 0x7ff}
 
-// The status reads (FSEQ, FSAND, FSOR) in words, outside I-bit pairs. Each
-// is a pair the compiled code leaves to the interpreter, and on VU1 a
-// program with one computes status (recomp/vu reads_status).
+// The status reads (FSEQ, FSAND, FSOR) in words, outside I-bit pairs. On
+// VU1 a program with one computes status (recomp/vu reads_status).
 status_reads :: proc(words: []u32) -> (n: int) {
 	for k := 0; k + 1 < len(words); k += 2 {
 		op := words[k] >> 25
@@ -69,19 +68,18 @@ status_reads :: proc(words: []u32) -> (n: int) {
 }
 
 // The status bits compiled code of unit for words keeps (recomp/vu
-// status_kept): every bit on VU0; on VU1 those for its reads.
+// status_kept): those for its reads.
 status_kept :: proc(words: []u32, unit: vu.Unit) -> u32 {
-	if unit == .VU0 {return vu.STATUS_ALL}
 	return vu.status_kept(vu.words_reads_status(words))
 }
 
 // The pairs in words the compiled code leaves to the interpreter (vu_pair),
-// outside I-bit pairs: the status reads, FSSET, and FCSET beside a CLIP.
+// outside I-bit pairs: FSSET, and FCSET beside a CLIP.
 slow_pairs :: proc(words: []u32) -> (n: int) {
 	for k := 0; k + 1 < len(words); k += 2 {
 		op := words[k] >> 25
 		if words[k + 1] & (1 << 31) != 0 {continue}
-		if op == FSEQ || op == FSSET || op == FSAND || op == FSOR || op == FCSET && words[k + 1] & 0x7ff == 0x1ff {n += 1}
+		if op == FSSET || op == FCSET && words[k + 1] & 0x7ff == 0x1ff {n += 1}
 	}
 	return
 }
@@ -524,6 +522,28 @@ FSSET_PAIR := []u32 {
 }
 FSSET_PAIR_PCS := []u32{0, 0x20}
 
+// Status reads of each kind (all bits, sticky bits, Z and S alone, FSEQ
+// and FSOR over all) at 0-4 pairs after the upper ops that set status,
+// and an FSSET of sticky bits with FSANDs at 1-4 pairs after (STEP 48:
+// 0xc78, 0xc48): compiled code reads old_status[2] as the interpreter
+// does, sticky bits included.
+FS_DEPTH := []u32 {
+	NOP_L, upper(SUB, 3, 1, 1),
+	fs_op(FSAND, 1, 0xfff), upper(ADD, 4, 1, 2),
+	fs_op(FSEQ, 2, 0x041), NOP_U,
+	fs_op(FSOR, 3, 0x0f0), upper(SUB, 5, 2, 2), // 0x18
+	fs_op(FSAND, 4, 0x002), NOP_U,
+	fs_op(FSSET, 0, 0x400), upper(MUL, 6, 1, 2), // 0x28
+	fs_op(FSAND, 5, 0xc78), NOP_U,
+	fs_op(FSAND, 6, 0xc48), NOP_U,
+	fs_op(FSOR, 7, 0x03f), NOP_U, // 0x40
+	fs_op(FSAND, 8, 0xc78), NOP_U,
+	fs_op(FSEQ, 9, 0x041), NOP_U,
+	fs_op(FSAND, 10, 0xfff), NOP_U | E_BIT,
+	NOP_L, NOP_U,
+}
+FS_DEPTH_PCS := []u32{0, 0x18, 0x28, 0x40}
+
 // FCSET twice with the same value, the second beside a CLIP: FCSET wins, so
 // the FCGET four pairs after the CLIP sees 0x15 (vu_pair).
 FCSET :: 0x11
@@ -612,6 +632,77 @@ DELAY := []u32 {
 // Entries at each part, and inside the first two windows.
 DELAY_PCS := []u32{0, 0x38, 0x48, 0x58, 0x60, 0x88, 0xb0, 0xd0, 0xf8}
 
+// The branch VI delay worked out at compile time (recomp/vu
+// fix_branches), entered at 0 only: the four pairs before each of the
+// first four branches run in a line, the last's hold a jump target. Each
+// branch picks a path the wrong value would not; vi3 counts delay slots.
+//   0x40: IADDIU vi1 += 1, then IBNE vi1, vi2 (6): taken on the old 5;
+//         vi4 = 1 if not.
+//   0x80: two IADDIU vi5 += 1 from 7, then IBEQ vi5, vi6 (9): not taken
+//         on the 7 before both; vi7 = 1.
+//   0xb8: FSAND vi9 (0) after IADDIU vi9 += 1 from 3, then IBNE vi9,
+//         vi0: the FSAND ends the look back, so not taken on its 0 (the 3
+//         before the add would take it); vi8 = 1.
+//   0x100: IADDIU vi10 += 1 right after a delay slot and again before
+//         IBEQ vi10, vi11 (1): taken on the 1 before the first; vi7 += 2
+//         if not.
+//   0x140: IADDIU vi12 = 4 and += 1, then IBEQ vi12, vi13 (5), with a
+//         jump target (0x130) between them: first not taken on the 2
+//         from before; the IBEQ at 0x158 back to 0x130 (once: vi14 counts
+//         the laps) runs the add again, and the branch, looking back to
+//         the jump, is taken on 5. vi7 += 4 on each lap not taken there,
+//         vi15 = 1 at the end.
+FIX := []u32 {
+	lower_op(IADDIU, 0, 1, 0, 5), NOP_U,
+	lower_op(IADDIU, 0, 2, 0, 6), NOP_U,
+	lower_op(IADDIU, 0, 12, 0, 2), NOP_U,
+	lower_op(IADDIU, 0, 13, 0, 5), NOP_U,
+	lower_op(IADDIU, 0, 14, 0, 0), NOP_U, // 0x20
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 9, 0, 3), NOP_U, // 0x30
+	lower_op(IADDIU, 0, 1, 1, 1), NOP_U,
+	lower_op(IBNE, 0, 1, 2, 2), NOP_U, // 0x40
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 4, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 5, 0, 7), NOP_U, // 0x58
+	lower_op(IADDIU, 0, 6, 0, 9), NOP_U,
+	lower_op(IADDIU, 0, 11, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 5, 5, 1), NOP_U,
+	lower_op(IADDIU, 0, 5, 5, 1), NOP_U,
+	lower_op(IBEQ, 0, 5, 6, 2), NOP_U, // 0x80
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 7, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 10, 0, 1), NOP_U, // 0x98
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 9, 9, 1), NOP_U,
+	fs_op(FSAND, 9, 0), NOP_U,
+	lower_op(IBNE, 0, 9, 0, 2), NOP_U, // 0xb8
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 8, 0, 1), NOP_U,
+	lower_op(IBEQ, 0, 0, 0, 1), NOP_U, // 0xd0, to the pair after its slot
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 10, 10, 1), NOP_U, // 0xe0
+	NOP_L, NOP_U,
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 10, 10, 1), NOP_U,
+	lower_op(IBEQ, 0, 10, 11, 2), NOP_U, // 0x100
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 7, 7, 2), NOP_U,
+	NOP_L, NOP_U, // 0x118
+	lower_op(IADDIU, 0, 12, 0, 4), NOP_U,
+	NOP_L, NOP_U,
+	NOP_L, NOP_U, // 0x130
+	lower_op(IADDIU, 0, 12, 12, 1), NOP_U,
+	lower_op(IBEQ, 0, 12, 13, 4), NOP_U, // 0x140
+	lower_op(IADDIU, 0, 14, 14, 1), NOP_U,
+	lower_op(IADDIU, 0, 7, 7, 4), NOP_U,
+	lower_op(IBEQ, 0, 14, 11, 0x7fa), NOP_U, // 0x158, to 0x130
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 15, 0, 1), NOP_U, // 0x168
+	NOP_L, NOP_U | E_BIT,
+	NOP_L, NOP_U,
+}
+
 // Round toward zero (recomp/vu round_zero_span): 27 add and mul ops to
 // one each of DIV, ITOF and ESADD, so the span runs its add and mul in
 // RZ and those three in round to nearest. MADD, MSUB and OPMSUB take the
@@ -651,18 +742,125 @@ RZ_MIX := []u32 {
 	NOP_L, NOP_U,
 }
 
+// round_zero_span's ratio, either side of 5 to 1: RZ_EDGE has 12 add and
+// mul ops to two near ops (two ESADDs; ITOF is not one), 6 to 1, and runs
+// in round toward zero; RZ_UNDER has 8 to the same two, 4 to 1, and stays
+// at round to nearest (tests/vu_native round_zero_spans).
+RZ_EDGE := []u32 {
+	lower_sp(ESADD, XYZ, 0, 4), upper(ADD, 16, 3, 1),
+	NOP_L, upper(MUL, 17, 16, 2),
+	NOP_L, upper(MADD, 18, 17, 3),
+	NOP_L, upper(SUB, 19, 18, 1),
+	NOP_L, upper(MUL, 20, 19, 17),
+	NOP_L, upper(ADDx, 21, 20, 18),
+	lower_sp(ESADD, XYZ, 0, 5), upper_sp(ITOF0, 15, 10, 11),
+	NOP_L, upper(MSUB, 22, 21, 10),
+	NOP_L, upper(ADD, 23, 22, 4),
+	NOP_L, upper(MUL, 24, 23, 22),
+	NOP_L, upper(MADD, 25, 24, 21),
+	NOP_L, upper(SUB, 26, 25, 23),
+	NOP_L, upper(MUL, 27, 26, 25) | E_BIT,
+	NOP_L, NOP_U,
+}
+RZ_UNDER := []u32 {
+	lower_sp(ESADD, XYZ, 0, 4), upper(ADD, 16, 3, 1),
+	NOP_L, upper(MUL, 17, 16, 2),
+	NOP_L, upper(MADD, 18, 17, 3),
+	NOP_L, upper(SUB, 19, 18, 1),
+	lower_sp(ESADD, XYZ, 0, 5), upper_sp(ITOF0, 15, 10, 11),
+	NOP_L, upper(MSUB, 22, 19, 10),
+	NOP_L, upper(ADD, 23, 22, 4),
+	NOP_L, upper(MUL, 24, 23, 22),
+	NOP_L, upper(MADD, 25, 24, 17) | E_BIT,
+	NOP_L, NOP_U,
+}
+
+// Q and P read at every distance from their issue, and after a stall at
+// every distance (the FDIV unit's and EFU's latency, card 111). Each ends
+// with an E bit:
+// - DIV vf0.w / vf1.x (Q_DIV), SQRT and RSQRT, then MULq into vf<3 + d> at
+//   each distance d up to the latency + 2, and an FSAND of status into a VI
+//   beside each, so I and D are read at each distance; RSQRT's reads need
+//   two programs, the second's FSANDs at the later distances.
+// - The same DIV and RSQRT with a WAITQ at distance s (1 to the latency +
+//   1) beside a MULq, then a MULq and FSANDs into vi3-vi7 at s + 1 to s + 5,
+//   so the flags read after the stall age through it.
+// - ESQRT and ESIN, then MFP into vf<3 + d> at each distance d up to the
+//   latency + 2; ESIN's need two programs.
+// - ESQRT with a WAITP at distance s (1 to 13) and an MFP after it, and
+//   with an ERCPR at s, which lands the ESQRT's P, MFPs before and after it.
+qp_programs :: proc() -> (progs: [dynamic][]u32) {
+	end :: proc(w: ^[dynamic]u32) {append(w, NOP_L, NOP_U | E_BIT, NOP_L, NOP_U)}
+	fsand :: proc "contextless" (t: u32) -> u32 {return fs_op(FSAND, t, 0xfff)}
+	qs := [3]struct {
+		op, lat: u32,
+	}{{Q_DIV, 7}, {Q_SQRT, 7}, {Q_RSQRT, 13}}
+	for q in qs {
+		// FSANDs into vi3-vi15, thirteen distances a program.
+		for first := u32(1); first <= q.lat + 2; first += 13 {
+			w := make([dynamic]u32)
+			append(&w, q.op, mulq(3))
+			for d in 1 ..= q.lat + 2 {
+				in_window := d >= first && d < first + 13
+				append(&w, fsand(3 + d - first) if in_window else NOP_L, mulq(3 + d))
+			}
+			end(&w)
+			append(&progs, w[:])
+		}
+		if q.op == Q_SQRT {continue}
+		for s in 1 ..= q.lat + 1 {
+			w := make([dynamic]u32)
+			append(&w, q.op, NOP_U)
+			for _ in 1 ..< s {append(&w, NOP_L, NOP_U)}
+			append(&w, lower_sp(WAITQ, 0, 0, 0), mulq(3), fsand(3), mulq(4))
+			for t in u32(4) ..= 7 {append(&w, fsand(t), NOP_U)}
+			end(&w)
+			append(&progs, w[:])
+		}
+	}
+	ps := [2]struct {
+		op, dest, lat: u32,
+	}{{ESQRT, 0b0000, 12}, {ESIN, 0b0011, 29}}
+	for p in ps {
+		// MFP into vf3-vf30, twenty-eight distances a program.
+		for first := u32(1); first <= p.lat + 2; first += 28 {
+			w := make([dynamic]u32)
+			append(&w, lower_sp(p.op, p.dest, 0, 1), NOP_U)
+			for d in 1 ..= p.lat + 2 {
+				in_window := d >= first && d < first + 28
+				append(&w, lower_sp(MFP, 0b1111, 3 + d - first, 0) if in_window else NOP_L, NOP_U)
+			}
+			end(&w)
+			append(&progs, w[:])
+		}
+	}
+	for s in u32(1) ..= 13 {
+		for second in ([2]u32{lower_sp(WAITP, 0, 0, 0), lower_sp(ERCPR, 0b0010, 0, 1)}) {
+			w := make([dynamic]u32)
+			append(&w, lower_sp(ESQRT, 0, 0, 1), NOP_U)
+			for _ in 1 ..< s {append(&w, NOP_L, NOP_U)}
+			append(&w, lower_sp(MFP, 0b1111, 3, 0), NOP_U, second, NOP_U, lower_sp(MFP, 0b1111, 4, 0), NOP_U)
+			end(&w)
+			append(&progs, w[:])
+		}
+	}
+	return
+}
+
 // Every program, on each unit it runs on.
 programs :: proc() -> (progs: [dynamic]Prog) {
+	for w in qp_programs() {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS_DIV {append(&progs, Prog{w, .VU0, nil, AT_0, nil}, Prog{status_first(w), .VU1, nil, AT_0, nil})}
 	for w in DIV_DUE {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	append(&progs, Prog{RZ_MIX, .VU1, nil, AT_0, nil}, Prog{RZ_MIX, .VU0, nil, AT_0, nil})
+	for w in ([2][]u32{RZ_EDGE, RZ_UNDER}) {append(&progs, Prog{w, .VU1, nil, AT_0, nil}, Prog{w, .VU0, nil, AT_0, nil})}
 	for w in PROGRAMS_VU0 {append(&progs, Prog{w, .VU0, nil, AT_0, nil})}
 	// The late-flag and Q programs, every pair labelled and as captured images
 	// entered at each pc.
 	late := [?]struct {
 		words, pcs: []u32,
-	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}}
+	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FS_DEPTH, FS_DEPTH_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}}
 	for l in late {
 		for u in vu.Unit {append(&progs, Prog{l.words, u, nil, l.pcs, nil}, Prog{l.words, u, l.pcs, l.pcs, nil})}
 	}
@@ -711,7 +909,7 @@ stale_status :: proc(words: []u32, pc: u32) -> (ok: bool) {
 	for &m in micro {m = 0}
 	copy(micro, words)
 	ps2_vu.vu1_micro_touch()
-	ps2_vu.vu1.q_wait, ps2_vu.vu1.p_wait = 0, 0 // compiled code starts with none pending
+	ps2_vu.vu1.pend = 0 // compiled code starts with none pending
 	ps2_vu.vu1.vih = {}
 	ps2_vu.vu1_start(pc)
 	check(&ok, ps2_vu.vu1_status_stale == ps2_vu.VU_STATUS_ALL, "compiled VU1 code with no status read leaves some status bit not stale")
@@ -750,7 +948,7 @@ stale_status_low :: proc(words: []u32, pc: u32) -> (ok: bool) {
 	for &m in micro {m = 0}
 	copy(micro, words)
 	ps2_vu.vu1_micro_touch()
-	ps2_vu.vu1.q_wait, ps2_vu.vu1.p_wait = 0, 0 // compiled code starts with none pending
+	ps2_vu.vu1.pend = 0 // compiled code starts with none pending
 	ps2_vu.vu1.vih = {}
 	ps2_vu.vu1_start(pc)
 	check(&ok, ps2_vu.vu1_status_stale == ps2_vu.VU_STATUS_ALL &~ ps2_vu.VU_STATUS_LOW, "compiled VU1 code that reads S alone leaves other than the bits past 0-3 stale")
@@ -762,6 +960,61 @@ stale_status_low :: proc(words: []u32, pc: u32) -> (ok: bool) {
 	ps2_vu.vu1_lower(fs_op(FSAND, 3, 0x0c0), STICKY_PC)
 	check(&ok, row(.Fs, STICKY_PC) == 1, "an interpreted FSAND of the sticky bits is no row")
 	ps2_vu.vu1_status_stale = 0
+	return ok
+}
+
+// The readers of VU0 status after compiled VU0 code (ps2/vu
+// vu0_status_stale): words, a VU0 program registered compiled with the
+// status bits kept, runs from pc through vu0_call_micro. With kept 0, an
+// EE CFC2 of status (vu0_ctrl_read 16) after it must be a Vu0_Status
+// compat row, which it is not before the run; a macro op that writes MAC
+// then ends bits 0-3 alone, so an interpreted FSAND of S is no row and one
+// of the sticky bits is; a CTC2 of status ends them all. With kept
+// VU_STATUS_ALL (a program that reads every bit), no bit is stale and the
+// CFC2 is no row. Rows counted before the call do not count. Says what
+// fails on stderr; false then. Leaves VU0 status no longer stale.
+stale_status_vu0 :: proc(words: []u32, pc: u32, kept: u32) -> (ok: bool) {
+	ok = true
+	check :: proc(ok: ^bool, cond: bool, what: string) {
+		if !cond {
+			fmt.eprintfln("FAIL stale_status_vu0: %s", what)
+			ok^ = false
+		}
+	}
+	row :: proc(reader: ps2_vu.Vu_Status_Reader, pc: u32) -> u64 {return core.compat.calls[{.Vu0_Status, u32(reader), pc}].n}
+	S_PC, STICKY_PC :: 0x48, 0x50
+	vadd := u32(0x4a000000) | 15 << 21 | 2 << 16 | 1 << 11 | 3 << 6 | 0x28 // VADD.xyzw vf3, vf1, vf2
+
+	c0, s0, t0 := row(.Cfc2, 0), row(.Fs, S_PC), row(.Fs, STICKY_PC)
+	ps2_vu.vu0_status_stale = 0
+	_ = ps2_vu.vu0_ctrl_read(16)
+	check(&ok, row(.Cfc2, 0) == c0, "a CFC2 of status before any compiled VU0 code is a row")
+
+	micro := ([^]u32)(&ps2_vu.vu0.micro[0])[:len(ps2_vu.vu0.micro) / 4]
+	for &m in micro {m = 0}
+	copy(micro, words)
+	ps2_vu.vu0_micro_touch()
+	ps2_vu.vu0.pend = 0 // compiled code starts with none pending
+	ps2_vu.vu0.vih = {}
+	ps2_vu.vu0_call_micro(pc)
+	want := ps2_vu.VU_STATUS_ALL &~ kept
+	check(&ok, ps2_vu.vu0_status_stale == want, fmt.tprintf("compiled VU0 code that keeps status bits %03x leaves %03x stale, want %03x", kept, ps2_vu.vu0_status_stale, want))
+	_ = ps2_vu.vu0_ctrl_read(16)
+	if kept == ps2_vu.VU_STATUS_ALL {
+		check(&ok, row(.Cfc2, 0) == c0, "a CFC2 of status after code that keeps it is a row")
+		return ok
+	}
+	check(&ok, row(.Cfc2, 0) == c0 + 1, "a CFC2 of status after code that does not keep it is no row")
+	ps2_vu.vu0_macro(vadd)
+	check(&ok, ps2_vu.vu0_status_stale == want &~ ps2_vu.VU_STATUS_LOW, "a macro VADD leaves other than the bits past 0-3 stale")
+	ps2_vu.vu0_lower(fs_op(FSAND, 3, 0x002), S_PC)
+	check(&ok, row(.Fs, S_PC) == s0, "an interpreted FSAND of S after a macro VADD is a row")
+	ps2_vu.vu0_lower(fs_op(FSAND, 3, 0x0c0), STICKY_PC)
+	check(&ok, row(.Fs, STICKY_PC) == t0 + 1, "an interpreted FSAND of the sticky bits is no row")
+	ps2_vu.vu0_ctrl_write(16, 0)
+	check(&ok, ps2_vu.vu0_status_stale == 0, "a CTC2 of status leaves a bit stale")
+	_ = ps2_vu.vu0_ctrl_read(16)
+	check(&ok, row(.Cfc2, 0) == c0 + 1, "a CFC2 of status after a CTC2 of it is a row")
 	return ok
 }
 

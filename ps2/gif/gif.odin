@@ -204,6 +204,14 @@ gif_p3_masked :: #force_inline proc() -> bool {
 @(private)
 gif_p3_image :: #force_inline proc() -> bool {return gif_paths[2].flg >= 2 && gif_paths[2].nloop != 0}
 
+// No other path waits to take the GIF: no PATH1 or PATH3 data queued and no
+// PATH3 packet cut short. A DIRECT split across VIF1 spans then feeds its
+// pieces one by one (vu.vif_direct_rest) with the result of feeding it
+// whole: between pieces the arbiter finds no one to hand the GIF to.
+gif_p2_alone :: proc() -> bool {
+	return len(gif_q1) == 0 && len(gif_q3) == gif_arb.q3_head && !gif_busy(&gif_paths[2])
+}
+
 // Whether path (0-2) may put data into the GIF now.
 @(private)
 gif_can :: proc(path: int, hl: bool) -> bool {
@@ -324,8 +332,29 @@ gif_run :: proc(path: int, data: []u8) -> int {
 		}
 		switch p.flg {
 		case 0: // PACKED
-			gif_packed(u8(p.regs >> (4 * p.reg)) & 0xf, lo, hi)
-			gif_next_reg(p)
+			// The tag's data qwords run here with its state in locals, the
+			// register nibbles decoded once. gs_write reaches only the gs
+			// package and INTC's flags, never gif_paths or gif_arb, so the
+			// locals stay right across it; the loop ends at the tag's end or
+			// the data's, and writes nloop and reg back for the next call.
+			nloop, reg, nreg := p.nloop, p.reg, p.nreg
+			regs: [16]u8 = ---
+			#no_bounds_check {
+				for k in 0 ..< nreg {regs[k] = u8(p.regs >> (4 * k)) & 0xf}
+				for {
+					gif_packed(regs[reg], lo, hi)
+					reg += 1
+					if reg == nreg {
+						reg = 0
+						nloop -= 1
+						if nloop == 0 {break}
+					}
+					if i + 1 == n {break}
+					i += 1
+					lo, hi = q[2 * i], q[2 * i + 1]
+				}
+			}
+			p.nloop, p.reg = nloop, reg
 		case 1: // REGLIST: two registers per qword
 			for v in ([2]u64{lo, hi}) {
 				if p.nloop == 0 {break}

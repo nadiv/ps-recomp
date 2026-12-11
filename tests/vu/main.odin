@@ -58,7 +58,9 @@
 //
 // Then UNPACK against a reference model, the common shapes vif_unpack
 // takes a fast loop for and some it does not, over the cycle settings,
-// modes, signedness and TOPS-relative addresses.
+// modes, signedness and TOPS-relative addresses; then random packets of
+// every format against a full model, with the write mask and filling; then
+// random packets pinned to the shapes whose fast loops games added.
 //
 // Then the XGKICK latch: the packet is read when the program stops or kicks
 // again, not at the instruction, so a tag stored in the pair after the kick
@@ -178,6 +180,23 @@ micro_writes :: proc() {
 	changed[2] = 0x8000033d
 	mpg(&vu.vifs[1], changed[:])
 	start(false, "VU1 MPG of other code")
+	mpg_wrap(&vu.vifs[0], vu.vu0.micro, "VU0")
+	mpg_wrap(&vu.vifs[1], vu.vu1.micro, "VU1")
+}
+
+// An MPG of 3 pairs at the last pair of micro memory: the first pair lands
+// at the end, the other two wrap to address 0.
+@(private = "file")
+mpg_wrap :: proc(vif: ^vu.Vif, micro: []u8, name: string) {
+	code := [6]u32{0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555, 0x66666666}
+	end := len(micro) - 8
+	w: [8]u32
+	w[1] = 0x4a << 24 | 3 << 16 | u32(end / 8) // after a NOP, so code is 64-bit aligned
+	copy(w[2:], code[:])
+	vu.vif_feed(vif, ([^]u8)(&w[0])[:len(w) * 4])
+	m := ([^]u32)(raw_data(micro))[:len(micro) / 4]
+	got := [6]u32{m[end / 4], m[end / 4 + 1], m[0], m[1], m[2], m[3]}
+	if got != code {fail("%s MPG wrapping past the end of micro memory: %08x, want %08x", name, got, code)}
 }
 
 // The add and multiply family on infinities, NaNs and denormals, which
@@ -472,6 +491,120 @@ unpacks :: proc() {
 	v.cl, v.wl, v.mode, v.row, v.tops = saved.cl, saved.wl, saved.mode, saved.row, saved.tops
 }
 
+// UNPACK on VIF1 against a full reference over random packets: every
+// format (V4-5 included), the write mask, signedness, modes 0, 1 and 2,
+// cycle settings that skip quadwords and ones that fill (WL > CL), random
+// MASK, ROW and COL, and addresses that wrap or are TOPS-relative. Each
+// packet's VU1 memory and ROW must match the model's. With pins, each case
+// takes the next pinned shape (code with the mask bit, MODE, unsigned) and a
+// cycle setting with no filling, so a shape vif_unpack sends to a fast loop
+// runs that loop on every case.
+Unpack_Pin :: struct {
+	code, mode, unsigned: u32,
+}
+
+@(private = "file")
+unpacks_random :: proc(pins: []Unpack_Pin = nil, cases := 6000) {
+	v := &vu.vifs[1]
+	saved := v^
+	codes := [?]u32{0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x8, 0x9, 0xa, 0xc, 0xd, 0xe, 0xf} // VN << 2 | VL
+	seed: u32 = 0x2468ace
+	next :: proc(seed: ^u32) -> u32 {
+		seed^ = seed^ * 1103515245 + 12345
+		return seed^ ~ seed^ << 13 ~ seed^ >> 17
+	}
+	want: [vu.VU1_MEM / 16][4]u32
+	for case_ in 0 ..< cases {
+		code := codes[next(&seed) % len(codes)] | (next(&seed) & 1 != 0 ? 0x10 : 0)
+		cl, wl := next(&seed) % 6 + 1, next(&seed) % 6 + 1
+		mode := next(&seed) % 3
+		unsigned := next(&seed) & 1
+		if len(pins) != 0 {
+			p := pins[case_ % len(pins)]
+			code, mode, unsigned = p.code, p.mode, p.unsigned
+			wl = wl % cl + 1
+		}
+		vn, vl := code >> 2 & 3, code & 3
+		mask := next(&seed)
+		row := [4]u32{next(&seed), next(&seed), next(&seed), next(&seed)}
+		col := [4]u32{next(&seed), next(&seed), next(&seed), next(&seed)}
+		num := case_ % 50 == 0 ? 256 : next(&seed) % 40 + 1
+		imm := next(&seed) & 0x83ff | unsigned << 14
+		srcs := wl <= cl ? num : num / wl * cl + min(num % wl, cl)
+		bits := vl == 3 ? 16 : (32 >> vl) * (vn + 1)
+		words := make([]u32, (srcs * bits + 31) / 32, context.temp_allocator)
+		for &w in words {w = next(&seed)}
+
+		v.tops = 0x200
+		for &b, k in vu.vu1_mem {b = u8(u32(k) * 7 + u32(case_))}
+		copy(([^]u8)(&want)[:vu.VU1_MEM], vu.vu1_mem[:])
+		wrow := row
+		addr := imm & 0x3ff + (imm & 0x8000 != 0 ? v.tops : 0)
+		cyc, sidx: u32
+		elem := u32(32) >> vl
+		for _ in 0 ..< num {
+			filling := wl > cl && cyc >= cl
+			val: [4]u32
+			if !filling {
+				bit := sidx * bits
+				if vl == 3 {
+					h := words[bit / 32] >> (bit % 32) & 0xffff
+					val = {(h & 0x1f) << 3, (h >> 5 & 0x1f) << 3, (h >> 10 & 0x1f) << 3, (h >> 15) << 7}
+				} else {
+					for c in 0 ..= vn {
+						b := bit + c * elem
+						x := words[b / 32] >> (b % 32) & (elem == 32 ? 0xffffffff : (1 << elem) - 1)
+						if unsigned == 0 && elem < 32 && x >> (elem - 1) != 0 {x |= ~u32(0) << elem}
+						val[c] = x
+					}
+					switch vn {
+					case 0: val = val[0]
+					case 1: val = {val[0], val[1], val[0], val[1]}
+					}
+				}
+				sidx += 1
+			}
+			mc := min(cyc, 3)
+			q := &want[addr & 0x3ff]
+			for c in u32(0) ..< 4 {
+				sel := code & 0x10 != 0 ? mask >> (mc * 8 + c * 2) & 3 : 0
+				if filling && sel == 0 {sel = 1}
+				switch sel {
+				case 0:
+					x := val[c]
+					if mode != 0 {x += wrow[c]}
+					if mode == 2 {wrow[c] = x}
+					q[c] = x
+				case 1: q[c] = wrow[c]
+				case 2: q[c] = col[mc]
+				}
+			}
+			addr += 1
+			cyc += 1
+			if cyc == wl {
+				if wl <= cl {addr += cl - wl}
+				cyc = 0
+			}
+		}
+
+		feed(v, 0x01000000 | wl << 8 | cl, 0x05000000 | mode, 0x20000000, mask)
+		feed(v, 0x30000000, row[0], row[1], row[2], row[3], 0x31000000, col[0], col[1], col[2], col[3])
+		packet := make([dynamic]u32, context.temp_allocator)
+		append(&packet, (0x60 | code) << 24 | (num & 0xff) << 16 | imm)
+		append(&packet, ..words)
+		feed(v, ..packet[:])
+		got := (^[vu.VU1_MEM / 16][4]u32)(&vu.vu1_mem[0])
+		for qw in 0 ..< vu.VU1_MEM / 16 {
+			if got[qw] != want[qw] {
+				fail("UNPACK case %d %x imm %x num %d CL %d WL %d mode %d mask %08x: qword %x = %x, want %x", case_, code, imm, num, cl, wl, mode, mask, qw, got[qw], want[qw])
+			}
+		}
+		if v.row != wrow {fail("UNPACK case %d %x CL %d WL %d mode %d mask %08x: row %x, want %x", case_, code, cl, wl, mode, mask, v.row, wrow)}
+		free_all(context.temp_allocator)
+	}
+	v.cl, v.wl, v.mode, v.mask, v.row, v.col, v.tops = saved.cl, saved.wl, saved.mode, saved.mask, saved.row, saved.col, saved.tops
+}
+
 @(private = "file")
 feed :: proc(vif: ^vu.Vif, code: ..u32) {
 	w := code
@@ -505,7 +638,7 @@ q_latency :: proc() {
 	call := proc(v: ^vu.Vu, addr: u32) {
 		v.vf[1].f, v.vf[2].f = {2, 4, 8, 16}, {1, 1, 1, 1}
 		for r in 3 ..< 16 {v.vf[r] = {}}
-		v.q, v.q_wait = 3, 0
+		v.q, v.pend = 3, 0
 		v.status = 0
 		vu.vu_op(v, 0x4a000038 | (addr / 8) << 6) // VCALLMS
 	}
@@ -523,7 +656,7 @@ q_latency :: proc() {
 		q: f32,
 	}{{3, 3}, {4, 3}, {5, 3}, {6, 0.5}, {7, 0.5}, {8, 0.5}, {9, 0.25}, {10, 0.25}, {11, 2}, {12, 0.5}, {13, 0.5}, {14, 0.5}}
 	for w in want {if v.vf[w.r].f.x != w.q {fail("Q latency: vf%d.x = %v, want %v", w.r, v.vf[w.r].f.x, w.q)}}
-	if v.q != 0.25 || v.q_wait != 0 {fail("Q latency: Q %v wait %d at the end, want 0.25 0", v.q, v.q_wait)}
+	if v.q != 0.25 || v.pend != 0 {fail("Q latency: Q %v pend %d at the end, want 0.25 0", v.q, v.pend)}
 
 	// B over a pair into the window: the pairs run count, so pair 7 is
 	// DIV +6 and pair 8 DIV +7.
@@ -535,7 +668,7 @@ q_latency :: proc() {
 	// A macro VDIV is seen by the next macro op.
 	v.vf[1].f.x, v.vf[2].f.x, v.q = 1, 4, 3
 	vu.vu0_macro(0x4a0003bc | 2 << 16 | 1 << 11) // VDIV Q, vf1x, vf2x
-	if v.q != 0.25 || v.q_wait != 0 {fail("macro VDIV: Q %v wait %d, want 0.25 0", v.q, v.q_wait)}
+	if v.q != 0.25 || v.pend != 0 {fail("macro VDIV: Q %v pend %d, want 0.25 0", v.q, v.pend)}
 }
 
 // Stalls and the FDIV and EFU timing (PCSX2 microVU: Analyze.inl
@@ -573,7 +706,7 @@ stalls :: proc() {
 		v.vi[2] = 0xffff
 		v.mac, v.status, v.clip = 0, 0, 0
 		v.old_mac, v.old_status, v.old_clip = {}, {}, {}
-		v.q, v.q_wait = 3, 0
+		v.q, v.pend = 3, 0
 		vu.vu_op(v, 0x4a000038 | (addr / 8) << 6) // VCALLMS
 	}
 	v := &vu.vu0
@@ -610,7 +743,7 @@ stalls :: proc() {
 	// The E bit's end sets them.
 	put_pairs(0xa00, {DIV_0, NOP_U | E}, nops)
 	call(0xa00)
-	if v.status & 0x830 != 0x820 || v.q_wait != 0 {fail("DIV D at the end: status %x wait %d, want 820 0", v.status, v.q_wait)}
+	if v.status & 0x830 != 0x820 || v.pend != 0 {fail("DIV D at the end: status %x pend %d, want 820 0", v.status, v.pend)}
 	// Back-to-back: the second DIV's stall sets the first's D, its own
 	// clears it, leaving only the sticky bit. The FSAND 4 pairs after the
 	// second DIV sees the sticky bit its stall set.
@@ -641,7 +774,7 @@ stalls :: proc() {
 		u.vi = {}
 		u.vi[2] = 0xffff
 		u.mac, u.old_mac = 0, {}
-		u.p, u.p_wait = 1, 0
+		u.p, u.pend = 1, 0
 		mpg(&vu.vifs[1], code)
 		vu.vu1_start(0)
 	}
@@ -652,7 +785,7 @@ stalls :: proc() {
 		for _ in 0 ..< l[1] - 2 {append(&code, NOP_L, NOP_U)}
 		append(&code, mfp(3), NOP_U, mfp(4), NOP_U, NOP_L, NOP_U | E, NOP_L, NOP_U)
 		call1(code[:])
-		if u.vf[3].f.x != 1 || u.vf[4].f.x != u.p || u.p == 1 || u.p_wait != 0 {
+		if u.vf[3].f.x != 1 || u.vf[4].f.x != u.p || u.p == 1 || u.pend != 0 {
 			fail("EFU %x latency %d: P at -1 %v, at it %v, end %v", l[0], l[1], u.vf[3].f.x, u.vf[4].f.x, u.p)
 		}
 	}
@@ -667,7 +800,65 @@ stalls :: proc() {
 	// the end.
 	code2 := [?]u32{ESQRT, NOP_U, ERCPR, NOP_U, mfp(6), NOP_U, NOP_L, NOP_U | E, NOP_L, NOP_U}
 	call1(code2[:])
-	if u.vf[6].f.x != f32(1.4142135) || u.p != 0.5 || u.p_wait != 0 {fail("EFU after EFU: MFP %v P %v wait %d, want 1.4142135 0.5 0", u.vf[6].f.x, u.p, u.p_wait)}
+	if u.vf[6].f.x != f32(1.4142135) || u.p != 0.5 || u.pend != 0 {fail("EFU after EFU: MFP %v P %v pend %d, want 1.4142135 0.5 0", u.vf[6].f.x, u.p, u.pend)}
+}
+
+// Q, P and status I and D read at every distance from their issue and
+// after a stall at every distance (vu_programs.qp_programs), on VU1 in the
+// interpreter from a fixed state: a hash of each program's vf, vi, Q, P,
+// MAC and status must be the one the countdown timing gave (main 20a209f,
+// before Q and P landed at their cycles). A mismatch prints the table.
+@(private = "file")
+qp_faithful :: proc() {
+	// Hashes from main 20a209f, which ticked q_wait/p_wait down each pair.
+	WANT := []u64{
+		0xa2d807d0139a427f, 0xbce94e42b91bc5cb, 0xbce94e42b91bc5cb, 0xbce94e42b91bc5cb,
+		0x030ed270c9b8fdab, 0x030ed270c9b8fdab, 0x030ed270c9b8fdab, 0x030ed270c9b8fdab,
+		0x030ed270c9b8fdab, 0xd43a84e687a21a38, 0x9dd01d918bb40f2d, 0x90009480daa435f5,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b, 0xad49feb95095e90b,
+		0xad49feb95095e90b, 0xad49feb95095e90b, 0xaaaba556bdf88762, 0xef56e2d8d78ae1db,
+		0xf37c3769fba1431f, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x2ec1d6ea53e88762,
+		0xb23c51f890688762, 0x2ec1d6ea53e88762, 0xb23c51f890688762, 0x8e7262f318e88762,
+		0x0c71af7e4b688762, 0x8e7262f318e88762, 0x0c71af7e4b688762,
+	}
+	u := &vu.vu1
+	progs := vu_programs.qp_programs()
+	got := make([]u64, len(progs), context.temp_allocator)
+	for w, k in progs {
+		vu.vu_drain(u)
+		u.vf[0].f = {0, 0, 0, 1}
+		for r in 1 ..< 32 {u.vf[r].f = {f32(r) - 7.5, f32(r) * 0.25, -f32(r), f32(r) + 1}}
+		u.vf[1].f.x = 0 // DIV vf0.w / vf1.x: D; SQRT and RSQRT of vf1.y and vf1.w: neither
+		u.vf[1].f.y = -4 // SQRT of a negative: I
+		u.vi = {}
+		u.vi[2] = 0xffff
+		u.mac, u.status, u.clip = 0, 0, 0
+		u.old_mac, u.old_status, u.old_clip = {}, {}, {}
+		u.q, u.p = 3, 5
+		mpg(&vu.vifs[1], w)
+		vu.vu1_start(0)
+		h := u64(0xcbf29ce484222325)
+		mix :: proc(h: ^u64, x: u32) {h^ = (h^ ~ u64(x)) * 0x100000001b3}
+		for r in 0 ..< 32 {for l in 0 ..< 4 {mix(&h, u.vf[r].u[l])}}
+		for r in 0 ..< 16 {mix(&h, u32(u.vi[r]))}
+		mix(&h, transmute(u32)u.q)
+		mix(&h, transmute(u32)u.p)
+		mix(&h, u.mac)
+		mix(&h, u.status)
+		got[k] = h
+	}
+	if !slice.equal(got, WANT[:]) {
+		fmt.eprintln("qp_faithful got:")
+		for h in got {fmt.eprintf("0x%016x, ", h)}
+		fmt.eprintln()
+		fail("Q and P timing: %d programs, %d hashes wanted, the table above differs", len(got), len(WANT))
+	}
 }
 
 @(private = "file")
@@ -861,6 +1052,8 @@ gif_paths :: proc() {
 	gif_directhl()
 	gif_rst()
 	gif_stat_bits()
+	gif_packed_cut()
+	gif_packed_p3_stop()
 	gif_mask()
 	gif_mask_rst()
 	gif_guard()
@@ -1002,6 +1195,104 @@ gif_rst :: proc() {
 		fail("VIF0 FBRST.RST: stalled %v, %d bytes held, STAT %x, CL %d, want CL %d", vu.vifs[0].stalled, len(vu.vifs[0].hold), stat, vu.vifs[0].cl, cl)
 	}
 	mem.intc_stat, mem.intc_pending = 0, 0
+	gif_clear()
+}
+
+// Each GS write the GIF made, in order, for the PACKED checks below.
+@(private = "file")
+Gs_Write :: struct {
+	reg: u8,
+	v:   u64,
+}
+
+@(private = "file")
+gs_writes: [dynamic]Gs_Write
+
+@(private = "file")
+gs_write_log :: proc(reg: u8, v: u64) {append(&gs_writes, Gs_Write{reg, v})}
+
+// A PACKED packet of 43 qwords: a tag with PRE (PRIM 5) of nloop 3 and nreg
+// 3 (ST, RGBAQ, XYZF2), its 9 qwords, then a tag with EOP of nloop 2 and
+// nreg 16 (encoded 0) whose list has A+D, NOP and every pack, its 32 qwords.
+// The data is pseudo-random, but each A+D goes to SCISSOR_1/2 or ALPHA_1.
+@(private = "file")
+gif_packed_packet :: proc() -> []u8 {
+	regs2 := [16]u8{0x0, 0xe, 0xf, 0x2, 0x1, 0x4, 0x5, 0x3, 0xa, 0x0, 0xe, 0xf, 0x6, 0x8, 0xe, 0x5}
+	b := make([]u8, 16 * 43, context.temp_allocator)
+	w := ([^]u64)(raw_data(b))
+	x := u64(0x9e3779b97f4a7c15)
+	for i in 0 ..< 43 {
+		x = x * 6364136223846793005 + 1442695040888963407
+		lo := x
+		x = x * 6364136223846793005 + 1442695040888963407
+		w[2 * i], w[2 * i + 1] = lo, x
+		if i >= 11 && regs2[(i - 11) % 16] == 0xe {w[2 * i + 1] = 0x40 + u64(i % 3)}
+	}
+	w[0], w[1] = 3 | 1 << 46 | 5 << 47 | 3 << 60, 0x412
+	w[20], w[21] = 2 | 1 << 15, 0
+	for r, k in regs2 {w[21] |= u64(r) << (4 * uint(k))}
+	return b
+}
+
+// The PACKED packet fed whole gives the GS writes today's gif_run gives
+// (count and hash from a7c6344), and fed in two parts cut at each qword it
+// gives the same writes: a tag cut mid-loop resumes at its register, reg 0
+// or past it, also in an nreg 16 tag.
+@(private = "file")
+gif_packed_cut :: proc() {
+	gif_clear()
+	gs.state.write = gs_write_log
+	defer gs.state.write = nil
+	pkt := gif_packed_packet()
+	clear(&gs_writes)
+	gif.gif_feed(2, pkt)
+	whole := slice.clone(gs_writes[:], context.temp_allocator)
+	h := u64(0xcbf29ce484222325)
+	for g in whole {
+		e := transmute([16]u8)[2]u64{u64(g.reg), g.v}
+		for b in e {h = (h ~ u64(b)) * 0x100000001b3}
+	}
+	if len(whole) != 38 || h != 0xb8fca93563be4837 {fail("PACKED packet: %d GS writes, hash %x, want 38 and today's gif_run's", len(whole), h)}
+	for cut in 1 ..< 43 {
+		clear(&gs_writes)
+		gif.gif_feed(2, pkt[:16 * cut])
+		gif.gif_feed(2, pkt[16 * cut:])
+		got := gs_writes[:]
+		for g, k in whole {
+			if k >= len(got) || got[k] != g {fail("PACKED packet cut at qword %d: GS write %d is %v, want %v (%d writes)", cut, k, k < len(got) ? got[k] : Gs_Write{}, g, len(got))}
+		}
+		if len(got) != len(whole) {fail("PACKED packet cut at qword %d: %d GS writes, want %d", cut, len(got), len(whole))}
+	}
+	gif_clear()
+}
+
+// PATH3 holds the GIF in an open packet and an XGKICK waits: the packet's
+// last tag runs its PACKED data to EOP, then the XGKICK goes in, then the
+// A+D packet behind it on PATH3.
+@(private = "file")
+gif_packed_p3_stop :: proc() {
+	gif_clear()
+	gs.state.write = gs_write_log
+	defer gs.state.write = nil
+	clear(&gs_writes)
+	open := [2][4]u32{{1, 1 << 28, 0xe, 0}, gif_ad(0x40, 0x1111)} // no EOP
+	gif.gif_feed(2, ([^]u8)(&open)[:32])
+	gif_kick()
+	rest := [7][4]u32 {
+		{2 | 1 << 15, 2 << 28, 0x51, 0}, // nloop 2, EOP, nreg 2: RGBAQ, XYZ2
+		{1, 2, 3, 4},
+		{5, 6, 7, 0},
+		{8, 9, 10, 11},
+		{12, 13, 14, 0},
+		gif_tag(1),
+		gif_ad(0x42, 0x3333),
+	}
+	gif.gif_feed(2, ([^]u8)(&rest)[:16 * len(rest)])
+	want := [7]u8{0x40, gs.GS_RGBAQ, gs.GS_XYZ2, gs.GS_RGBAQ, gs.GS_XYZ2, 0x41, 0x42}
+	got := gs_writes[:]
+	ok := len(got) == len(want)
+	for g, k in got {ok = ok && k < len(want) && g.reg == want[k]}
+	if !ok {fail("PATH3 PACKED to EOP with an XGKICK waiting: GS writes %v, want registers %v", got, want)}
 	gif_clear()
 }
 
@@ -1185,7 +1476,7 @@ gif_tte :: proc() {
 	r := gs.state.regs
 	if r[0x40] != 0x1111 || r[0x41] != 0x2222 {fail("GIF chain with TTE: GS 40 %x 41 %x, want 1111 2222", r[0x40], r[0x41])}
 	// The same chain into scratchpad: each whole tag goes ahead of its data.
-	mem.spr = {}
+	mem.spr^ = {}
 	mem.dma_reg(mem.DMA_TO_SPR, 0x00)^ = 0x145
 	mem.dma_reg(mem.DMA_TO_SPR, 0x20)^ = 0
 	mem.dma_reg(mem.DMA_TO_SPR, 0x30)^ = 0x1000
@@ -1834,6 +2125,52 @@ kick_latch :: proc() {
 				kick_path1_idle("XGKICK store either side", how)
 			},
 		},
+		// The same lines for a packet that wraps past the end of VU1
+		// memory: tag at 1022, qwords 1023 and 0. Native code tests the read
+		// window before it calls, wrap included.
+		{
+			name = "XGKICK read in time across the memory wrap",
+			setup = proc() {
+				w := vu1_words()
+				w[4088], w[4089], w[4090], w[4091] = 2 | 1 << 15, 1 << 28, 0xe, 0 // q1022: NLOOP 2, EOP
+				w[4092], w[4093], w[4094], w[4095] = 0x1111, 0, 0x41, 0 // q1023, read at K+4
+				w[0], w[1], w[2], w[3] = 0x2222, 0, 0x42, 0 // q0, read at K+6
+				vi := &vu.vu1.vi
+				vi[1], vi[4], vi[5], vi[6], vi[7] = 1022, 0x3333, 0x5555, 0x6666, 0x7777
+				gs.state.regs[0x41], gs.state.regs[0x42] = 0, 0
+			},
+			pairs = {
+				{kick_xg(1), KICK_UNOP}, // K
+				{KICK_NOP, KICK_UNOP},
+				{KICK_NOP, KICK_UNOP},
+				{kick_isw(4, 0, 1023), KICK_UNOP}, // K+3: q1023's 41 data, in
+				{kick_isw(5, 0, 1023), KICK_UNOP}, // K+4: q1023's 41 data, out
+				{kick_isw(6, 0, 0), KICK_UNOP}, // K+5: q0's 42 data, in
+				{kick_isw(7, 0, 0), KICK_E}, // K+6: q0's 42 data, out
+				{KICK_NOP, KICK_UNOP},
+			},
+			compiled = proc(_: u32, _: ^int) -> (u32, vu.Vu_Exit) {
+				vi, c := &vu.vu1.vi, &vu.vu1.cycle
+				compiled_ran = true
+				c^ += 1
+				vu.vu1_xgkick(vi[1])
+				c^ += 2
+				q := [4]u32{1023, 1023, 0, 0}
+				for r, k in q {
+					c^ += 1
+					kick_put(r, vi[k + 4])
+				}
+				c^ += 1
+				return 0x40, .End
+			},
+			check = proc(how: string) {
+				r := gs.state.regs
+				if r[0x41] != 0x3333 || r[0x42] != 0x6666 {
+					fail("XGKICK store across the wrap (%s): GS 41 %x 42 %x, want 3333 6666", how, r[0x41], r[0x42])
+				}
+				kick_path1_idle("XGKICK store across the wrap", how)
+			},
+		},
 		// A loop label after n pairs: its fallthrough's pairs stay pending
 		// into it (the carry), and the branch back adds its own less them.
 		// Visit j stores at 1+n+3j into qword 1+j, read at 3+2j: n = 1
@@ -2117,6 +2454,58 @@ vif_dma :: proc() {
 	mem.intc_stat, mem.intc_pending = 0, 0
 }
 
+// One DIRECT 3 split across two VIF1 chains, each ended by an end tag whose
+// upper words carry two of its data words: the first chain feeds the GIF
+// its tag and first A+D (GS 40), with the 2 words short of a quadword held;
+// the second feeds the last A+D (GS 41), and the BASE after it runs. No
+// copy into hold (vif_hold_copies). With the DIRECT's i-bit set, VIF1
+// stalls after its last data, and STC runs the BASE. With PATH3 data queued
+// behind MSKPATH3 the split DIRECT is copied whole as before, with the same
+// GS writes, and the PATH3 packet runs once the mask lifts.
+@(private = "file")
+vif_dma_direct_split :: proc() {
+	v := &vu.vifs[1]
+	t, a, b := gif_tag(2), gif_ad(0x40, 0x1111), gif_ad(0x41, 0x2222)
+	for c in 0 ..< 3 {
+		gif_clear()
+		code := u32(0x50000003) | (c == 1 ? V_IBIT : 0)
+		queued := [2][4]u32{gif_tag(1), gif_ad(0x42, 0x3333)}
+		if c == 2 {
+			gif.gif_mskpath3(true)
+			gif.gif_feed(2, ([^]u8)(&queued)[:32])
+		}
+		copies := vu.vif_hold_copies
+		vtag(0x4900, 1, 1, V_NOP, code)
+		vwords(0x4910, ..t[:])
+		vtag(0x4920, 7, 1, a[0], a[1])
+		vwords(0x4930, a[2], a[3], b[0], b[1])
+		vchain(0x4900)
+		r := &gs.state.regs
+		if c != 2 && (r[0x40] != 0x1111 || r[0x41] != 0 || v.direct_left != 4 || len(v.hold) != 8) {
+			fail("VIF1 DMA DIRECT split (%d), first chain: GS 40 %x 41 %x, %d words owed, %d bytes held, want 1111 0 4 8", c, r[0x40], r[0x41], v.direct_left, len(v.hold))
+		}
+		vtag(0x4a00, 7, 1, b[2], b[3])
+		vwords(0x4a10, v_base(12), V_NOP, V_NOP, V_NOP)
+		vchain(0x4a00)
+		if c == 1 {
+			if !v.stalled || v.base == 12 || r[0x41] != 0x2222 {fail("VIF1 DMA DIRECT split, i-bit: stalled %v base %d GS 41 %x, want true, not 12, 2222", v.stalled, v.base, r[0x41])}
+			vu.vif_fbrst(1, 8)
+			mem.intc_stat, mem.intc_pending = 0, 0
+		}
+		str, _, _, _ := vregs()
+		want_copies := copies + (c == 2 ? 1 : 0)
+		if r[0x40] != 0x1111 || r[0x41] != 0x2222 || v.base != 12 || str || v.stalled || v.direct_left != 0 || len(v.hold) != 0 || vu.vif_hold_copies != want_copies {
+			fail("VIF1 DMA DIRECT split (%d): GS 40 %x 41 %x base %d STR %v stalled %v owed %d held %d copies %d, want 1111 2222 12 false false 0 0 %d", c, r[0x40], r[0x41], v.base, str, v.stalled, v.direct_left, len(v.hold), vu.vif_hold_copies, want_copies)
+		}
+		if c == 2 {
+			if r[0x42] != 0 {fail("VIF1 DMA DIRECT split behind a masked PATH3: GS 42 %x before the mask lifts", r[0x42])}
+			gif.gif_mskpath3(false)
+			if r[0x42] != 0x3333 {fail("VIF1 DMA DIRECT split behind a masked PATH3: GS 42 %x after the mask lifts, want 3333", r[0x42])}
+		}
+	}
+	gif_clear()
+}
+
 // A save state mid-stall brings back the stalled channel and what the VIF
 // held: after the load, STC ends the transfer as it did after the save.
 // Run in the snapshot coroutine (native) or inline (FLAT), last.
@@ -2178,13 +2567,23 @@ main :: proc() {
 	flag_delay()
 	q_latency()
 	stalls()
+	qp_faithful()
 	ibit()
 	vif_head()
 	tops_wrap()
 	unpacks()
+	unpacks_random()
+	// The shapes games sent to the general loop until they had fast loops:
+	// S-8 unsigned; V3-32, V2-16, V2-8 and V3-8 in MODE 2; V2-32 and V3-32
+	// under the write mask.
+	unpacks_random([]Unpack_Pin{
+		{0x02, 0, 1}, {0x08, 2, 0}, {0x08, 2, 1}, {0x05, 2, 0}, {0x06, 2, 0}, {0x0a, 2, 0},
+		{0x14, 0, 0}, {0x14, 0, 1}, {0x18, 0, 0}, {0x18, 0, 1},
+	}, 1000)
 	gif_paths()
 	gif_tte()
 	vif_dma()
+	vif_dma_direct_split()
 	spr_interleave()
 	spr_high()
 	mfifo()

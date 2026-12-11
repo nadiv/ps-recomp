@@ -356,8 +356,46 @@ load_slow :: proc(a: u32, size: u32, k: u64 = 0) -> u32 {
 	case io_far_read != nil:
 		return io_far_read(p, size)
 	}
-	fmt.eprintfln("bus: read%d from unmapped %#08x (present %d, ra %#08x)", size * 8, a, presents, state.r[31])
+	if unmapped(a, false) {
+		fmt.eprintfln("bus: read%d from unmapped %#08x (present %d, ra %#08x)", size * 8, a, presents, state.r[31])
+	}
 	return 0
+}
+
+// The distinct addresses logged per kind of unmapped access (read, write);
+// past them a game sweeping unmapped memory is counted, not logged (FF8
+// read the same 0xfffe65xx words again and again: 3 GB of log in one run).
+UNMAPPED_LOG :: 64
+
+// Unmapped accesses: the addresses logged, and per kind how many were
+// logged and how many there were. Diagnostics, not in snapshots.
+@(private = "file")
+unmapped_seen: map[u32]bool
+@(private = "file")
+unmapped_logged: [2]int
+@(private = "file")
+unmapped_count: [2]u64
+
+// Counts an access to unmapped address a; whether to log it: once per
+// address, up to UNMAPPED_LOG per kind.
+@(private = "file")
+unmapped :: proc(a: u32, write: bool) -> bool {
+	k := int(write)
+	unmapped_count[k] += 1
+	if unmapped_logged[k] == UNMAPPED_LOG || a in unmapped_seen {return false}
+	unmapped_seen[a] = true
+	unmapped_logged[k] += 1
+	if unmapped_logged[k] == UNMAPPED_LOG {
+		fmt.eprintfln("bus: unmapped %ss: %d addresses logged, more only counted", write ? "write" : "read", UNMAPPED_LOG)
+	}
+	return true
+}
+
+// Where a run ends: the counts, when any access went unlogged.
+unmapped_print :: proc() {
+	logged := unmapped_logged[0] + unmapped_logged[1]
+	if unmapped_count[0] + unmapped_count[1] == u64(logged) {return}
+	fmt.eprintfln("bus: unmapped accesses: %d reads, %d writes, %d logged", unmapped_count[0], unmapped_count[1], logged)
 }
 
 @(private)
@@ -405,6 +443,8 @@ store_slow :: proc(a, v: u32, size: u32, k: u64 = 0) {
 	case io_far_write != nil:
 		io_far_write(p, v, size)
 	case:
-		fmt.eprintfln("bus: write%d %#x to unmapped %#08x (present %d, ra %#08x)", size * 8, v, a, presents, state.r[31])
+		if unmapped(a, true) {
+			fmt.eprintfln("bus: write%d %#x to unmapped %#08x (present %d, ra %#08x)", size * 8, v, a, presents, state.r[31])
+		}
 	}
 }

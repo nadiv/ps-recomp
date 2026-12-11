@@ -223,15 +223,13 @@ cd_spin :: proc() {
 	iop_cd.stopped = false
 }
 
-// Sectors a second the drive reads at a PS2's default speeds, 4x for a DVD
-// (1x is 1,385,000 bytes a second) and 24x for a CD (1x is 153,600), in
-// 2048-byte sectors.
-CD_DVD_RATE :: 4 * 1_385_000 / DISC_SECTOR
-CD_CD_RATE :: 24 * 153_600 / DISC_SECTOR
-
-// The least a read takes, in EE cycles: 1 ms, for the drive's seek and the
-// completion interrupt, so even a read of no sectors ends after its call.
-CD_READ_MIN_EE :: cpu.EE_CLOCK / 1000
+// What a read takes, in EE cycles (cdvdfsv's Read and ReadIOPm, fileio's
+// disc reads): 1 ms, for the drive's seek and the completion interrupt,
+// whatever the sector count. The data is in memory at once, so loads are
+// not held to a console drive's rate (4x DVD, 24x CD; a 40 MB load is
+// about 7 s at 4x); the 1 ms keeps each read's end after its call, as a
+// game that records what it started needs.
+CD_READ_EE :: cpu.EE_CLOCK / 1000
 
 // What a stream read's RPC_END waits, in EE cycles: 0.1 ms, the RPC's own
 // round trip, counted from now or from the last held read's END, whichever
@@ -241,20 +239,13 @@ CD_READ_MIN_EE :: cpu.EE_CLOCK / 1000
 // lands after the sceCdStRead call returns: DDS (SLUS-20974) jumps to 0
 // from 0x2cfc50 when it lands at once. DDS needs 18 EE cycles or more
 // there, native and interpreted alike, so 0.1 ms (29491) leaves room.
-CD_ST_READ_EE :: CD_READ_MIN_EE / 10
-
-// The EE cycles the drive takes to read `sectors` sectors (cdvdfsv's Read
-// and stream reads): the time at the disc's rate, never under CD_READ_MIN_EE.
-cd_read_ee :: proc(sectors: u32) -> u64 {
-	rate: u64 = CD_DVD_RATE if cd_disk_type() == CD_DISK_PS2_DVD else CD_CD_RATE
-	return max(u64(sectors) * cpu.EE_CLOCK / rate, CD_READ_MIN_EE)
-}
+CD_ST_READ_EE :: CD_READ_EE / 10
 
 // cdvdfsv's stream N-command (sceCdSt*): {lsn, sectors, EE buffer, cmd,
 // mode[3]}, the answer as the command's sceCdSt call returns it. A read
 // copies out of the ring the drive keeps filling, so its RPC_END waits the
 // RPC's round trip (CD_ST_READ_EE) after any held read, not the drive's
-// time for its own sectors (cd_read_ee), and the
+// time for a read (CD_READ_EE), and the
 // ring always holds every sector it can: a read takes
 // all it asks for, error 0 in the answer's high half, and the status is the
 // ring's size while the stream runs. Pause and resume change nothing a read

@@ -4,12 +4,12 @@
 struct Vert {
 	float x, y, zf; // window-relative GS pixels; z as a float for interpolation
 	uint zi;        // z exactly, used when the primitive's z is constant
-	vec4 c;         // r, g, b, a in 0..255
+	uint c;         // r, g, b, a in 0..255, a byte each from the low (RGBA8)
 	float s, t, q;  // STQ, or U, V (texels) when FST
 	float fog;
 	uint state;     // Hw_State index; bit 31: constant z
 	float smin, tmin, smax, tmax; // texel range uv_clamp keeps U, V in
-	uint pad0, pad1, pad2;
+	uint pad0, pad1;
 };
 
 struct State {
@@ -50,6 +50,12 @@ struct State {
 // pc.pack at dec; bits 17-18 are its k, 2^k times the texture's size a side.
 #define F_PACK (1u << 16)
 #define PK_SHIFT 17u
+// The texture is the frame, each pixel sampling its own position: read in
+// place inside the interlock (../gpu.odin own_pixel).
+#define F_OWN (1u << 19)
+// The frame and depth buffers share a page while depth is written
+// (../gpu.odin Hw_Flag.ZFB).
+#define F_ZFB (1u << 20)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 	Vert v[];
@@ -58,8 +64,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer States {
 	State s[];
 };
-// Decoded textures, page copies and pack textures: written only by
-// decode.comp, hw_snap's copy and tpack_upload's copy, before the barrier ahead of the draws that read them, so
+// Decoded textures, page copies, pack textures and CLUTs: written only by
+// decode.comp, hw_snap's copy, tpack_upload's copy and the CLUT dispatches, before the barrier ahead of the draws that read them, so
 // they need no coherent loads.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict buffer Plain {
 	uint w[];
@@ -68,7 +74,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly restrict b
 layout(push_constant) uniform PC {
 	Words vram;
 	States states;
-	Words cluts;
+	Plain cluts;
 	Verts verts;
 	Plain dec;
 	Plain snap; // local memory's layout, the texture's pages before the primitive

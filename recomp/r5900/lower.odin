@@ -28,6 +28,12 @@ Step :: struct {
 	n:      u32,
 	target: u32,
 	i:      Insn,
+	// An Op that is a guest access, lowered with access_seen: the cycles
+	// its runtime call sees beyond the ones charged so far (the ones still
+	// pending, its own included), as the interpreter has charged them by
+	// then. A backend adds them for that call and takes them off after it;
+	// the fast path in place does not touch the counter.
+	seen:   u32,
 }
 
 @(private = "file")
@@ -48,6 +54,9 @@ Lowering :: struct {
 	// wasm32's with exact too) and the exported ports, so all charge as the
 	// interpreter does.
 	each:      bool,
+	// With each: a guest access (accesses) is no flush; it carries the
+	// count it would have flushed in Step.seen and the cycles stay pending.
+	access_seen: bool,
 	resume:    map[u32]bool, // exact: a block after each call and SYSCALL, also where no branch targets
 }
 
@@ -91,8 +100,9 @@ flush :: proc(l: ^Lowering) {
 // only, so it neither reads the cycle count nor reaches anything that does
 // (a timer or COP0 Count, an event, an exception, a call out to code that
 // charges on its own). Loads and stores are not here: one to a hardware
-// register runs a handler that works from the count. Neither are the
-// multimedia ops, which are left charged one by one.
+// register runs a handler that works from the count (with access_seen they
+// pass it the count instead, accesses). Neither are the multimedia ops,
+// which are left charged one by one.
 @(private = "file")
 batches :: proc(i: Insn) -> bool {
 	#partial switch i.op {
@@ -104,6 +114,20 @@ batches :: proc(i: Insn) -> bool {
 	     .MFC1, .MTC1, .MOV_S, .NEG_S, .ABS_S, .CVT_S_W, .CVT_W_S, .ADD_S, .SUB_S, .MUL_S, .DIV_S,
 	     .SQRT_S, .RSQRT_S, .ADDA_S, .SUBA_S, .MULA_S, .MADD_S, .MSUB_S, .MADDA_S, .MSUBA_S, .MAX_S,
 	     .MIN_S, .C_F_S, .C_EQ_S, .C_LT_S, .C_LE_S:
+		return true
+	}
+	return false
+}
+
+// Whether i is a guest access whose native code (recomp/r5900/native.odin
+// op) is the access alone: in place in RAM, which nothing reads the count
+// of, else one runtime call (native.load, store, load_state, store_state,
+// unaligned), which can be given the count it sees (Step.seen).
+@(private = "file")
+accesses :: proc(i: Insn) -> bool {
+	#partial switch i.op {
+	case .LB, .LBU, .LH, .LHU, .LW, .LWU, .LWC1, .SB, .SH, .SW, .SWC1, .LD, .LQ, .SD, .SQ, .LWL, .LWR, .LDL,
+	     .LDR, .SWL, .SWR, .SDL, .SDR, .LQC2, .SQC2:
 		return true
 	}
 	return false
@@ -135,17 +159,20 @@ goto_ :: proc(l: ^Lowering, src, t: u32) {
 // then), so the EE compilers' divide-by-zero trap, `beql rX, zero; break 7`,
 // stays native while the divisor is not 0. With learned (native code made
 // at run time): a `jr $ra` whose delay slot may write $ra returns to $ra as
-// it was before the slot, as the interpreter's does.
-lower :: proc(f: ^Func, cycles: int, quiet: bool, exact := false, each := false, learned := false) -> []Step {
+// it was before the slot, as the interpreter's does. With each and
+// access_seen (native code, whose accesses take Step.seen): a guest access
+// outside a delay slot charges nothing before it.
+lower :: proc(f: ^Func, cycles: int, quiet: bool, exact := false, each := false, learned := false, access_seen := false) -> []Step {
 	pcs := make([dynamic]u32, 0, len(f.insns), context.temp_allocator)
 	for a in f.insns {append(&pcs, a)}
 	sort_u32(pcs[:])
 	l := Lowering {
-		f      = f,
-		cycles = cycles,
-		steps  = make([dynamic]Step, 0, 2 * len(f.insns), context.temp_allocator),
-		exact  = exact,
-		each   = each,
+		f           = f,
+		cycles      = cycles,
+		steps       = make([dynamic]Step, 0, 2 * len(f.insns), context.temp_allocator),
+		exact       = exact,
+		each        = each,
+		access_seen = access_seen,
 	}
 	l.resume.allocator = context.temp_allocator
 	if exact {
@@ -176,10 +203,15 @@ lower :: proc(f: ^Func, cycles: int, quiet: bool, exact := false, each := false,
 			continue // unreachable except as a delay slot
 		}
 		charge(&l)
-		if each && !has_delay(i) && !batches(i) {flush(&l)}
+		seen := u32(0)
+		if each && access_seen && accesses(i) {
+			seen = u32(l.pending * l.cycles)
+		} else if each && !has_delay(i) && !batches(i) {
+			flush(&l)
+		}
 
 		if !has_delay(i) {
-			put(&l, {kind = .Op, i = i})
+			put(&l, {kind = .Op, i = i, seen = seen})
 			if i.kind == .Bad || i.op == .ERET {
 				flush(&l)
 				put(&l, {kind = .Return, check = exact && i.op == .ERET})

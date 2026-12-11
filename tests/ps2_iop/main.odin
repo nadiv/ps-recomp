@@ -280,6 +280,7 @@ game :: proc(_: rawptr) {
 	test_cdvdman()
 	test_cdvd_search_server()
 	test_fileio_getstat()
+	test_state_disc()
 	test_cd_type()
 	test_sdrdrv()
 	test_sdr_thread()
@@ -300,7 +301,9 @@ game :: proc(_: rawptr) {
 	test_card_dirty()
 	test_mc2()
 	test_mc_get_info_reboot()
+	test_mc_side()
 	test_sd_mmix()
+	test_fmod_stream_sample()
 	test_sd_mvol() // last: it leaves the master volumes off unity
 
 	if failed {os.exit(1)}
@@ -309,13 +312,15 @@ game :: proc(_: rawptr) {
 }
 
 main :: proc() {
-	core.snap_init(1 << 22) // room for the card tests' blocks
+	core.snap_init(1 << 23) // room for the card tests' blocks and a state file's load
 	iop.sif_snap()
 	iop.spu_snap()
 	iop.mcraw_snap()
+	iop.mcserv_snap()
 	mem.mem_init()
 	iop.sif_init()
 	context.allocator = core.emu_allocator()
+	iop.mcserv_init() // the cards on the emulator heap
 	when core.FLAT {
 		game(nil)
 	} else {
@@ -2715,11 +2720,11 @@ test_cmd_deliver :: proc() {
 	mem.dmac_stat &~= 1 << mem.DMA_SIF0
 	cpu.state.cycles = 0
 	VBLANK :: 1 << 40
-	cpu.next_event = VBLANK
+	cpu.state.next_event = VBLANK
 	send_cmd(0)
 	t = iop.th_find(iop.iop_u32(b + th)^)
 	check(t.status == .Delay && t.wake_at == r3000.state.cycles + 3686, "deliver: the signalled thread delays 100 us, 3686 cycles")
-	check(iop.iop_wake_ee == t.wake_at * 8 && cpu.next_event == iop.iop_wake_ee, "deliver: the EE's next event is the wake, not the vblank")
+	check(iop.iop_wake_ee == t.wake_at * 8 && cpu.state.next_event == iop.iop_wake_ee, "deliver: the EE's next event is the wake, not the vblank")
 	check(coroutines() == base + 2 && len(iop.sif.replies) == 0, "deliver: a handler coroutine, nothing sent yet")
 
 	kernel.k.vblank_start, kernel.k.vblank_end = VBLANK, VBLANK
@@ -2728,13 +2733,13 @@ test_cmd_deliver :: proc() {
 	cpu.state.cycles = iop.iop_wake_ee
 	kernel.run_events()
 	due := iop.sif_next_ee()
-	check(len(iop.sif.replies) == 1 && due > cpu.state.cycles && due <= r3000.state.cycles * 8 && cpu.next_event == due, "tick: the thread's command waits for the IOP clock it was sent at")
+	check(len(iop.sif.replies) == 1 && due > cpu.state.cycles && due <= r3000.state.cycles * 8 && cpu.state.next_event == due, "tick: the thread's command waits for the IOP clock it was sent at")
 	cpu.state.cycles = due
 	kernel.run_events()
 	cpu.state.cop0[12] = sr
 	t = iop.th_find(iop.iop_u32(b + th)^)
 	check(mem.rd32(EE_BUF) == 16 && mem.rd32(EE_BUF + 8) == 0x10 && len(iop.sif.replies) == 0, "tick: then the thread's command is in EE RAM")
-	check(t.status == .Wait && iop.iop_wake_ee == max(u64) && cpu.next_event == VBLANK, "tick: the thread waits again, no wake")
+	check(t.status == .Wait && iop.iop_wake_ee == max(u64) && cpu.state.next_event == VBLANK, "tick: the thread waits again, no wake")
 	mem.dmac_stat &~= 1 << mem.DMA_SIF0
 
 	iop.iop_u32(b + dl)^ = 0xffffffff
@@ -2775,14 +2780,14 @@ test_reply_due :: proc() {
 
 	cpu.state.cycles = 1000
 	r3000.state.cycles = 500
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	send(&pkt, 0x11)
-	check(iop.sif_next_ee() == 4000 && cpu.next_event == 4000, "reply due: the IOP ahead, due at its clock, the EE's next event")
+	check(iop.sif_next_ee() == 4000 && cpu.state.next_event == 4000, "reply due: the IOP ahead, due at its clock, the EE's next event")
 	cpu.state.cycles = 3999
 	iop.sif_pump()
 	check(len(iop.sif.replies) == 1 && !pumped(0x11), "reply due: not pumped before its due")
 	kernel.update_next_event()
-	check(cpu.next_event == 4000, "reply due: the next event stays the due")
+	check(cpu.state.next_event == 4000, "reply due: the next event stays the due")
 	cpu.state.cycles = 4000
 	iop.sif_pump()
 	check(len(iop.sif.replies) == 0 && pumped(0x11) && iop.sif_next_ee() == max(u64), "reply due: pumped at its due")
@@ -2817,9 +2822,9 @@ test_reply_due :: proc() {
 
 	// A reply the EE side builds is due at EE now, whatever the IOP clock:
 	// r3000 idles up to a slice past it.
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	send_pkt(iop.SIF_CMD_INIT_CMD)
-	check(len(iop.sif.replies) == 2 && iop.sif.replies[0].due == 1000 && iop.sif.replies[1].due == 1000 && cpu.next_event == 1000, "reply due: an EE-side reply is due at EE now, the IOP ahead")
+	check(len(iop.sif.replies) == 2 && iop.sif.replies[0].due == 1000 && iop.sif.replies[1].due == 1000 && cpu.state.next_event == 1000, "reply due: an EE-side reply is due at EE now, the IOP ahead")
 	// And it goes ahead of an IOP reply due later, which retail had not sent
 	// yet; the send costs the IOP thread SIF_SEND_CYCLES.
 	drop_replies()
@@ -2840,18 +2845,18 @@ test_reply_due :: proc() {
 	send(&pkt, 0x18)
 	mem.dmac_stat |= 1 << mem.DMA_SIF0
 	kernel.update_next_event()
-	check(cpu.next_event == 1 << 40, "reply due: a due reply held by SIF0 busy is no next event")
+	check(cpu.state.next_event == 1 << 40, "reply due: a due reply held by SIF0 busy is no next event")
 	mem.dmac_stat &~= 1 << mem.DMA_SIF0
 	iop.sif_wake()
-	check(cpu.next_event == 4000, "reply due: clearing SIF0's D_STAT bit wakes the EE")
+	check(cpu.state.next_event == 4000, "reply due: clearing SIF0's D_STAT bit wakes the EE")
 	iop.sif_pump()
 	check(pumped(0x18), "reply due: then it is pumped")
 	send(&pkt, 0x19)
 	iop.sif.ee_buf = 0
 	kernel.update_next_event()
-	check(cpu.next_event == 1 << 40, "reply due: a due reply with no receive buffer is no next event")
+	check(cpu.state.next_event == 1 << 40, "reply due: a due reply with no receive buffer is no next event")
 	send_pkt(iop.SIF_CMD_CHANGE_SADDR, EE_BUF)
-	check(iop.sif.ee_buf == EE_BUF && cpu.next_event == 4000, "reply due: CHANGE_SADDR wakes the EE")
+	check(iop.sif.ee_buf == EE_BUF && cpu.state.next_event == 4000, "reply due: CHANGE_SADDR wakes the EE")
 	iop.sif_pump()
 	check(pumped(0x19), "reply due: then it is pumped")
 
@@ -2860,9 +2865,9 @@ test_reply_due :: proc() {
 	cpu.state.cop0[12] = (sr | 1) &~ 0x10000
 	send(&pkt, 0x1a)
 	kernel.run_events()
-	check(len(iop.sif.replies) == 1 && cpu.next_event == 1 << 40, "reply due: held under DI, no next event")
+	check(len(iop.sif.replies) == 1 && cpu.state.next_event == 1 << 40, "reply due: held under DI, no next event")
 	kernel.ei()
-	check(cpu.next_event == 4000, "reply due: EI sets the next event to now")
+	check(cpu.state.next_event == 4000, "reply due: EI sets the next event to now")
 	kernel.run_events()
 	cpu.state.cop0[12] = sr
 	check(pumped(0x1a) && len(iop.sif.replies) == 0, "reply due: then it is pumped")
@@ -2871,13 +2876,13 @@ test_reply_due :: proc() {
 	// the FIFO: a reply sent after it is not kept behind it.
 	cpu.state.cycles = 1000
 	r3000.state.cycles = 0
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	iop.sif_reply(0x21, 0, nil, hold = 5000)
-	check(len(iop.sif.replies) == 0 && len(iop.sif.held) == 1 && iop.sif_next_ee() == 6000 && cpu.next_event == 6000, "reply held: out of the FIFO, due after its hold, the EE's next event")
+	check(len(iop.sif.replies) == 0 && len(iop.sif.held) == 1 && iop.sif_next_ee() == 6000 && cpu.state.next_event == 6000, "reply held: out of the FIFO, due after its hold, the EE's next event")
 	cpu.state.cycles = 5999
 	iop.sif_pump()
 	kernel.update_next_event()
-	check(!pumped(0x21) && len(iop.sif.held) == 1 && cpu.next_event == 6000, "reply held: not pumped before its due")
+	check(!pumped(0x21) && len(iop.sif.held) == 1 && cpu.state.next_event == 6000, "reply held: not pumped before its due")
 	send(&pkt, 0x22)
 	iop.sif_pump()
 	check(pumped(0x22) && len(iop.sif.held) == 1, "reply held: a reply sent after it goes first")
@@ -2898,10 +2903,6 @@ test_reply_due :: proc() {
 	check(len(iop.sif.held) == 4 && cid(3) == 0x26 && iop.sif.held[3].due == 13000, "reply held: a server's answer after its read's due is due now")
 	drop_replies()
 	check(len(iop.sif.held) == 0 && iop.sif_next_ee() == max(u64), "reply held: dropped with the queue")
-	// The read time: 1 ms at least; a DVD at 4x reads 2705 sectors in about a second.
-	d := iop.cd_read_ee(2705)
-	check(iop.cd_read_ee(0) == iop.CD_READ_MIN_EE, "reply held: no sectors take the least read time")
-	check(iop.cd_disk_type() == iop.CD_DISK_PS2_DVD && d > cpu.EE_CLOCK * 99 / 100 && d < cpu.EE_CLOCK * 101 / 100, "reply held: 2705 DVD sectors take about 1 s")
 	fresh()
 }
 
@@ -2989,7 +2990,7 @@ test_rpc_own_loop :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	a: Asm
 	tb := imports(&a, "thbase", 4, 6, 20, 24)
 	sc := imports(&a, "sifcmd", 14, 17, 19, 20, 21)
@@ -3120,7 +3121,7 @@ test_rpc :: proc() {
 	defer drop_replies()
 	iop.sif_bind_retries = {}
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	// "modr": thread R serves RPC_SID with func, which logs fno and size;
 	// fno 2 waits on sem, fno 3 calls what sifcmd lacks; it returns buf,
 	// or 0 for fno 0.
@@ -3503,7 +3504,7 @@ test_rpc_self_remove :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	// "modv": thread V serves RPC_SID3 with func, which removes V's queue
 	// and returns 0.
 	a: Asm
@@ -3570,7 +3571,7 @@ test_rpc_client :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	EE_SRV :: 0x00100800
 	EE_DATA :: 0x00100c00
 	SID :: 0x200
@@ -5747,7 +5748,7 @@ test_fileio_getstat :: proc() {
 	hold := iop.sif.call_hold
 	iop.sif.call_hold = 0 // the RPC dispatcher's, which this direct call skips
 	cmd := len(iop.sif.held) == 1 ? ([^]u32)(raw_data(iop.sif.held[0].p))[2] : 0
-	check(cmd == iop.FILEIO_REPLY && iop.sif.held[0].due == now + iop.cd_read_ee(3), "disc read: the reply is held the drive's time for 3 sectors")
+	check(cmd == iop.FILEIO_REPLY && iop.sif.held[0].due == now + iop.CD_READ_EE, "disc read: the reply is held the drive's time for 3 sectors")
 	check(len(iop.sif.replies) == 0 && hold == iop.CD_ST_READ_EE, "disc read: none sent at once, the RPC_END held its round trip after")
 	drop_replies()
 }
@@ -5824,13 +5825,13 @@ test_cdvd_search_server :: proc() {
 	rw := ([^]u32)(raw_data(rbuf[:]))
 	rw[0], rw[1], rw[2] = 23, 2, READ_DEST
 	check(ncmd(1, rbuf[:], 0x18), "stream: a Read to compare against")
-	check(iop.sif.call_hold == iop.cd_read_ee(2), "stream: the Read holds its RPC_END for the drive's time")
+	check(iop.sif.call_hold == iop.CD_READ_EE, "stream: the Read holds its RPC_END for the drive's time")
 	iop.sif.call_hold = 0
 	// ReadIOPm (N-command 0x0d) reads the same sectors into IOP memory.
 	IOP_DEST :: 0x00100000
 	rw[0], rw[1], rw[2] = 23, 2, IOP_DEST
 	check(ncmd(0x0d, rbuf[:], 0x18) && rw[0] == 1, "ReadIOPm: answers 1")
-	check(iop.sif.call_hold == iop.cd_read_ee(2), "ReadIOPm: holds its RPC_END for the drive's time")
+	check(iop.sif.call_hold == iop.CD_READ_EE, "ReadIOPm: holds its RPC_END for the drive's time")
 	iop.sif.call_hold = 0
 	same_iop := true
 	for i in u32(0) ..< 2 * 2048 {same_iop &&= iop.iop_ram[IOP_DEST + i] == mem.ram_slice(READ_DEST + i, 1)[0]}
@@ -5866,7 +5867,7 @@ test_cdvd_search_server :: proc() {
 	nw[0], nw[1], nw[2], nw[3] = 0, 0, 0, 6
 	send_pkt(iop.SIF_CMD_RPC_CALL, 41, 0, 0, 0, 9, 0x14, 0, 0, 0, nsd)
 	held_word :: proc(i, w: int) -> u32 {return ([^]u32)(raw_data(iop.sif.held[i].p))[w]}
-	read_due := 1000 + iop.cd_read_ee(2)
+	read_due: u64 = 1000 + iop.CD_READ_EE
 	check(nsd != 0 && len(iop.sif.replies) == 0 && len(iop.sif.held) == 2, "stream: a Read and the stream call after it are both held")
 	check(held_word(0, 4) == 40 && held_word(1, 4) == 41 && iop.sif.held[0].due == read_due && iop.sif.held[1].due == read_due, "stream: the stream call is due with the Read, after it")
 	ee_buf := iop.sif.ee_buf
@@ -6414,7 +6415,7 @@ test_sdr_thread :: proc() {
 	drop_replies()
 	defer drop_replies()
 	cpu.state.cycles = 0
-	cpu.next_event = 1 << 40
+	cpu.state.next_event = 1 << 40
 	EE_RECV :: 0x00100400
 	// The EE client every call is made from, which the rows name.
 	EE_CLIENT :: 0x00100600
@@ -8223,6 +8224,158 @@ test_mc_get_info_reboot :: proc() {
 	check(info(0) == -1 && info(0) == 0 && info(1) == -1, "mc getinfo: an IOP reset makes each card new again")
 }
 
+sd_loaded, mcs_loaded, mcs_back: bool // not emulated state
+sd_snap, mcs_snap: core.Snapshot
+
+// A state file names an open disc file under disc_dir by its path: with the
+// host files closed, as in a new process, a read reopens the path for the
+// same bytes. A load whose file cannot reopen is refused before anything is
+// put in place; a read of a file gone reads 0 (and says so once); the file
+// back, the fd reads on where it was.
+test_state_disc :: proc() {
+	REPLY :: 0x00100800
+	DST :: 0x00101000
+	MARK :: 0x00100c00
+	dir, err := os.make_directory_temp("", "ps_iop_state_disc_*", context.allocator)
+	if err != nil {
+		check(false, "state disc: no temp directory")
+		return
+	}
+	defer os.remove_all(dir)
+	saved := iop.disc_dir
+	defer iop.disc_dir = saved
+	iop.disc_dir = dir
+	defer iop.disc_host_close() // before the directory is removed
+	iop.disc_image_close()
+	data: [4096]u8
+	for &b, i in data {b = u8(i * 7 + 3)}
+	file := fmt.tprintf("%s/A.BIN", dir)
+	gone := fmt.tprintf("%s/A.OLD", dir)
+	state := fmt.tprintf("%s/s.state", dir)
+	_ = os.write_entire_file(file, data[:])
+	iop.fileio_reset()
+	fio := iop.sif.servers[0x80000001]
+	init: [8]u8
+	(^u32)(&init[0])^ = REPLY
+	check(fio(255, init[:], 8), "state disc: fileio init answers")
+	open: [0x420]u8
+	(^u32)(&open[12])^ = 1 // O_RDONLY in the IOP's ioman
+	copy(open[0x14:], `cdrom0:\A.BIN;1`)
+	check(fio(0, open[:], 0x420), "state disc: open answers")
+	fd := mem.rd32(REPLY + 0x10)
+	read :: proc(fio: iop.Rpc_Server, fd, n: u32) -> i32 {
+		b: [0x20]u8
+		w := ([^]u32)(raw_data(b[:]))
+		w[3], w[4], w[5] = fd, DST, n
+		check(fio(2, b[:], 0x20), "state disc: read answers")
+		return i32(mem.rd32(REPLY + 0x10))
+	}
+	check(i32(fd) >= 0 && read(fio, fd, 16) == 16 && slice.equal(mem.ram_slice(DST, 16), data[:16]), "state disc: the file opens and reads")
+	iop.disc_host_close()
+	check(read(fio, fd, 16) == 16 && slice.equal(mem.ram_slice(DST, 16), data[16:32]), "state disc: the host file closed, a read reopens the path, the same bytes")
+
+	mem.wr32(MARK, 1)
+	core.snap_op, core.state_path = .State_Save, state
+	core.snap_yield()
+	check(!sd_loaded, "state disc: the load with the file gone is refused")
+	check(os.exists(state), "state disc: the state file written")
+	mem.wr32(MARK, 2)
+	check(os.rename(file, gone) == nil, "state disc: the file moved away")
+	iop.disc_host_close()
+	if !sd_loaded {
+		sd_loaded = true
+		core.snap_op, core.state_path = .State_Load, state
+		core.snap_yield()
+	}
+	check(mem.rd32(MARK) == 2, "state disc: a refused load leaves the state as it was")
+	check(read(fio, fd, 16) == 0 && read(fio, fd, 16) == 0, "state disc: a read of the file gone reads 0")
+	check(os.rename(gone, file) == nil, "state disc: the file back")
+	check(read(fio, fd, 16) == 16 && slice.equal(mem.ram_slice(DST, 16), data[32:48]), "state disc: the file back, the fd reads on from where it was")
+	cl: [0x20]u8
+	(^u32)(&cl[12])^ = fd
+	check(fio(1, cl[:], 0x20) && i32(mem.rd32(REPLY + 0x10)) == 0, "state disc: the fd closes")
+	iop.fileio_reset()
+	drop_replies()
+}
+
+// mcserv over a temp mc_root: after a save state whose card differs from
+// the host directory's, guest writes go to memcard0.state-<vblank> and the
+// directory keeps its bytes; after a save state whose card is the
+// directory's, writes go to the directory again.
+test_mc_side :: proc() {
+	SRC :: 0x00110000
+	dir, err := os.make_directory_temp("", "ps_iop_mc_side_*", context.allocator)
+	if err != nil {
+		check(false, "mc side: no temp directory")
+		return
+	}
+	defer os.remove_all(dir)
+	root := iop.mc_root
+	defer iop.mc_root = root
+	iop.mc_root = dir
+	host := fmt.tprintf("%s/memcard0", dir)
+	host_a := fmt.tprintf("%s/SAVE/A", host)
+	mc :: proc(fno: u32, w: []u32, name := "") -> i32 {
+		buf: [0x420]u8
+		ww := ([^]u32)(raw_data(buf[:]))
+		for v, i in w {ww[i] = v}
+		if name != "" {copy(buf[0x14:], name)}
+		check(iop.sif.servers[0x80000400](fno, buf[:], 0x420), "mc side: served")
+		return i32(ww[0])
+	}
+	// Opens /SAVE/A on port 0 (made if new), writes s at its start, closes.
+	put :: proc(s: string) -> bool {
+		h := mc(2, {0, 0, iop.MC_CREAT | iop.MC_RDWR}, "/SAVE/A")
+		if h < 0 {return false}
+		copy(mem.ram_slice(SRC, u32(len(s))), s)
+		n := mc(6, {u32(h), 0, 0, u32(len(s)), 0, 0, SRC})
+		return n == i32(len(s)) && mc(3, {u32(h)}) == iop.MC_OK
+	}
+	text :: proc(path: string) -> string {
+		b, _ := os.read_entire_file(path, context.temp_allocator)
+		return string(b)
+	}
+	// The side copies of port 0 in dir.
+	sides :: proc(dir: string) -> (names: [dynamic]string) {
+		names = make([dynamic]string, context.temp_allocator)
+		infos, _ := core.read_dir(dir, context.temp_allocator)
+		for fi in infos {if strings.has_prefix(fi.name, "memcard0.state-") {append(&names, fi.fullpath)}}
+		return
+	}
+	check(mc(2, {0, 0, iop.MC_CREATE_DIR}, "/SAVE") == iop.MC_OK && put("AAAA"), "mc side: /SAVE/A made")
+	check(text(host_a) == "AAAA", "mc side: the write reaches the host directory")
+
+	mcs_snap.id = 0
+	core.snap_op, core.snap_target = .Save, &mcs_snap
+	core.snap_yield()
+	if !mcs_loaded {
+		check(put("BBBB") && text(host_a) == "BBBB", "mc side: written after the save, on the host")
+		mcs_loaded = true
+		core.snap_op, core.snap_target = .Load, &mcs_snap
+		core.snap_yield()
+	}
+	before, _ := core.read_dir(host, context.temp_allocator)
+	check(put("CCCC"), "mc side: written after the load")
+	side := sides(dir)
+	check(text(host_a) == "BBBB", "mc side: the host directory's file keeps its bytes")
+	after, _ := core.read_dir(host, context.temp_allocator)
+	check(len(before) == len(after), "mc side: the host directory gains no entry")
+	check(len(side) == 1 && text(fmt.tprintf("%s/SAVE/A", side[0])) == "CCCC", "mc side: the write goes to memcard0.state-<vblank>, the whole card")
+
+	// The side copy taken as the host card: a state whose card is the
+	// directory's writes to the directory.
+	check(os.remove_all(host) == nil && os.rename(side[0], host) == nil, "mc side: the side copy taken as the host card")
+	mcs_snap.id = 0
+	core.snap_op, core.snap_target = .Save, &mcs_snap
+	core.snap_yield()
+	if !mcs_back {
+		mcs_back = true
+		core.snap_op, core.snap_target = .Load, &mcs_snap
+		core.snap_yield()
+	}
+	check(put("DDDD") && text(host_a) == "DDDD" && len(sides(dir)) == 0, "mc side: a state whose card is the host's writes to the host card")
+}
+
 test_mc2 :: proc() {
 	A :: 0x00110000
 	B :: 0x00118000
@@ -8564,4 +8717,62 @@ test_mc2 :: proc() {
 	check(os.remove(path0) == nil && os.remove(path1) == nil, "mc2: images removed")
 	iop.mcraw_init()
 	iop.mcraw[0].present = false
+}
+
+FMOD_FSB :: 0x1e0000 // an FSB3 bank in IOP RAM, for FSOUND_LOADMEMORY
+
+// FMOD's Sample_Free (op 0x0b) of a stream's subsound sample leaves it to the
+// stream, which still reads it: its name still answers and the stream stops.
+// A load takes a new slot, not the stream's, and a load at the stream's
+// slot index takes the slot but not the stream's sample. Stream_Close frees
+// the stream's own sample and clears no slot another sample has taken.
+test_fmod_stream_sample :: proc() {
+	fresh()
+	drop_replies()
+	// One mono VAG subsound of 28 frames, one 16-byte block.
+	b := iop.iop_mem(FMOD_FSB, 24 + 0x40 + 16)
+	slice.zero(b)
+	copy(b, "FSB3")
+	endian.put_u32(b[4:], .Little, 1)
+	endian.put_u32(b[8:], .Little, 0x40)
+	endian.put_u32(b[12:], .Little, 16)
+	h := b[24:]
+	endian.put_u16(h, .Little, 0x40)
+	copy(h[2:], "sub")
+	endian.put_u32(h[32:], .Little, 28)
+	endian.put_u32(h[36:], .Little, 16)
+	endian.put_u32(h[44:], .Little, 27)
+	endian.put_u32(h[48:], .Little, 0x800000) // FSOUND_VAG
+	endian.put_u32(h[52:], .Little, 48000)
+	endian.put_u16(h[62:], .Little, 1)
+	// An fmod packet: op at +0x14, a reply wanted (+0x18), payload at +0x20;
+	// the result comes back in word 8.
+	fm :: proc(op: u32, args: ..u32) -> u32 {
+		w := make([dynamic]u32, context.temp_allocator)
+		append(&w, 0, op, 1, 0)
+		append(&w, ..args)
+		send_pkt(0x10, ..w[:])
+		r := len(iop.sif.replies) == 1 ? reply_word(0, 8) : 0xdeadbeef
+		drop_replies()
+		return r
+	}
+	n := u32(len(b))
+	check(fm(0x00, 0, 8, 0, 0) == 1, "fmod: init")
+	st := fm(0x1c, 0x1234, FMOD_FSB, 0x8000, 0, n)
+	check(st & 0xff000000 == 0x5c000000, "fmod: a stream opens from memory")
+	sh := fm(0x53, st, 0)
+	check(sh & 0xff000000 == 0x5a000000, "fmod: the stream's subsound has a sample handle")
+	fm(0x0b, sh)
+	check(fm(0x14, sh) == 1, "fmod: a free of a stream's subsound leaves it to the stream")
+	check(fm(0x1f, st) == 1, "fmod: the stream stops after it")
+	s2 := fm(0x09, 0xffffffff, FMOD_FSB, 0x8000, 0, n)
+	check(s2 & 0xff000000 == 0x5a000000 && s2 != sh, "fmod: a load takes a new slot, not the stream's")
+	check(fm(0x09, sh &~ 0xff000000, FMOD_FSB, 0x8000, 0, n) == sh, "fmod: a load at the stream's slot index takes the slot")
+	fm(0x20, st)
+	check(fm(0x14, s2) == 1 && fm(0x14, sh) == 1, "fmod: Stream_Close frees no sample but its own")
+	fm(0x0b, sh)
+	check(fm(0x14, sh) == 0, "fmod: a free of a plain sample frees it")
+	fm(0x01)
+	iop.fmod_vblank()
+	drop_replies()
 }

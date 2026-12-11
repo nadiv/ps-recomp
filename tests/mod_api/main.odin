@@ -42,6 +42,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "ps:core"
+import "ps:tests/capture"
 import cpu "ps:psx/cpu"
 import "ps:recomp/mips"
 import "ps:recomp/r3000"
@@ -264,7 +265,7 @@ build :: proc(tmp, header, script, game: string) {
 @(private = "file")
 build_odin :: proc(tmp: string, want: [core.Mod_Hook_Kind]core.Mod_Key) {
 	if !have_tools({"llc"}) {return}
-	state, _, _, err := os.process_exec({command = {"odin", "version"}}, context.temp_allocator)
+	state, _, _, err := capture.exec({command = {"odin", "version"}}, context.temp_allocator)
 	if err != nil || !state.exited || state.exit_code != 0 {
 		fmt.println("mod_api: skip build: no odin")
 		return
@@ -305,7 +306,7 @@ build_odin :: proc(tmp: string, want: [core.Mod_Hook_Kind]core.Mod_Key) {
 // does not.
 have_tools :: proc(tools: []string) -> bool {
 	for tool in tools {
-		state, _, _, err := os.process_exec({command = {tool, "--version"}}, context.temp_allocator)
+		state, _, _, err := capture.exec({command = {tool, "--version"}}, context.temp_allocator)
 		if err != nil || !state.exited || state.exit_code != 0 {
 			fmt.printfln("mod_api: skip build: no %s", tool)
 			return false
@@ -322,7 +323,7 @@ build_run :: proc(tmp, name, origin: string, from := DIR, api := "api", ext := "
 	src, _ := os.read_entire_file(fmt.tprintf("%s/%s.%s", from, name, ext), context.temp_allocator)
 	write(dir, fmt.tprintf("%s.%s", name, ext), src)
 	cmd := []string{"sh", "mods/build.sh", join({tmp, api}), dir, "--origin", origin}
-	state, _, e, err := os.process_exec({command = cmd[:origin == "" ? 4 : 6]}, context.temp_allocator)
+	state, _, e, err := capture.exec({command = cmd[:origin == "" ? 4 : 6]}, context.temp_allocator)
 	if err != nil || !state.exited {return -1, fmt.tprint(err), dir}
 	return state.exit_code, string(e), dir
 }

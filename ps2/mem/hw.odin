@@ -67,7 +67,7 @@ dma_addr :: #force_inline proc(a: u32) -> u32 {
 intc_raise :: proc(n: u32) {
 	intc_stat |= 1 << n
 	intc_pending |= 1 << n
-	if !cpu.in_interrupt {cpu.next_event = cpu.state.cycles}
+	if !cpu.in_interrupt {cpu.state.next_event = cpu.state.cycles}
 }
 
 // Write GS IMR (the register or GsPutIMR). A CSR event that was masked
@@ -83,7 +83,7 @@ dma_finish :: proc(ch: u32) {
 	chcr := dma_reg(ch, 0)
 	chcr^ &~= 0x100
 	dmac_stat |= 1 << ch
-	if !cpu.in_interrupt {cpu.next_event = cpu.state.cycles}
+	if !cpu.in_interrupt {cpu.state.next_event = cpu.state.cycles}
 }
 
 // T_MODE bits.
@@ -162,7 +162,7 @@ timer_schedule :: proc(n: u32, from: u64) {
 	}
 	if mode & T_OVFE != 0 {next = min(next, wrap)}
 	timer_next[n] = timer_origin[n] + next * div
-	if !cpu.in_interrupt {cpu.next_event = min(cpu.next_event, timer_next[n])}
+	if !cpu.in_interrupt {cpu.state.next_event = min(cpu.state.next_event, timer_next[n])}
 }
 
 // Run the timer events due by now: set the flags their T_MODE asks for,

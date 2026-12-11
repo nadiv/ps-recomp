@@ -62,27 +62,27 @@ V :: core.NATIVE_VERSION
 test_blob :: proc(dir: string) {
 	check(core.COMMIT == "dev", "a test build is dev")
 	check(!core.blob_cached(dir, "abc"), "no blob cached")
-	check(core.blob_store(dir, blob(V, core.NATIVE_ARCH), "abc"), "store")
+	check(core.blob_store(dir, blob(V, core.NATIVE_BLOB_ARCH), "abc"), "store")
 	check(core.blob_cached(dir, "abc"), "blob cached")
 	check(!core.blob_cached(dir, "abd"), "blob of another commit")
 	check(!core.blob_cached(dir, "dev"), "blob for a dev build")
 	key, err := os.read_entire_file(core.disc_path(dir, .Native_Key, context.temp_allocator), context.temp_allocator)
 	check(err == nil && string(key) == fmt.tprintf("%d abc\n", V), "key")
-	check(core.blob_store(dir, blob(V, core.NATIVE_ARCH), "dev"), "store from a dev build")
+	check(core.blob_store(dir, blob(V, core.NATIVE_BLOB_ARCH), "dev"), "store from a dev build")
 	check(!core.blob_cached(dir, "dev"), "dev blob for a dev build")
-	other_arch := core.NATIVE_ARCH == 1 ? u32(3) : u32(1)
-	bad := [][]u8{blob(V, other_arch), blob(V + 1, core.NATIVE_ARCH), blob(V, core.NATIVE_ARCH)[:8]}
+	other_arch := core.NATIVE_BLOB_ARCH == 1 ? u32(3) : u32(1)
+	bad := [][]u8{blob(V, other_arch), blob(V + 1, core.NATIVE_BLOB_ARCH), blob(V, core.NATIVE_BLOB_ARCH)[:8]}
 	for b, i in bad {
 		check(core.blob_store(dir, b, "abc"), "store")
 		check(!core.blob_cached(dir, "abc"), fmt.tprintf("bad blob %d", i))
 	}
 	// A blob whose key is gone is not cached.
-	check(core.blob_store(dir, blob(V, core.NATIVE_ARCH), "abc"), "store")
+	check(core.blob_store(dir, blob(V, core.NATIVE_BLOB_ARCH), "abc"), "store")
 	check(os.remove(core.disc_path(dir, .Native_Key, context.temp_allocator)) == nil, "remove key")
 	check(!core.blob_cached(dir, "abc"), "blob with no key")
 	// A learned blob is cached for the records it was compiled from too,
 	// apart from the native one.
-	check(core.blob_store(dir, blob(V, core.NATIVE_ARCH), "abc", .Learned, "r1"), "store learned")
+	check(core.blob_store(dir, blob(V, core.NATIVE_BLOB_ARCH), "abc", .Learned, "r1"), "store learned")
 	check(core.blob_cached(dir, "abc", .Learned, "r1"), "learned blob cached")
 	check(!core.blob_cached(dir, "abc", .Learned, "r2"), "learned blob of other records")
 	check(!core.blob_cached(dir, "abd", .Learned, "r1"), "learned blob of another commit")

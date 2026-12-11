@@ -14,14 +14,16 @@ foreign system {
 	sys_icache_invalidate :: proc "c" (start: rawptr, len: uint) ---
 }
 
-// `code` copied into new memory that can run.
-map_code :: proc(code: []u8) -> rawptr {
+// `code` copied into new memory that can run, with slots written at
+// slots_at as code_slots does.
+map_code :: proc(code: []u8, slots: []u64 = nil, slots_at := 0) -> rawptr {
 	jit := transmute(posix.Map_Flags)i32(darwin.MAP_JIT)
 	page := posix.mmap(nil, uint(code_size(len(code))), {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS} + jit)
 	ensure(page != posix.MAP_FAILED, "code memory")
 	// arm64: this thread's MAP_JIT pages are writable until re-protected.
 	when ODIN_ARCH == .arm64 {pthread_jit_write_protect_np(0)}
 	copy(([^]u8)(page)[:len(code)], code)
+	code_slots(([^]u8)(page)[:len(code)], slots, slots_at)
 	when ODIN_ARCH == .arm64 {pthread_jit_write_protect_np(1)}
 	sys_icache_invalidate(page, len(code))
 	return page

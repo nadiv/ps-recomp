@@ -11,7 +11,7 @@
 // (a register read, a syscall, the interpreter, COP0 Count, run_events),
 // one pass of the loop took d cycles and left everything as it found it, so
 // each pass after it does the same until an event runs; and only an event
-// (cycles reaching cpu.next_event, then run_events) changes what the loop
+// (cycles reaching cpu.state.next_event, then run_events) changes what the loop
 // sees, as every deadline the EE has is in next_event. The probe then adds
 // the passes that end before next_event at once: n passes of d cycles, with
 // n the most for which cycles + n*d <= next_event - 1. Every events check
@@ -122,9 +122,9 @@ spin_probe :: proc(site: u32) {
 		dirty := cpu.spin_dirty
 		same :=
 			own &&
-			runtime.memory_equal(&cpu.state, &spin.cpu, cpu.STATE_BYTES) &&
+			runtime.memory_equal(&cpu.state.r, &spin.cpu.r, cpu.STATE_BYTES) &&
 			runtime.memory_equal(&vu.vu0, &spin.vu0, VU_BYTES)
-		now, next := cpu.state.cycles, cpu.next_event
+		now, next := cpu.state.cycles, cpu.state.next_event
 		d := now - spin.cycles
 		rotated := dirty & cpu.SPIN_ROTATE != 0
 		skip := same && dirty &~ cpu.SPIN_ROTATE == 0 && d > 0 && now < next && !cpu.in_interrupt && next != max(u64)
@@ -151,7 +151,7 @@ spin_probe :: proc(site: u32) {
 		spin_tick = spin.back
 		return
 	}
-	if cpu.in_interrupt || cpu.next_event == max(u64) || mem.watch_len != 0 || !kernel.spin_flat_save() {
+	if cpu.in_interrupt || cpu.state.next_event == max(u64) || mem.watch_len != 0 || !kernel.spin_flat_save() {
 		spin_tick = spin.back
 		return
 	}

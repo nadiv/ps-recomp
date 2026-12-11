@@ -255,11 +255,11 @@ put :: proc(at: u32, words: []u32) {
 @(private = "file")
 call :: proc(entry: u32, a0: u32 = 0, a1: u32 = 0) -> (u32, bool) {
 	cpu.state.r = {}
-	cpu.state.r[29].d[0], cpu.state.r[31].d[0] = u64(SP), u64(RA)
-	cpu.state.r[4].d[0], cpu.state.r[5].d[0] = u64(a0), u64(a1)
+	cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = u64(SP), u64(RA)
+	cpu.reg(&cpu.state.r, 4).d[0], cpu.reg(&cpu.state.r, 5).d[0] = u64(a0), u64(a1)
 	calls := cpu.learned_calls
 	cpu.call(entry)
-	return u32(cpu.state.r[2].d[0]), cpu.learned_calls != calls
+	return u32(cpu.reg(&cpu.state.r, 2).d[0]), cpu.learned_calls != calls
 }
 
 // cpu.trap_hook here: the pc of the last BREAK run, 0 for none.
@@ -335,7 +335,7 @@ main :: proc() {
 		os.exit(2)
 	}
 	ps2.init()
-	cpu.next_event = max(u64)
+	cpu.state.next_event = max(u64)
 	put(A1, {PUSH_1, PUSH_2, jal(B), NOP, LOAD_RA, addiu_v0(2, 1), JR_RA, POP})
 	put(A2, {PUSH_1, PUSH_2, jal(L), NOP, LOAD_RA, JR_RA, POP})
 	put(A3, {PUSH_1, PUSH_2, jal(N), NOP, LOAD_RA, JR_RA, POP})

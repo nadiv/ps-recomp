@@ -177,16 +177,14 @@ Iop_Thread :: struct {
 	flat:                   Iop_Flat,
 }
 
-// A thread's flat run under FLAT, and what its resume owes; empty otherwise.
-when core.FLAT {
-	Iop_Flat :: struct {
-		run:  ^r3000.Flat_Ctx `snap:"own"`, // emu heap; nil until it first runs
-		wait: bool, // it stopped in th_wait
-		v0:   bool, // its resume puts the wait's wake in v0 (th_flat_stopped)
-		post: bool, // its resume owes an HLE call's yield to a better thread
-	}
-} else {
-	Iop_Flat :: struct {}
+// A thread's flat run under FLAT, and what its resume owes. A native build
+// fills it only from a FLAT build's state file, and turns it into the
+// thread's coroutine at once (th_cross_resume).
+Iop_Flat :: struct {
+	run:  ^r3000.Flat_Ctx `snap:"own"`, // emu heap; nil until it first runs
+	wait: bool, // it stopped in th_wait
+	v0:   bool, // its resume puts the wait's wake in v0 (th_flat_stopped)
+	post: bool, // its resume owes an HLE call's yield to a better thread
 }
 
 Iop_Sema :: struct {
@@ -268,13 +266,14 @@ when core.FLAT {
 	th_loader: ^core.Coroutine
 }
 
-// FLAT: the handlers' flat run (th_intr_flat), emu heap.
-when core.FLAT {
-	@(private = "file")
-	th_intr_flat: struct {
-		run: ^r3000.Flat_Ctx `snap:"own"`,
-	}
+// FLAT: the handlers' flat run (th_intr_flat), emu heap. A native build
+// reads it only from a FLAT build's state file (th_cross_resume).
+@(private = "file")
+th_intr_flat: struct {
+	run: ^r3000.Flat_Ctx `snap:"own"`,
+}
 
+when core.FLAT {
 	// Drops the handlers' run, as co_kill drops the handler coroutine: the
 	// calls still on it never return (r3000.flat_free). The next handler
 	// makes a new one.
@@ -291,7 +290,7 @@ when core.FLAT {
 // run is its Iop_Flat, in iop_sched; the runs themselves are on the emu
 // heap.
 th_snap :: proc() {
-	when core.FLAT {core.snap_add(&th_intr_flat)}
+	core.snap_add_flat(&th_intr_flat)
 }
 
 // Test-facing (tests/ps2_iop's coroutines), as th_intr_flat.run is file
@@ -304,6 +303,177 @@ th_flat_runs :: proc() -> (n: int) {
 		if th_intr_flat.run != nil {n += 1}
 	}
 	return
+}
+
+// Why the flat runs a FLAT build's state file loaded into a native build
+// holds are none this build goes on from (th_cross_resume), or "": a
+// handler's run not ended, a game task's, or records th_cross_go cannot
+// rebuild. Host code open in a run is an HLE call that stopped (on top), or
+// one that went on as a continuation this build knows (th_cross_cont), right
+// above it.
+th_cross_refuse :: proc() -> (why: string, id: u32) {
+	if x := th_intr_flat.run; x != nil && !x.ended {return "an IOP handler's run was open", 0}
+	for t in iop_sched.threads {
+		x := t.flat.run
+		if x == nil {continue}
+		if x.task {return "an IOP game task's run was open", t.id}
+		if int(x.depth) > len(x.frames) {return "an IOP run's call records are cut short", t.id}
+		fs := x.frames[:x.depth]
+		for f, i in fs {
+			switch {
+			case f.kind == .Task:
+				return "an IOP game task's call was open", t.id
+			case f.kind == .Cont:
+				if i == 0 || !fs[i - 1].host {return "an IOP continuation with no host call under it", t.id}
+				if u32(f.slot) >= x.hosts {return "an IOP continuation past the run's", t.id}
+				switch x.host[f.slot].tag {
+				case FLAT_RPC_LOOP, FLAT_SDR_SERVE, FLAT_RPC_EXEC:
+				case:
+					return "an IOP continuation of a kind this build does not resume", t.id
+				}
+			case f.host:
+				if i + 1 < len(fs) && fs[i + 1].kind != .Cont {return "IOP host code was open under guest code", t.id}
+			}
+		}
+	}
+	return "", 0
+}
+
+when !core.FLAT {
+	// One IOP thread's flat run, copied out before the load lets go of it
+	// (th_cross_resume); on the emulated heap, as the coroutine that reads it.
+	@(private = "file")
+	Th_Cross :: struct {
+		id:        u32,
+		pc:        u32,
+		frame_ret: u32,
+		enter:     bool,
+		// What the run's resume owed (Iop_Flat).
+		v0, post:  bool,
+		frames:    []r3000.Flat_Frame,
+		host:      [r3000.FLAT_HOST]r3000.Flat_Host,
+	}
+
+	// Makes each IOP thread's coroutine from the flat run a FLAT build's
+	// state file left it, and lets go of the runs: the threads with none
+	// start at their entry, as th_main does. The handlers' run (ended:
+	// th_cross_refuse) the load frees with the other FLAT-only state.
+	th_cross_resume :: proc() {
+		s := &iop_sched
+		s.intr_co = nil
+		th_loader = nil
+		for &t in s.threads {
+			t.co = nil
+			x := t.flat.run
+			if x == nil {continue}
+			// The record and its frames are the coroutine's own
+			// (co_create_owned): co_kill frees them, even when the thread
+			// is deleted before its run returns.
+			head := (size_of(Th_Cross) + 15) &~ 15
+			t.co = core.co_create_owned(th_cross_main, head + int(x.depth) * size_of(r3000.Flat_Frame), core.emu_allocator())
+			c := (^Th_Cross)(t.co.arg)
+			c^ = {
+				id        = t.id,
+				pc        = x.pc,
+				frame_ret = x.frame_ret,
+				enter     = x.enter,
+				v0        = t.flat.v0,
+				post      = t.flat.post,
+				host      = x.host,
+			}
+			if x.depth > 0 {
+				c.frames = ([^]r3000.Flat_Frame)(uintptr(c) + uintptr(head))[:x.depth]
+				copy(c.frames, x.frames[:x.depth])
+			}
+			// The run's own blocks: the IOP's shadow stacks are on the emu
+			// heap (r3000 flat_allocator). Their LEARN runs are not ended.
+			delete(x.frames, core.emu_allocator())
+			free(x, core.emu_allocator())
+			t.flat = {}
+		}
+	}
+
+	// A thread's coroutine after a FLAT build's state loaded: what the run's
+	// resume owed (th_flat_run), then its calls (th_cross_go), then
+	// ExitThread, as th_main's.
+	@(private = "file")
+	th_cross_main :: proc(arg: rawptr) {
+		c := (^Th_Cross)(arg)
+		id := c.id
+		t := th_find(id)
+		th_restore(t)
+		r3000.frame_ret, r3000.tail_depth, r3000.interp_top = 0, 0, nil
+		if c.v0 {r3000.state.r[2] = t.wake}
+		if c.post && iop_sched.resched {th_preempt()}
+		th_cross_go(c, th_find(id).jumped)
+		// c is the coroutine's own (co_create_owned): co_kill frees it.
+		th_exit()
+	}
+
+	// c's calls, innermost first, as th_main's longjmp resume runs a thread:
+	// a run of guest records goes on at its pc as one jump (th_cross_jump),
+	// each `jr $ra` in it a jump to the $ra the guest stack gave back, until
+	// the run's outermost call returns. Under it is host code: an HLE call
+	// that returns to its link, or a continuation that goes on as the native
+	// code it stands for (th_cross_cont). The thread's first call's return
+	// ends it. jumped: a longjmp restarted the thread (th_longjmp).
+	@(private = "file")
+	th_cross_go :: proc(c: ^Th_Cross, jumped: bool) {
+		if c.enter {
+			// The run's first call is owed: th_main's.
+			if jumped {th_cross_jump(c.pc, 0)} else {r3000.call(c.pc)}
+			return
+		}
+		fs := c.frames
+		k := len(fs)
+		pc := c.pc
+		for k > 0 {
+			j := k
+			for j > 0 && !fs[j - 1].host && fs[j - 1].kind != .Cont {j -= 1}
+			if j < k {
+				// frame_ret while record j's callee runs: the next record
+				// saved it, or the run did on top.
+				th_cross_jump(pc, fs[j + 1].outer if j + 1 < len(fs) else c.frame_ret)
+				if j == 0 {return}
+				k = j
+			}
+			k -= 1
+			f := fs[k]
+			if f.kind == .Cont {
+				th_cross_cont(&c.host[f.slot])
+				continue
+			}
+			// An HLE call returns: to its link, or, a tail call, where $ra
+			// says. The thread's first call ends it.
+			if f.kind == .Base {return}
+			pc = f.ret if f.kind == .Call else r3000.state.r[31]
+		}
+	}
+
+	// Go on at pc until a return to bound, frame_ret meanwhile.
+	@(private = "file")
+	th_cross_jump :: proc(pc, bound: u32) {
+		r3000.frame_ret = bound
+		for p := pc; p != bound; p = r3000.state.r[31] {
+			r3000.jump_unknown(0, p)
+		}
+	}
+
+	// The native code continuation h stands for goes on from where its last
+	// step left it, then its HLE call returns (hle_return).
+	@(private = "file")
+	th_cross_cont :: proc(h: ^r3000.Flat_Host) {
+		switch h.tag {
+		case FLAT_RPC_LOOP:
+			rpc_loop_cross(h)
+		case FLAT_SDR_SERVE:
+			sdr_serve_cross(h)
+		case FLAT_RPC_EXEC:
+			rpc_exec_cross(h)
+		case:
+			r3000.fatal("iop: flat continuation %d resumed", h.tag)
+		}
+	}
 }
 
 // FLAT: an IOP run is live. Never at an EE frame boundary, where the IOP
@@ -520,7 +690,7 @@ iop_sync :: proc(now: u64) {
 // handling events, which ends with update_next_event.
 iop_wake_set :: proc() {
 	iop_wake_ee = iop_next_ee()
-	if !cpu.in_interrupt {cpu.next_event = min(cpu.next_event, iop_wake_ee)}
+	if !cpu.in_interrupt {cpu.state.next_event = min(cpu.state.next_event, iop_wake_ee)}
 }
 
 // The EE cycle the IOP next has work at, as iop_wake_set takes it: at once

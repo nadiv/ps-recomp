@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "ps:core"
+import "ps:tests/capture"
 import ps2_host "ps:ps2/host"
 import "ps:ps2/kernel"
 import psx_cpu "ps:psx/cpu"
@@ -44,7 +45,7 @@ run :: proc(name: string) -> bool {
 	state: os.Process_State
 	out, errs: []u8
 	if err == nil {
-		state, out, errs, err = os.process_exec({command = {self, name}}, context.temp_allocator)
+		state, out, errs, err = capture.exec({command = {self, name}}, context.temp_allocator)
 	}
 	if err != nil {
 		fmt.eprintfln("FAIL host_frames %s: cannot run the child: %v", name, err)

@@ -143,6 +143,17 @@ a64_state_store :: proc(a: ^Asm, off: u32, src: Reg) {
 	ldst(a, 0xb9000000, A64_REG[src], S, off, 4)
 }
 
+a64_state64_cond :: proc(a: ^Asm, c: Cond, dst: Reg, x, y: u32, zero: bool) {
+	ldst(a, 0xf9400000, T0, S, x, 8) // ldr x12
+	if zero {
+		rrr(a, 0xeb00001f, 0, T0, ZR) // cmp x12, xzr
+	} else {
+		ldst(a, 0xf9400000, T1, S, y, 8) // ldr x13
+		rrr(a, 0xeb00001f, 0, T0, T1) // cmp x12, x13
+	}
+	emit32(a, 0x1a9f07e0 | (CC[c] ~ 1) << 12 | A64_REG[dst]) // cset wd, c
+}
+
 a64_state_add64 :: proc(a: ^Asm, off: u32, v: u32, sub: bool) {
 	ldst(a, 0xf9400000, T0, S, off, 8)
 	if v < 4096 {
@@ -297,6 +308,9 @@ a64_vec_op :: proc(a: ^Asm, op: Vop, dst, src: Vreg) {
 		.Narrow   = 0x0e616800, // fcvtn .2s, .2d, then fcvtn2 .4s, .2d
 		.Fmul64   = 0x6e60dc00, // fmul .2d
 		.Lt64f    = 0x6ee0e400, // fcmgt .2d, of src and dst
+		.Andf     = 0x4e201c00, // and .16b
+		.Orf      = 0x4ea01c00, // orr .16b
+		.Xorf     = 0x6e201c00, // eor .16b
 	}
 	ops := OPS
 	if op == .Narrow {
@@ -570,6 +584,18 @@ a64_br_state64_below :: proc(a: ^Asm, off: u32, limit: int, l: Label) {
 	ldst(a, 0xf9400000, T1, S, off, 8)
 	rrr(a, 0xeb00001f, 0, T1, T0) // cmp x13, x12
 	branch(a, 0x54000000 | CC[.Ltu], .A64_B19, l) // b.lo
+}
+
+a64_br_state64_below_field :: proc(a: ^Asm, off, limit: u32, l: Label) {
+	ldst(a, 0xf9400000, T0, S, limit, 8)
+	ldst(a, 0xf9400000, T1, S, off, 8)
+	rrr(a, 0xeb00001f, 0, T1, T0) // cmp x13, x12
+	branch(a, 0x54000000 | CC[.Ltu], .A64_B19, l) // b.lo
+}
+
+a64_br_state_byte_set :: proc(a: ^Asm, off: u32, l: Label) {
+	ldst(a, 0x39400000, T0, S, off, 1) // ldrb w12, [state, #off]
+	branch(a, 0x35000000 | T0, .A64_B19, l) // cbnz
 }
 
 a64_br_byte_clear :: proc(a: ^Asm, addr, mask: int, l: Label, nonzero: bool) {

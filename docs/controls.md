@@ -40,6 +40,19 @@ On PS1, the left and right mouse buttons are also Cross and Circle.
 | F11 or Alt+Return | Fullscreen on or off |
 | P or Pause | Pause or resume |
 
+## State keys (PS2, FLAT build)
+
+| Key | Does |
+|---|---|
+| F5 | Save the slot |
+| F6 | Next slot (1 to 9) |
+| F9 | Load the slot |
+
+A slot is `<data dir>/states/<serial>-<slot>.state`. Each save or load
+prints its path and time to stderr. `PS_STATE=-1,<frame>,<file>` loads a
+state file at that frame. A native build prints `state files need the FLAT
+build (S6)`. Netplay turns the keys off.
+
 A key the game's layout already uses for a button (such as P) keeps that
 button instead.
 

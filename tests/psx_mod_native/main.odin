@@ -30,6 +30,7 @@ import "core:strconv"
 import "core:strings"
 import "ps:core"
 import "ps:psx"
+import "ps:tests/capture"
 import cpu "ps:psx/cpu"
 import "ps:recomp/native"
 import "ps:recomp/r3000"
@@ -239,7 +240,7 @@ Run :: struct {
 
 @(private = "file")
 run :: proc(self, dir, blob, patch: string) -> (r: Run) {
-	state, out, errs, err := os.process_exec({command = {self, "child", dir, blob, patch}}, context.temp_allocator)
+	state, out, errs, err := capture.exec({command = {self, "child", dir, blob, patch}}, context.temp_allocator)
 	r.err = string(errs)
 	if err != nil || state.exit_code != 0 {
 		check(false, fmt.tprintf("child %s %s %s: %v exit %d: %s", dir, blob, patch, err, state.exit_code, r.err))
@@ -374,7 +375,7 @@ main :: proc() {
 		elf := mod_elf(store_code())
 		dir := mods_dir(tmp, "s", elf)
 		blob := write(tmp, "s.bin", blob_of(elf))
-		state, _, errs, err := os.process_exec({command = {self, "child", dir, blob, "0"}}, context.temp_allocator)
+		state, _, errs, err := capture.exec({command = {self, "child", dir, blob, "0"}}, context.temp_allocator)
 		check(err == nil && state.exit_code == 1, fmt.tprintf("store child: %v exit %d", err, state.exit_code))
 		check(strings.contains(string(errs), "fatal: mod counter: store into its code at 1f400040 (mods cannot change their code)"), fmt.tprintf("store child said %q", string(errs)))
 	}

@@ -17,6 +17,11 @@
 // The texel span a context's texture reads (band_ctx_new) is checked
 // against the sampler's wrap brute force: every result in the span, both
 // ends reached. Wrong spans (mutants) must fail the same check.
+//
+// Arguments name the worker runs to replay against 1: 2, 4, 8 and 4e (4
+// publishing each job as it comes); none runs all four. Every run replays
+// the same streams, and the in-place and span checks run each time, so
+// docs/testing.md splits the runs over two lines that run at once.
 package main
 
 import "base:runtime"
@@ -391,7 +396,37 @@ run :: proc(n: int, back: ^[dynamic]u8) {
 @(private = "file")
 ref, got: [1 << 20]u32
 
+// A worker run: its name on the command line, its workers, and whether jobs
+// reach the workers only at joins with odd workers lagging (lazy and skewed:
+// bands run far apart).
+@(private = "file")
+Cfg :: struct {
+	name: string,
+	n:    int,
+	lazy: bool,
+}
+
+@(private = "file")
+CFGS := [?]Cfg{{"2", 2, true}, {"4", 4, true}, {"8", 8, true}, {"4e", 4, false}}
+
+// The runs os.args names, in CFGS order; all of them when it names none.
+@(private = "file")
+pick_cfgs :: proc() -> [dynamic]Cfg {
+	cfgs: [dynamic]Cfg
+	for c in CFGS {
+		named := len(os.args) == 1
+		for a in os.args[1:] {named ||= a == c.name}
+		if named {append(&cfgs, c)}
+	}
+	if len(os.args) > 1 && len(cfgs) != len(os.args) - 1 {
+		fmt.eprintfln("gs_band: arguments %v: each must be one of 2, 4, 8, 4e, once", os.args[1:])
+		os.exit(2)
+	}
+	return cfgs
+}
+
 main :: proc() {
+	cfgs := pick_cfgs()
 	gs.state.write = gs.write
 	gs.state.transfer = gs.transfer
 	gs.gs_snap()
@@ -407,12 +442,10 @@ main :: proc() {
 		build()
 		run(1, &ref_back)
 		ref = gs.vram
-		// Lazy and skewed: jobs reach the workers only at joins, and odd
-		// workers lag, so bands run far apart.
-		for cfg in ([?][2]int{{2, 1}, {4, 1}, {8, 1}, {4, 0}}) {
-			n := cfg[0]
-			gs.band_lazy = cfg[1] != 0
-			gs.band_skew = cfg[1] * 2000
+		for cfg in cfgs {
+			n := cfg.n
+			gs.band_lazy = cfg.lazy
+			gs.band_skew = cfg.lazy ? 2000 : 0
 			run(n, &got_back)
 			got = gs.vram
 			if got != ref {
@@ -450,7 +483,7 @@ main :: proc() {
 	}
 	region_spans()
 	st := gs.band_stats
-	fmt.printfln("over %d trials x 4 runs: %d primitives on workers; joins: serial %d, raw %d, war %d, alias %d, xfer %d, read %d", TRIALS, st.jobs, st.serial, st.raw, st.war, st.alias, st.xfer, st.read)
+	fmt.printfln("over %d trials x %d runs: %d primitives on workers; joins: serial %d, raw %d, war %d, alias %d, xfer %d, read %d", TRIALS, len(cfgs), st.jobs,st.serial, st.raw, st.war, st.alias, st.xfer, st.read)
 	floors := [?]u64{st.jobs, st.serial, st.raw, st.war, st.alias, st.xfer, st.read}
 	for f, i in floors {if f < 20 {fail("cause %d joined %d times, floor 20", i, f)}}
 	if failed > 0 {

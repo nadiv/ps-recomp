@@ -190,6 +190,11 @@ cd_loading :: proc() -> bool {
 	return cd.reading && cd.mode & 0x40 == 0
 }
 
+// The drive plays sound: a CD-DA track, or a read of real-time XA audio.
+cd_audio :: proc() -> bool {
+	return cd.playing || cd.reading && cd.mode & 0x40 != 0
+}
+
 @(private)
 sector_cycles :: proc() -> u64 {
 	return cd.mode & 0x80 != 0 ? io.CPU_HZ / 150 : io.CPU_HZ / 75

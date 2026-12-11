@@ -13,6 +13,7 @@ odin run tests/vu_capture_delta -collection:ps=.
 odin run tests/ee_spin -collection:ps=.
 odin run tests/ee_spin_flat -collection:ps=. -define:PS_FLAT=true
 odin run tests/fpu -collection:ps=.
+odin run tests/ee_mmi -collection:ps=.
 odin run tests/lower -collection:ps=.
 odin run tests/discover -collection:ps=.
 odin run tests/vu -collection:ps=.
@@ -21,6 +22,7 @@ odin run tests/gs_tex -collection:ps=.
 odin run tests/ipu -collection:ps=.
 odin run tests/gs_pixel -collection:ps=.
 odin run tests/gs_span -collection:ps=.
+odin run tests/gs_swizzle -collection:ps=.
 odin run tests/gs_clut -collection:ps=.
 odin run tests/gs_decode -collection:ps=.
 odin run tests/gs_scanout -collection:ps=.
@@ -28,8 +30,8 @@ odin run tests/gs_upload -collection:ps=.
 odin run tests/gs_hw -collection:ps=.
 odin run tests/vu_macro -collection:ps=.
 odin run tests/vu_micro -collection:ps=.
-odin run tests/vu_native -collection:ps=.
-odin run tests/vu_rz -collection:ps=.   # x86-64 only
+odin run tests/vu_native -collection:ps=. -o:speed
+odin run tests/vu_rz -collection:ps=. -o:speed   # x86-64 only
 odin run tests/vu_text -collection:ps=.
 odin run tests/ee_emit -collection:ps=.
 odin run tests/spu -collection:ps=.
@@ -129,12 +131,31 @@ odin run tests/psx_task_switch -collection:ps=. -define:PS_FLAT=true
 odin build tests/psx_task_switch -collection:ps=. -target:wasi_wasm32 -target-features:atomics,bulk-memory -extra-linker-flags:"--export-table --growable-table --shared-memory --import-memory --export-memory --max-memory=4294967296" -out:psx_task_switch.wasm
 node tests/psx_task_switch/run.mjs psx_task_switch.wasm
 odin run tests/gamedata -collection:ps=.
-odin run tests/gs_band -collection:ps=.
+odin run tests/gs_band -collection:ps=. -define:PS_BAND_SPIN=0 -- 2 8
+odin run tests/gs_band -collection:ps=. -define:PS_BAND_SPIN=0 -- 4 4e
 odin run tests/play -collection:ps=. -define:COMMIT=test
 ```
 
 `.github/workflows/ci.yml` holds the list CI would run (it is switched
 off, see [CI](#ci)); a new test goes there and here.
+
+`python3 tests/run.py` runs the block above in parallel: half the CPUs'
+worth of lines at once (`-j N`), the longest first by the last run's
+times, each with its own binary and `TMPDIR`. It prints a line per test
+as it ends, then names each failing one, and exits 1 if any failed.
+`--since REF` runs only the tests whose packages import, at any depth,
+a package changed since `REF`; `--only TEXT` keeps only the lines holding
+`TEXT`; `--list` prints the lines chosen. One runner per worktree at a
+time: `vu_macro`, `vu_micro` and `ee_emit` write their generated cases
+into the tree, and keep the cases' build there for the next run (see
+`gencases` below). A line carries `-o:speed` where the optimised build saves
+more run time than it costs (`vu_native`, `vu_rz`); the rest keep Odin's
+`-o:minimal`, whose build is seconds shorter. The generated cases of
+`vu_macro`, `vu_micro` and `ee_emit` build `-o:speed` (gencases' cache
+pays that build once per change to what they are built from). `gs_band`
+runs with `-define:PS_BAND_SPIN=0`, the web's value: its workers sleep at
+once instead of spinning, which takes the same time and about 15% less CPU
+from the jobs beside it.
 
 ## What each test covers
 
@@ -163,6 +184,9 @@ off, see [CI](#ci)); a new test goes there and here.
 | `vu_micro` | Whole VU microprograms through the VU recompiler against the interpreter |
 | `vu_native` | VU microprograms through the native backend against the interpreter |
 | `vu_programs` | Not a test: the VU microprograms `vu`, `vu_macro`, `vu_micro` and `vu_native` share |
+| `rng` | Not a test: the default random stream, buffered, for `ee_emit`, `vu_macro` and `vu_native` |
+| `gencases` | Not a test: builds and runs the cases `vu_macro`, `vu_micro` and `ee_emit` generate, reusing the last build while nothing it is built from changed |
+| `capture` | Not a test: a child process's output through temp files, for the tests that run themselves or a tool; `os.process_exec` can drop a child's last output under load |
 | `vu_rz` | x86-64 only: SSE addps, mulps and the MADD/MSUB guard under MXCSR round toward zero, as recomp/vu's round_zero spans emit them, against ps2_add and ps2_mul |
 | `vu_text` | `.vutext`'s programs as the conversion finds them: a bundle of MPGs that cannot be placed from micro address 0 is left out and the scan goes on; a conversion whose VU half fails (a bad capture, a bad `.vutext`) still writes the EE blob, and the VU programs alone fail |
 | `spu` | SPU2 voices through the port API, sound RAM in snapshots |
@@ -328,6 +352,11 @@ the display off at that vblank no file is written and the run prints
 `shot: vblank <n>, display off, none written`. A headless run without
 `PS_FRAMES` exits after its last shot; with `PS_FRAMES` it runs on to that
 count. The PS1 host does not read `PS_SHOT`.
+
+`PS_STATE=<save>,<load>,<file>` (PS2) writes a state file at presented
+frame `<save>` and loads it at `<load>`; `-1` skips a step.
+`PS_KEYS=F5@2600,F9@3500` presses window keys at presented frames, so a
+headless run tests the [state keys](controls.md#state-keys-ps2-flat-build).
 
 A change to the Vulkan GS gets a run of a game's `PS_SHOT` set twice on
 Vulkan, each in a directory of its own, then `cmp` of each pair: the GPU

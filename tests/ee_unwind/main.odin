@@ -43,7 +43,7 @@
 //
 // With the argument native (the coroutine model only), R is learned code
 // run native (ps2 load_learned), so native frames are between C's run and
-// main's: the unwinds return past them (cpu.unwinding), the jumps leave
+// main's: the unwinds return past them (cpu.state.unwinding), the jumps leave
 // them open, and the search, which counts records, finds main's call past
 // UNWIND_MAX native R calls. Then a handler called by the kernel
 // (kernel.call_handler) that `jr $ra`s to an address no call returns to
@@ -516,7 +516,7 @@ vblank_goto :: proc() {
 		mem.wr32(GT_GO, 1)
 		goto_unwinds = cpu.interp_unwinds
 	case frame == 4:
-		g.vb_cycles, g.vb_t2 = cpu.state.cycles, u32(cpu.state.r[T2].d[0])
+		g.vb_cycles, g.vb_t2 = cpu.state.cycles, u32(cpu.reg(&cpu.state.r, T2).d[0])
 	}
 	if frame < 5 || mem.rd32(DONE) == 0 {
 		if frame > 60 {
@@ -988,9 +988,9 @@ vblank_catch :: proc() {
 			fmt.eprintfln("fail: catch: %s: s2 %d with %d unwinds and %d jumps, want %d, %d, %d", cases[k].name, mem.rd32(CATCH_RES + 4 * u32(k)), catch_got[k][0], catch_got[k][1], w[0], w[1], w[2])
 		}
 	}
-	if cpu.learned_calls == 0 || cpu.unwinding {
+	if cpu.learned_calls == 0 || cpu.state.unwinding {
 		ok = false
-		fmt.eprintfln("fail: catch: %d native calls, cpu.unwinding %v at the end", cpu.learned_calls, cpu.unwinding)
+		fmt.eprintfln("fail: catch: %d native calls, cpu.state.unwinding %v at the end", cpu.learned_calls, cpu.state.unwinding)
 	}
 	if !ok {os.exit(1)}
 	fmt.printfln("ee_unwind catch: ok (%d cases, %d native calls)", len(cases), cpu.learned_calls)

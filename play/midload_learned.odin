@@ -95,6 +95,9 @@ midlearn_init :: proc(dir, records: string, cpu: core.Learn_Cpu, startup: bool) 
 	job := Midload_Job {
 		what    = "learned" if cpu == .Psx else "learned EE",
 		noun    = "compile",
+		// The EE's records grow on in a tail (MIDLOAD_AGE); the PS1's
+		// were not measured.
+		age     = cpu == .Ee,
 		grown   = midlearn_grown,
 		start   = midlearn_start,
 		poll    = midlearn_host_poll,

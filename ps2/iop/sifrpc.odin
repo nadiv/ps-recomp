@@ -481,6 +481,35 @@ when core.FLAT {
 		r3000.flat_pop_cont()
 		hle_return(0)
 	}
+} else {
+	// A FLAT build's rpc_loop continuation goes on here as rpc_loop
+	// (th_cross_cont): the server call it made returned, or the sleep it
+	// stopped in did.
+	@(private)
+	rpc_loop_cross :: proc(h: ^r3000.Flat_Host) {
+		c := (^Rpc_Loop_Cont)(&h.w)
+		v: u32
+		switch c.phase {
+		case .Next:
+			v = rpc_loop(c.qd)
+		case .Slept:
+			if w := th_find(iop_sched.cur).wake; w != KE_OK {v = w} else {v = rpc_loop(c.qd)}
+		case .Served:
+			rpc_exec_end(c.req, c.saved)
+			if q := rpc_queue(c.qd); q != nil {q.busy = false}
+			v = rpc_loop(c.qd)
+		}
+		hle_return(v)
+	}
+
+	// A FLAT build's sceSifExecRequest continuation goes on here as
+	// rpc_exec: its server call returned, or was never made.
+	@(private)
+	rpc_exec_cross :: proc(h: ^r3000.Flat_Host) {
+		c := (^Rpc_Exec_Cont)(&h.w)
+		if c.called {rpc_exec_end(c.req, c.saved)} else {rpc_exec(c.req)}
+		hle_return(0)
+	}
 }
 
 @(private = "file")

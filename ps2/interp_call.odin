@@ -13,7 +13,7 @@
 // throw that restored a catch frame's registers): the runs in between
 // return, and the one that made the call goes on there
 // (interp_unwind_find). Native code between them returns at once too
-// (cpu.unwinding). A learned function called to return there with that sp
+// (cpu.state.unwinding). A learned function called to return there with that sp
 // is such a call too, whoever made it (learned code's calls leave no
 // record): the runs in between return, and it returns to its caller
 // (learned_unwind). Host code's call (cpu.host_call: a handler's, a
@@ -64,8 +64,8 @@ unwind_shown: bit_set[enum {Done, Learned, Native, Max, Jump, Under, Stale}]
 @(private)
 branch_taken :: proc(i: r5900.Insn) -> bool {
 	c := &cpu.state
-	s := i.rs == 0 ? 0 : i64(c.r[i.rs].d[0])
-	t := i.rt == 0 ? 0 : i64(c.r[i.rt].d[0])
+	s := i.rs == 0 ? 0 : i64(cpu.reg(&c.r, i.rs).d[0])
+	t := i.rt == 0 ? 0 : i64(cpu.reg(&c.r, i.rt).d[0])
 	#partial switch i.op {
 	case .BEQ, .BEQL: return s == t
 	case .BNE, .BNEL: return s != t
@@ -109,7 +109,7 @@ goto_pc :: proc(entry, pc, t: u32) -> bool {
 		fn()
 		return true
 	}
-	if t <= pc && cpu.state.cycles >= cpu.next_event {kernel.run_events()}
+	if t <= pc && cpu.state.cycles >= cpu.state.next_event {kernel.run_events()}
 	spin_step(pc, t)
 	return false
 }
@@ -141,7 +141,7 @@ interp_start :: #force_inline proc(entry: u32, jumped: bool) {
 		return
 	}
 	interp_enter(entry)
-	if cpu.state.cycles >= cpu.next_event {kernel.run_events()}
+	if cpu.state.cycles >= cpu.state.next_event {kernel.run_events()}
 	run := interp_run(entry)
 	run.jumped = jumped
 	if !core.learn_on(.Ee) {
@@ -164,11 +164,11 @@ interp_enter :: proc(entry: u32) {
 		cpu.fallback_ee_calls[entry] += 1
 	}
 	when core.COMPAT_COUNT {core.compat_entry(entry)}
-	if core.gamedata.on {gamedata_call(u32(cpu.state.r[31].d[0]), entry)}
+	if core.gamedata.on {gamedata_call(u32(cpu.reg(&cpu.state.r, 31).d[0]), entry)}
 	if entry not_in interp_seen {
 		if interp_seen == nil {interp_seen = make(map[u32]bool, core.long_allocator())}
 		interp_seen[entry] = true
-		fmt.eprintfln("ee: interpreting %08x (ra %08x): no function registered", entry, u32(cpu.state.r[31].d[0]))
+		fmt.eprintfln("ee: interpreting %08x (ra %08x): no function registered", entry, u32(cpu.reg(&cpu.state.r, 31).d[0]))
 	}
 	if kernel.trace_on {kernel.trace_call(entry)}
 }
@@ -180,14 +180,14 @@ learn_note :: proc(f: ^core.Learn_Frame, i: r5900.Insn) {
 	core.learn_fetch(f, i.pc, i.w)
 	#partial switch i.op {
 	case .SB, .SH, .SW, .SD, .SQ, .SWC1, .SQC2, .SWL, .SWR, .SDL, .SDR:
-		core.learn_store(f, u32(cpu.state.r[i.rs].d[0]) + u32(r5900.sx16(i.imm)))
+		core.learn_store(f, u32(cpu.reg(&cpu.state.r, i.rs).d[0]) + u32(r5900.sx16(i.imm)))
 	}
 }
 
 // The facts of the run called at entry, taken at its call (cpu.Interp_Run).
 @(private = "file")
 interp_run :: proc(entry: u32) -> cpu.Interp_Run {
-	ra, sp := u32(cpu.state.r[31].d[0]), u32(cpu.state.r[29].d[0])
+	ra, sp := u32(cpu.reg(&cpu.state.r, 31).d[0]), u32(cpu.reg(&cpu.state.r, 29).d[0])
 	top := cpu.interp_top
 	tight := top == nil ? entry == cpu.interp_base : !top.barrier && top.target == entry && top.ret == ra && top.sp == sp
 	return {ra = ra, sp = sp, gaps = (top == nil ? 0 : top.gaps) + (tight ? 0 : 1), direct = !cpu.mod_on && (top == nil || !top.barrier)}
@@ -196,14 +196,14 @@ interp_run :: proc(entry: u32) -> cpu.Interp_Run {
 // A learned function's `jr $ra` at pc, before it returns (recomp/r5900
 // native.odin): one to another address than its own return address with
 // another sp is an interpreted run's (interp_body), with the function's run.
-// An unwind to an outer call returns from it at once (cpu.unwinding); a
+// An unwind to an outer call returns from it at once (cpu.state.unwinding); a
 // jump interprets on from there, in the learned function's place, and
 // returns when that run does: an unwind to this function's own call that
 // comes back through that run ends here, as the function returns. Under
 // FLAT, which never runs learned code, and from code no interp_call
 // entered, nothing.
 learned_jr :: proc(pc: u32) {
-	learned_return(pc, u32(cpu.state.r[31].d[0]))
+	learned_return(pc, u32(cpu.reg(&cpu.state.r, 31).d[0]))
 }
 
 // learned_jr where the delay slot may have written $ra: t is $ra as it was
@@ -217,7 +217,7 @@ learned_jr_to :: proc(pc, t: u32) {
 learned_return :: #force_inline proc(pc, t: u32) {
 	lr := cpu.learned_top
 	if lr == nil {return}
-	if t == lr.ra && u32(cpu.state.r[29].d[0]) == lr.sp || !interp_unwind_find(t, lr.run) {return}
+	if t == lr.ra && u32(cpu.reg(&cpu.state.r, 29).d[0]) == lr.sp || !interp_unwind_find(t, lr.run) {return}
 	if !goto_pc(lr.entry, pc, t) {interp_body(lr.entry, nil, lr.run, t)}
 	learned_left()
 }
@@ -239,7 +239,7 @@ learned_goto :: proc(pc, t: u32) {
 		return
 	}
 	if !goto_pc(lr.entry, pc, t) {
-		if fn := cpu.state.cycles < cpu.next_event ? learned_find(t) : nil; fn != nil {
+		if fn := cpu.state.cycles < cpu.state.next_event ? learned_find(t) : nil; fn != nil {
 			fn()
 		} else {
 			f := core.learn_on(.Ee) ? core.learn_begin(.Ee, t) : nil
@@ -250,7 +250,7 @@ learned_goto :: proc(pc, t: u32) {
 	learned_left()
 }
 
-// A learned function leaves, an unwind under way (cpu.unwinding: its code
+// A learned function leaves, an unwind under way (cpu.state.unwinding: its code
 // calls this on that path alone, recomp/r5900 native_func, so a call that
 // returns runs nothing more): when the unwind is to this function's own
 // call, it ends here, and the function returns to its caller as from any
@@ -258,7 +258,7 @@ learned_goto :: proc(pc, t: u32) {
 learned_left :: proc() {
 	if learned_unwind == nil || learned_unwind != cpu.learned_top {return}
 	learned_unwind = nil
-	cpu.unwinding = false
+	cpu.state.unwinding = false
 }
 
 // The run of the function at entry (run, from interp_run), from pc; lf is
@@ -288,7 +288,7 @@ interp_body :: proc(entry: u32, lf_in: ^core.Learn_Frame, run: cpu.Interp_Run, s
 			cpu.bad_insn(pc, i.w)
 		case .Branch:
 			taken := branch_taken(i)
-			if i.link {c.r[31].d[0] = u64(ret)}
+			if i.link {cpu.reg(&c.r, 31).d[0] = u64(ret)}
 			if !i.likely || taken {delay_slot(pc + 4, lf)}
 			if !taken {
 				pc = ret
@@ -309,8 +309,8 @@ interp_body :: proc(entry: u32, lf_in: ^core.Learn_Frame, run: cpu.Interp_Run, s
 			// make the run .Large (a C++ thunk's `jal; j` to a function
 			// far away), the run returns here for LEARN and one from t
 			// begins, so each is compiled on its own.
-			if u32(c.r[31].d[0]) == ra && u32(c.r[29].d[0]) == sp && (t < entry || t > pc) {
-				if fn := c.cycles < cpu.next_event ? learned_find(t) : nil; fn != nil {
+			if u32(cpu.reg(&c.r, 31).d[0]) == ra && u32(cpu.reg(&c.r, 29).d[0]) == sp && (t < entry || t > pc) {
+				if fn := c.cycles < cpu.state.next_event ? learned_find(t) : nil; fn != nil {
 					if lf != nil {
 						core.learn_end(lf)
 						lf = nil
@@ -329,21 +329,21 @@ interp_body :: proc(entry: u32, lf_in: ^core.Learn_Frame, run: cpu.Interp_Run, s
 			}
 			pc = t
 		case .Call:
-			c.r[31].d[0] = u64(ret)
+			cpu.reg(&c.r, 31).d[0] = u64(ret)
 			delay_slot(pc + 4, lf)
 			if i.target != ret && interp_calls(ret, i.target, direct, gaps) {return}
 			pc = ret
 		case .Jalr:
-			t := u32(c.r[i.rs].d[0])
-			if i.rd != 0 {c.r[i.rd].d[0] = u64(ret)}
+			t := u32(cpu.reg(&c.r, i.rs).d[0])
+			if i.rd != 0 {cpu.reg(&c.r, i.rd).d[0] = u64(ret)}
 			delay_slot(pc + 4, lf)
 			if t != ret && interp_calls(ret, t, direct, gaps) {return}
 			pc = ret
 		case .Jr:
-			t := u32(c.r[i.rs].d[0])
+			t := u32(cpu.reg(&c.r, i.rs).d[0])
 			delay_slot(pc + 4, lf)
 			if i.rs == 31 {
-				if t == ra && u32(c.r[29].d[0]) == sp || !interp_unwind_find(t, run) {return}
+				if t == ra && u32(cpu.reg(&c.r, 29).d[0]) == sp || !interp_unwind_find(t, run) {return}
 				// A jump to another fiber's code: this run ends here
 				// for LEARN, so none of that code is noted in it.
 				if lf != nil {
@@ -354,10 +354,70 @@ interp_body :: proc(entry: u32, lf_in: ^core.Learn_Frame, run: cpu.Interp_Run, s
 				pc = t
 				continue
 			}
-			if c.cycles >= cpu.next_event {kernel.run_events()}
+			if c.cycles >= cpu.state.next_event {kernel.run_events()}
 			if goto_pc(entry, pc, t) {return}
 			pc = t
 		}
+	}
+}
+
+// kernel.cross_chain: the calls of a FLAT build's run, resumed in a native
+// build. The run at each depth is an interpreted one: its call's record
+// (an Interp_Frame, or a barrier for a host tail call, a syscall's handler
+// that flat_syscall pushed) is open while the run above it goes on, and when
+// that one returns it goes on at the record's return address, as
+// interp_calls' caller does. The innermost goes on at the run's pc, or with
+// its entry owed (enter) makes the call there, as interp_calls does (the
+// thread's entry at depth 0, as thread_main). A `jr $ra` returns, unwinds or
+// jumps as in any interpreted run: a record's return address and sp are the
+// shadow stack's, as flat_unwind matches them.
+when !core.FLAT {
+	interp_cross :: proc(r: ^kernel.Cross_Run) {
+		interp_cross_level(r, 0)
+	}
+
+	@(private = "file")
+	interp_cross_level :: proc(r: ^kernel.Cross_Run, d: u32) {
+		top := cpu.interp_top
+		run := cpu.Interp_Run {
+			ra     = d == 0 ? r.ra : r.ret[d - 1] &~ kernel.FLAT_HOST_TAIL,
+			sp     = d == 0 ? r.ra_sp : r.sp[d - 1],
+			direct = !cpu.mod_on && (top == nil || !top.barrier),
+		}
+		pc := r.pc
+		if d < r.depth {
+			ret := r.ret[d]
+			tail := ret & kernel.FLAT_HOST_TAIL != 0
+			fr := cpu.Interp_Frame {
+				ret     = ret &~ kernel.FLAT_HOST_TAIL,
+				sp      = r.sp[d],
+				depth   = (top == nil ? 0 : top.depth) + (tail ? 0 : 1),
+				direct  = run.direct,
+				barrier = tail,
+				prev    = top,
+			}
+			cpu.interp_top = &fr
+			interp_cross_level(r, d + 1)
+			cpu.interp_top = fr.prev
+			if cpu.state.unwinding {
+				if interp_unwind != &fr {return}
+				interp_unwind = nil
+				cpu.state.unwinding = false
+			}
+			pc = fr.ret
+		} else if r.enter {
+			if d == 0 {cpu.thread_call(pc)} else {cpu.call(pc)}
+			return
+		} else {
+			// A backward `jr`'s second events check (Flat_Ctx.back), then
+			// goto_pc's tail call into a function registered there.
+			if r.back && cpu.state.cycles >= cpu.state.next_event {kernel.run_events()}
+			if fn := cpu.lookup(pc); fn != nil {
+				fn()
+				return
+			}
+		}
+		interp_body(pc, nil, run, pc)
 	}
 }
 
@@ -373,7 +433,7 @@ interp_calls :: #force_inline proc(ret, t: u32, direct: bool, gaps: u32) -> bool
 	cpu.interp_max_depth = max(cpu.interp_max_depth, depth)
 	fr := cpu.Interp_Frame {
 		ret    = ret,
-		sp     = u32(cpu.state.r[29].d[0]),
+		sp     = u32(cpu.reg(&cpu.state.r, 29).d[0]),
 		target = t,
 		depth  = depth,
 		gaps   = gaps,
@@ -383,10 +443,10 @@ interp_calls :: #force_inline proc(ret, t: u32, direct: bool, gaps: u32) -> bool
 	cpu.interp_top = &fr
 	cpu.call(t)
 	cpu.interp_top = fr.prev
-	if !cpu.unwinding {return false}
+	if !cpu.state.unwinding {return false}
 	if interp_unwind != &fr {return true}
 	interp_unwind = nil
-	cpu.unwinding = false
+	cpu.state.unwinding = false
 	return false
 }
 
@@ -394,7 +454,7 @@ interp_calls :: #force_inline proc(ret, t: u32, direct: bool, gaps: u32) -> bool
 // innermost of the cpu.UNWIND_MAX records above returning to t with the
 // guest sp now is the call to unwind to (interp_unwind), when every run
 // above it has no host code's call under it (direct, then each record's):
-// native code between returns at once (cpu.unwinding). A record that
+// native code between returns at once (cpu.state.unwinding). A record that
 // returns to t with another sp is no match. Else the `jr` returns as
 // before, except when no record matches and no run down to the thread's
 // base has host code's call under it: true, a jump, the native code under
@@ -416,7 +476,7 @@ interp_calls :: #force_inline proc(ret, t: u32, direct: bool, gaps: u32) -> bool
 @(private = "file")
 interp_unwind_find :: proc(t: u32, run: cpu.Interp_Run) -> bool {
 	direct, gaps := run.direct, run.gaps
-	sp := u32(cpu.state.r[29].d[0])
+	sp := u32(cpu.reg(&cpu.state.r, 29).d[0])
 	lm: ^cpu.Learned_Run
 	for l, k := cpu.learned_top, 0; l != nil && k < cpu.UNWIND_MAX; l, k = l.prev, k + 1 {
 		assert(l.prev == nil || uintptr(l.prev) > uintptr(l), "ee: a learned run under an older one on the host stack")
@@ -458,7 +518,7 @@ interp_unwind_find :: proc(t: u32, run: cpu.Interp_Run) -> bool {
 				fmt.eprintfln("ee: jr $ra to %08x: unwound to the call %d out", t, n)
 			}
 			interp_unwind = f
-			cpu.unwinding = true
+			cpu.state.unwinding = true
 			cpu.interp_unwinds += 1
 			if gaps > f.gaps {cpu.interp_unwinds_native += 1}
 			return false
@@ -478,7 +538,7 @@ interp_unwind_find :: proc(t: u32, run: cpu.Interp_Run) -> bool {
 			fmt.eprintfln("ee: jr $ra to %08x: unwound to the call of the learned function %08x", t, lm.entry)
 		}
 		learned_unwind = lm
-		cpu.unwinding = true
+		cpu.state.unwinding = true
 		cpu.interp_unwinds += 1
 		cpu.interp_unwinds_native += 1
 		return false

@@ -101,6 +101,8 @@ VU_ITOF, VU_FTOI, VU_BIG :: 336, 384, 432 // ITOF and FTOI rows for bc 1-3
 VU_NORM :: 448
 @(private = "file")
 VU_23, VU_ONE, VU_MASK29, VU_ABS64, VU_TINY64 :: 464, 480, 496, 512, 528
+@(private = "file")
+VU_ITOF_BIAS, VU_ITOF_EDGE :: 544, 560 // ITOF's lane range test in a round_zero function
 
 // The offsets of vi and the other registers from vf in vu.Vu, which
 // ps2/native.odin asserts: they are reached through import vf, which a
@@ -109,11 +111,24 @@ VU_VI :: 512
 @(private = "file")
 VU_ACC, VU_Q, VU_P, VU_I, VU_CLIP, VU_STATUS, VU_MAC :: 544, 560, 564, 568, 576, 580, 584
 @(private = "file")
-VU_Q_NEXT, VU_Q_WAIT, VU_P_NEXT, VU_P_WAIT, VU_Q_FLAGS, VU_Q_DUE :: 624, 628, 632, 636, 640, 644
+VU_Q_NEXT, VU_Q_AT, VU_P_NEXT, VU_P_AT, VU_Q_FLAGS, VU_PEND :: 624, 628, 632, 636, 640, 644
+// As the runtime's VU_PEND_Q, VU_PEND_FLAGS and VU_PEND_P: the bits of
+// Vu.pend.
+@(private = "file")
+PEND_Q, PEND_FLAGS, PEND_P :: 1, 2, 4
 @(private = "file")
 VU_VIH :: 648
 @(private = "file")
 VU_CYCLE, VU_KICK :: 664, 668
+
+// The slot of import vf that a microprogram's register holds, on x86-64
+// its address plus 544 (Asm.pin_bias): vf26 to vf31 and every field from
+// VU_VI to VU_KICK (offsets 416 to 671) in a disp8's reach.
+@(private = "file", rodata)
+VF_PIN := [Unit]string {
+	.VU0 = "vu.vf+544",
+	.VU1 = "vu1.vf+544",
+}
 // Each flag's three older values (old_mac and the rest), as [Flag].
 @(private = "file", rodata)
 VU_OLD := [Flag]u32 {
@@ -130,10 +145,11 @@ VU_NOW := [Flag]u32 {
 
 // The bytes of import scratch, and what they hold: a VF register before and
 // after a hazard pair's upper op, and a quadword of data memory for ILW and
-// ISW.
+// ISW, and the VIs a fixed branch reads (fix_branches), it at SCR_VI and is
+// at SCR_VI + 2. Offsets 0 and 2 hold vu.vi_branch's values.
 SCRATCH_SIZE :: 64
 @(private = "file")
-SCR_SAVED, SCR_RESULT, SCR_QUAD :: 0, 16, 32
+SCR_SAVED, SCR_RESULT, SCR_QUAD, SCR_VI :: 0, 16, 32, 48
 
 // Each unit's data memory size in quadwords, less one: the mask of an
 // address in vi.
@@ -332,7 +348,9 @@ kick_check :: proc(a: ^native.Asm, u: Unit) {
 		native.alu_imm(a, .Add, .C, cycle_pend)
 		native.imp_store(a, vf, .C, VU_CYCLE)
 	}
-	native.call(a, IMPORTS[u][.Kick_Store], .A)
+	// vu1_kick_store does integer work only (no rounding float op), so
+	// MXCSR stays as the span sets it.
+	native.call_no_float(a, IMPORTS[u][.Kick_Store], .A)
 	if cycle_pend != 0 {
 		native.imp_load(a, .C, vf, VU_CYCLE)
 		native.alu_imm(a, .Sub, .C, cycle_pend)
@@ -341,8 +359,8 @@ kick_check :: proc(a: ^native.Asm, u: Unit) {
 	native.bind(a, skip)
 }
 
-// The VU1 pairs a program's code has counted since it last added them to
-// Vu.cycle: micro_wait_pair counts a pair at compile time, and cycle_flush
+// The pairs a program's code has counted (counted) since it last added them
+// to Vu.cycle: micro_wait_pair counts a pair at compile time, and cycle_flush
 // adds the count before a call that reads Vu.cycle (XGKICK, the
 // interpreter's lower op and pair, which store) and before each leave, so
 // the code leaves with Vu.cycle exact. kick_check adds it around its call.
@@ -356,6 +374,91 @@ cycle_pend: u32
 // The carry labels' dispatch entries native_program has emitted.
 @(private = "file")
 carry_stubs: int
+// The delayed branches native_program has emitted, and those of them
+// fixed (fix_branches).
+@(private = "file")
+delayed_branches, fixed_branches: int
+
+// A delayed branch (delay_pairs) whose four pairs before it run in a line:
+// no label among them or at it but on the first, none a branch, an E-bit
+// pair or left out. The runtime's vi_branch then looks back over exactly
+// those pairs, so compiled code works out at compile time where its walk
+// ends: on the pair before the branch (the current value), or before the
+// oldest write it takes, whose old value it saves into scratch just
+// before that pair. Per pair: fixed for the branch, which reads saved[k]
+// at SCR_VI + 2k instead of calling vu.vi_branch; save[k], the VI to
+// store at SCR_VI + 2k before the pair runs (0: none); no_label for the
+// three pairs after the first and the branch, which take no label beyond
+// the dispatch targets, so a run cannot start inside. A window holds no
+// branch, so windows never share a pair.
+@(private = "file")
+Fix :: struct {
+	fixed, no_label: bool,
+	saved:           [2]bool,
+	save:            [2]u8,
+}
+
+// The Fix of each pair (temp allocator); fixed alone as delay_pairs takes
+// it. labelled: every pair takes a label (no entries), so none is fixed.
+@(private = "file")
+fix_branches :: proc(pairs: []Pair, ext: []bool, target, delayed: []bool, labelled: bool) -> (fix: []Fix, fixed: []bool) {
+	fix = make([]Fix, len(pairs), context.temp_allocator)
+	fixed = make([]bool, len(pairs), context.temp_allocator)
+	if labelled {return}
+	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
+	// As the runtime's vu_after_slot, for pair j: ok false past the start.
+	after_slot :: proc(pairs: []Pair, j: int) -> (after, ok: bool) {
+		if j < 2 {return false, false}
+		p := pairs[j - 2]
+		if p.ibit {return false, true}
+		switch p.lw >> 25 {
+		case 0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2c ..= 0x2f: return true, true
+		}
+		return false, true
+	}
+	// Where vi_branch's walk for vi[n] at branch i ends, as it walks:
+	// the pair whose old value it reads, or -1 for the current value.
+	walk :: proc(pairs: []Pair, i: int, n: u32) -> (from: int, ok: bool) {
+		from = -1
+		if n == 0 {return from, true}
+		if after, known := after_slot(pairs, i); after || !known {return from, known}
+		for k in 0 ..< 4 {
+			j := i - 1 - k
+			e := vih_entry(pairs[j].uw, pairs[j].lw)
+			if e & VIH_WRITE != 0 && (e >> 16) & 15 == n {
+				if e & VIH_FLAGS != 0 {break}
+				from = j
+			} else if k == 0 {
+				break
+			}
+			after := after_slot(pairs, j) or_return
+			if after {break}
+		}
+		return from, true
+	}
+	outer: for p, i in pairs {
+		if !delayed[i] || i < 4 || !in_ext(ext, i) || p.ibit || p.branch != .Cond || leave_pair(pairs, i) {continue}
+		for j in i - 4 ..< i {
+			q := pairs[j]
+			if !in_ext(ext, j) || q.ebit || (!q.ibit && q.branch != .None) {continue outer}
+			if j > i - 4 && target[j] {continue outer}
+		}
+		if target[i] {continue}
+		it, is := (p.lw >> 16) & 15, (p.lw >> 11) & 15
+		if p.lw >> 25 >= 0x2c {it = 0} // IBLTZ and on read only is
+		from_it := walk(pairs, i, it) or_continue
+		from_is := walk(pairs, i, is) or_continue
+		fix[i].fixed, fixed[i] = true, true
+		for j in i - 3 ..= i {fix[j].no_label = true}
+		froms := [2]int{from_it, from_is}
+		for from, k in froms {
+			if from < 0 {continue}
+			fix[i].saved[k] = true
+			fix[from].save[k] = u8(k == 0 ? it : is)
+		}
+	}
+	return
+}
 
 // Add n, maybe negative, to Vu.cycle. Uses A, except on x86-64.
 @(private = "file")
@@ -370,6 +473,127 @@ cycle_add :: proc(a: ^native.Asm, u: Unit, n: i64) {
 cycle_flush :: proc(a: ^native.Asm, u: Unit) {
 	cycle_add(a, u, i64(cycle_pend))
 	cycle_pend = 0
+}
+
+// Whether the program being compiled counts its pairs in Vu.cycle
+// (cycle_pend): on VU1 when it can kick (kick_timed), and on either unit
+// when it issues a DIV-family or EFU op (has_q, has_p), whose Q and P land
+// at a cycle (vu.vu_q_issue, vu.vu_p_issue). Set by native_program.
+@(private = "file")
+counted: bool
+@(private = "file")
+has_q, has_p: bool
+// The Q and P waits the pair being compiled runs its ops with, after its
+// stall (stall_waits), for the readers that land a pending value
+// (land_pending, set_due). Set by micro_wait_pair.
+@(private = "file")
+pair_mid: Waits
+
+// r = the cycle now (Vu.cycle and cycle_pend) plus extra, less the cycle at
+// offset at of vu.Vu: reached, as vu.vu_reached, when not negative as an
+// i32. Uses t.
+@(private = "file")
+cycle_since :: proc(a: ^native.Asm, u: Unit, r, t: native.Reg, at, extra: u32) {
+	vf := IMPORTS[u][.Vf]
+	native.imp_load(a, r, vf, VU_CYCLE)
+	native.imp_load(a, t, vf, at)
+	native.alu(a, .Sub, r, t)
+	if cycle_pend + extra != 0 {native.alu_imm(a, .Add, r, cycle_pend + extra)}
+}
+
+// Vu.pend &~= bit. Uses C.
+@(private = "file")
+pend_clear :: proc(a: ^native.Asm, u: Unit, bit: u32) {
+	vf := IMPORTS[u][.Vf]
+	native.imp_load(a, .C, vf, VU_PEND)
+	native.alu_imm(a, .And, .C, ~bit)
+	native.imp_store(a, vf, .C, VU_PEND)
+}
+
+// Before an op that reads Q (q) or P (!q), as vu.vu_resolve lands it: the
+// pending value at next moves to its register once its cycle is reached.
+// The pair's waits (pair_mid) decide at compile time where they can: none
+// pending or reached (bit 0) is the only one that can land, so a set
+// without it emits nothing and a set of only it needs no cycle compare.
+// Uses A, B and C, and keeps T.
+@(private = "file")
+land_pending :: proc(a: ^native.Asm, u: Unit, q: bool) {
+	if !(has_q if q else has_p) {return}
+	m := pair_mid.q if q else pair_mid.p
+	if m & 1 == 0 {return}
+	vf := IMPORTS[u][.Vf]
+	bit, at, next, reg := u32(PEND_Q), u32(VU_Q_AT), u32(VU_Q_NEXT), u32(VU_Q)
+	if !q {bit, at, next, reg = PEND_P, VU_P_AT, VU_P_NEXT, VU_P}
+	skip := native.new_label(a)
+	native.imp_load(a, .C, vf, VU_PEND)
+	native.alu_imm(a, .And, .C, bit)
+	native.br_zero(a, .C, skip)
+	if m != 1 {
+		cycle_since(a, u, .A, .B, at, 0)
+		native.br_cmp_imm(a, .Lt, .A, 0, skip)
+	}
+	native.imp_load(a, .A, vf, next)
+	native.imp_store(a, vf, .A, reg)
+	pend_clear(a, u, bit)
+	native.bind(a, skip)
+}
+
+// At a loop's park, as vu.vu_settled: go to stay unless nothing is
+// pending, or I and D have landed and Q and P are due by the next pair's
+// cycle, which then land. Vu.cycle is carry short of now, and the pairs
+// are all added (cycle_pend 0). Uses A, B and LD, and keeps T.
+@(private = "file")
+park_settle :: proc(a: ^native.Asm, u: Unit, carry: u32, stay: native.Label) {
+	assert(cycle_pend == 0)
+	vf := IMPORTS[u][.Vf]
+	settled := native.new_label(a)
+	native.imp_load(a, .A, vf, VU_PEND)
+	native.br_zero(a, .A, settled)
+	native.mov(a, .B, .A)
+	native.alu_imm(a, .And, .B, PEND_FLAGS)
+	native.br_zero(a, .B, stay, nonzero = true)
+	// For each of Q and P pending: stay unless reached by now + 1.
+	due :: proc(a: ^native.Asm, vf: string, bit, at, carry: u32, stay: native.Label) {
+		skip := native.new_label(a)
+		native.mov(a, .B, .A)
+		native.alu_imm(a, .And, .B, bit)
+		native.br_zero(a, .B, skip)
+		native.imp_load(a, .B, vf, VU_CYCLE)
+		native.imp_load(a, .LD, vf, at)
+		native.alu(a, .Sub, .B, .LD)
+		native.alu_imm(a, .Add, .B, carry + 1)
+		native.br_cmp_imm(a, .Lt, .B, 0, stay)
+		native.bind(a, skip)
+	}
+	// Land each of Q and P pending.
+	put :: proc(a: ^native.Asm, vf: string, bit, next, reg: u32) {
+		skip := native.new_label(a)
+		native.mov(a, .B, .A)
+		native.alu_imm(a, .And, .B, bit)
+		native.br_zero(a, .B, skip)
+		native.imp_load(a, .B, vf, next)
+		native.imp_store(a, vf, .B, reg)
+		native.bind(a, skip)
+	}
+	if has_q {due(a, vf, PEND_Q, VU_Q_AT, carry, stay)}
+	if has_p {due(a, vf, PEND_P, VU_P_AT, carry, stay)}
+	if has_q {put(a, vf, PEND_Q, VU_Q_NEXT, VU_Q)}
+	if has_p {put(a, vf, PEND_P, VU_P_NEXT, VU_P)}
+	native.mov_imm(a, .A, 0)
+	native.imp_store(a, vf, .A, VU_PEND)
+	native.bind(a, settled)
+}
+
+// Whether upper word uw reads Q: MULq, ADDq, MADDq, SUBq, MSUBq and their
+// ACC forms, as vu.vu_op's cq.
+@(private = "file")
+upper_reads_q :: proc(uw: u32) -> bool {
+	fn := uw & 63
+	if fn & 0x3c == 0x3c {fn = ((uw >> 4) & 0x7c) | (uw & 3)}
+	switch fn {
+	case 0x1c, 0x20, 0x21, 0x24, 0x25: return true
+	}
+	return false
 }
 
 // The quadword of data memory at byte A to the dest lanes of vf[r] (a
@@ -471,13 +695,12 @@ window_call :: proc(a: ^native.Asm, lw, pc: u32) {
 
 // A = cpu.fdiv(A, B) for key 0x38, math.sqrt(abs(B)) unclamped for 0x39
 // (vu_op's VSQRT), cpu.frsqrt(A, B) for 0x3a, from the operands clamped as
-// those take them. Uses C and LD.
+// those take them, rounded to nearest as the host's (float_div_rn,
+// float_sqrt_rn). Uses C, LD and V0-V3.
 @(private = "file")
 quotient :: proc(a: ^native.Asm, key: u32) {
-	native.near_begin(a) // rounded to nearest, as the host's
-	defer native.near_end(a)
-	if key != 0x39 {fclamp_gpr(a, .A, .C)}
-	fclamp_gpr(a, .B, .C)
+	if key != 0x39 {native.fclamp_gpr(a, .A, .C)}
+	native.fclamp_gpr(a, .B, .C)
 	store, fmax := native.new_label(a), native.new_label(a)
 	switch key {
 	case 0x38:
@@ -488,25 +711,27 @@ quotient :: proc(a: ^native.Asm, key: u32) {
 		native.mov(a, .LD, .A)
 		native.alu(a, .Xor, .LD, .B)
 		native.br_zero(a, .C, fmax)
-		native.float_op(a, .Fdiv, .A, .B)
+		native.float_div_rn(a, clamp = true)
 	case 0x39:
 		// math.sqrt(abs(ct[ftf])), the root not clamped
 		native.mov(a, .A, .B)
 		native.alu_imm(a, .And, .A, 0x7fffffff)
-		native.float_sqrt(a, .A)
+		native.float_sqrt_rn(a)
 		native.jmp(a, store)
 	case 0x3a:
 		// cpu.frsqrt: s = sqrt(|b|); s of exponent 0 gives +-FMAX with
-		// the sign of a, else fclamp(a / s).
-		native.alu_imm(a, .And, .B, 0x7fffffff)
-		native.float_sqrt(a, .B)
+		// the sign of a, else fclamp(a / s). a waits in LD.
+		native.mov(a, .LD, .A)
+		native.mov(a, .A, .B)
+		native.alu_imm(a, .And, .A, 0x7fffffff)
+		native.float_sqrt_rn(a)
+		native.mov(a, .B, .A)
 		native.mov(a, .C, .B)
 		native.alu_imm(a, .And, .C, 0x7f800000)
-		native.mov(a, .LD, .A)
+		native.mov(a, .A, .LD)
 		native.br_zero(a, .C, fmax)
-		native.float_op(a, .Fdiv, .A, .B)
+		native.float_div_rn(a, clamp = true)
 	}
-	fclamp_gpr(a, .A, .C)
 	native.jmp(a, store)
 	native.bind(a, fmax) // the sign in LD
 	native.mov(a, .A, .LD)
@@ -531,7 +756,7 @@ efu :: proc(a: ^native.Asm, u: Unit, lw, key: u32) {
 	fs, fsf := (lw >> 11) & 31, (lw >> 21) & 3
 	lane :: proc(a: ^native.Asm, u: Unit, r: native.Reg, fs, k: u32) {
 		native.imp_load(a, r, IMPORTS[u][.Vf], 16 * fs + 4 * k)
-		fclamp_gpr(a, r, .C)
+		native.fclamp_gpr(a, r, .C)
 	}
 	switch key {
 	case 0x70 ..= 0x73: // s.x * s.x + s.y * s.y + s.z * s.z
@@ -557,7 +782,7 @@ efu :: proc(a: ^native.Asm, u: Unit, lw, key: u32) {
 	}
 	switch key {
 	case 0x70, 0x76: // ESADD, ESUM
-		fclamp_gpr(a, .A, .C)
+		native.fclamp_gpr(a, .A, .C)
 	case 0x71, 0x73, 0x79, 0x7a: // ERSADD, ERLENG, ERSQRT, ERCPR: of 1
 		native.mov(a, .B, .A)
 		native.mov_imm(a, .A, 0x3f800000)
@@ -575,27 +800,10 @@ efu :: proc(a: ^native.Asm, u: Unit, lw, key: u32) {
 	native.imp_store(a, IMPORTS[u][.Vf], .A, VU_P_NEXT) // P lands after the op's latency
 }
 
-// r = cpu.fclamp of the f32 bits in r: exponent 255 to +-FMAX, exponent 0
-// to +-0. Uses t.
-@(private = "file")
-fclamp_gpr :: proc(a: ^native.Asm, r, t: native.Reg) {
-	zero, done := native.new_label(a), native.new_label(a)
-	native.mov(a, t, r)
-	native.alu_imm(a, .And, t, 0x7f800000)
-	native.br_zero(a, t, zero)
-	native.br_cmp_imm(a, .Ne, t, 0x7f800000, done)
-	native.alu_imm(a, .And, r, 0x80000000)
-	native.alu_imm(a, .Or, r, 0x7f7fffff)
-	native.jmp(a, done)
-	native.bind(a, zero)
-	native.alu_imm(a, .And, r, 0x80000000)
-	native.bind(a, done)
-}
-
 // Code for VU0 macro op w as vu.vu_op runs it, or false to leave it there.
 // MAC and status are always computed: CFC2 can read them at any time.
 native_macro :: proc(a: ^native.Asm, w: u32) -> bool {
-	return op(a, .VU0, w, .Mac_Status, pc = PC_MACRO)
+	return op(a, .VU0, w, .Mac_Status, pc = PC_MACRO, macro = true)
 }
 
 // Code for op w of unit u as vu.vu_op runs it, or false to leave it there:
@@ -613,7 +821,7 @@ native_macro :: proc(a: ^native.Asm, w: u32) -> bool {
 // vu.odin's Known.lanes: an operand read only from those lanes skips its
 // clamp, and the lanes op writes are updated.
 @(private = "file")
-op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, pc: u32 = PC_MACRO) -> bool {
+op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, pc: u32 = PC_MACRO, macro := false) -> bool {
 	Kind :: enum u8 {Add, Sub, Mul, Madd, Msub, Max, Mini, Opmul, Opmsub, Move, Mr32, Nop, Itof, Ftoi, Abs}
 	Src :: enum u8 {Vec, Bc, Q, I}
 	dest, ft, fs, fd, bc := (w >> 21) & 15, (w >> 16) & 31, (w >> 11) & 31, (w >> 6) & 31, w & 3
@@ -682,19 +890,30 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	// vclamp of x: an infinite or NaN lane to the largest finite value of
 	// its sign, a denormal one to zero of its sign. Works on the magnitude:
 	// exponent 0 is a magnitude below the smallest normal, and Min32p takes
-	// exponent 255 to the largest finite value. Loses t1, t2 and t3.
+	// exponent 255 to the largest finite value. In a round_zero function
+	// outside a near region Min32p (minps) reads x with DAZ (MXCSR_RZ) and
+	// so gives a denormal lane as zero, and the exponent-zero mask is left
+	// out: 4 ALU ops in place of 7, the same bits (tests/vu_native
+	// MACC_GUARD, tests/vu_rz den_pair). The sign and largest-finite masks
+	// are the ops' operands (vec_op_field), not loads. Loses t1, t2 and t3.
 	clamp :: proc(a: ^native.Asm, x, t1, t2, t3: native.Vreg) {
-		native.vec_load(a, t1, VU_SIGN, K)
-		native.vec_op(a, .And, t1, x)
-		native.vec_op(a, .Xor, x, t1) // the magnitude
+		native.vec_copy(a, t1, x)
+		native.vec_op_field(a, .Andf, t1, t3, VU_SIGN, K)
+		native.vec_op(a, .Xorf, x, t1) // the magnitude
+		if round_zero(a) {
+			native.vec_op_field(a, .Min32p, x, t3, VU_MAX, K)
+			native.vec_op(a, .Orf, x, t1)
+			return
+		}
 		native.vec_load(a, t2, VU_NORM, K)
 		native.vec_op(a, .Gt32, t2, x) // exponent zero
-		native.vec_load(a, t3, VU_MAX, K)
-		native.vec_op(a, .Min32p, x, t3)
-		native.vec_op(a, .And, t2, x)
-		native.vec_op(a, .Xor, x, t2)
-		native.vec_op(a, .Or, x, t1)
+		native.vec_op_field(a, .Min32p, x, t3, VU_MAX, K)
+		native.vec_op(a, .Andf, t2, x)
+		native.vec_op(a, .Xorf, x, t2)
+		native.vec_op(a, .Orf, x, t1)
 	}
+	// The rare path of a round_zero sum: clamp V0.
+	clamp_sum :: proc(a: ^native.Asm) {clamp(a, .V0, .V1, .V2, .V3)}
 	// Whether lanes l of vf[r] are known clamped.
 	sure :: proc(known: ^[32]u8, r, l: u32) -> bool {return known != nil && u32(known[r]) & l == l}
 	// vf[r]'s dest lanes now hold a clamped value, or unknown with clamped
@@ -712,13 +931,31 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 		// NaN or denormal.
 		if ft == 0 {return true}
 		native.vec_load(a, .V1, 16 * fs, vf)
-		native.near_begin(a) // the conversion rounds to nearest
-		native.vec_op(a, .Itof, .V0, .V1)
+		if round_zero(a) {
+			// The conversion rounds to nearest, but cvtdq2ps is exact in any
+			// rounding for a lane in -2^24 ..= 2^24: only a dest lane outside
+			// -2^24 ..< 2^24 takes the near path. i + 0x81000000 is i + 2^24
+			// with its top bit flipped, so as signed it is above 0x81ffffff
+			// just where i + 2^24, unsigned, is 2^25 or more.
+			native.vec_load(a, .V2, VU_ITOF_BIAS, K)
+			native.vec_op(a, .Add32, .V2, .V1)
+			native.vec_load(a, .V3, VU_ITOF_EDGE, K)
+			native.vec_op(a, .Gt32, .V2, .V3)
+			native.vec_signs(a, .C, .V2)
+			native.alu_imm(a, .And, .C, dest)
+			far, done := native.out_of_line(a, itof_near)
+			native.br_zero(a, .C, far, nonzero = true)
+			native.vec_op(a, .Itof, .V0, .V1)
+			native.bind(a, done)
+		} else {
+			native.vec_op(a, .Itof, .V0, .V1) // rounds to nearest here
+		}
+		// Exact in any rounding: an integer f32 times a power of two no
+		// smaller than 2^-15 is a normal f32 or zero.
 		if bc != 0 {
 			native.vec_load(a, .V1, VU_ITOF + 16 * (bc - 1), K)
 			native.vec_op(a, .Fmul, .V0, .V1)
 		}
-		native.near_end(a)
 		put(a, 16 * ft, vf, dest)
 		wrote(known, ft, dest, true)
 		return true
@@ -867,7 +1104,20 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 		native.vec_load(a, .V1, VU_ACC, vf)
 		ps2_add(a)
 	}
-	clamp(a, .V0, .V1, .V2, .V3)
+	// In a round_zero function outside a near region, addps and mulps of
+	// clamped operands give the clamped value: round toward zero saturates
+	// at FMAX, and FTZ flushes every result below 2^-126 to a zero of its
+	// sign, exact or not (tests/vu_rz, measured on Zen 4). ACC is clamped
+	// too. What is left is the sum of a product from product's rare path,
+	// which can be infinite; C says whether it ran (ps2_add and the ACC load
+	// keep C).
+	if !round_zero(a) {
+		clamp(a, .V0, .V1, .V2, .V3)
+	} else if kind == .Madd || kind == .Msub || kind == .Opmsub {
+		far, done := native.out_of_line(a, clamp_sum)
+		native.br_zero(a, .C, far, nonzero = true)
+		native.bind(a, done)
+	}
 	if flags != .None {
 		// MAC: zero lanes in bits 0-3, signs in 4-7, of the dest lanes
 		native.vec_load(a, .V1, VU_ABS, K)
@@ -913,6 +1163,13 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	native.alu_imm(a, .And, .A, ~u32(0xf))
 	native.alu(a, .Or, .A, .B)
 	native.imp_store(a, IMPORTS[u][.Vf], .A, VU_STATUS)
+	if macro {
+		// A macro op writes Z, S, U and O whole: no longer stale after a
+		// VU0 program whose code did not keep them (vu.vu0_status_stale).
+		native.imp_load(a, .A, "vu.status_stale")
+		native.alu_imm(a, .And, .A, ~u32(STATUS_LOW))
+		native.imp_store(a, "vu.status_stale", .A)
+	}
 	return true
 }
 
@@ -962,7 +1219,9 @@ ps2_mul :: proc(a: ^native.Asm) {
 // from past the largest finite value and one from [FMAX, 2^128) both to
 // FMAX, where ps2_mul gives infinity and FMAX: a vector with a dest lane
 // of magnitude FMAX takes ps2_mul's product, rounded to nearest, instead.
-// Uses C and V0-V4.
+// Uses C and V0-V4. In a round_zero function C is left nonzero where that
+// vector took ps2_mul's product, which can be infinite: op clamps the sum
+// there, and only there.
 @(private = "file")
 product :: proc(a: ^native.Asm, dest: u32) {
 	if !round_zero(a) {
@@ -980,6 +1239,15 @@ product :: proc(a: ^native.Asm, dest: u32) {
 	far, done := native.out_of_line(a, product_near)
 	native.br_zero(a, .C, far, nonzero = true)
 	native.bind(a, done)
+}
+
+// ITOF's rare path in a round_zero function: V0 = the i32 lanes of V1 as
+// f32, rounded to nearest.
+@(private = "file")
+itof_near :: proc(a: ^native.Asm) {
+	native.near_begin(a)
+	native.vec_op(a, .Itof, .V0, .V1)
+	native.near_end(a)
 }
 
 // product's rare path: V0 = V2 * V1 again, as ps2_mul in round to nearest.
@@ -1007,43 +1275,67 @@ round_zero :: proc(a: ^native.Asm) -> bool {return a.round_zero && a.near == 0}
 // makes the largest; below 2^-126 the sum is exact, so denormal, which the
 // clamp makes zero. Operands not infinite, NaN or denormal, except that an
 // infinite V0 (a product) gives an infinite or the largest. Uses V0-V4.
+// On x86-64 SysV a call of one routine its sites share (call_shared), as
+// inline it was about 143 bytes a site: the call keeps MXCSR, so the
+// routine of the site's rounding runs in it, and the kregs, so it reads
+// VU_ABS from its register. Uses rdx there too.
 @(private = "file")
 ps2_add :: proc(a: ^native.Asm) {
-	// big in V0, small in V1: swapped where |V1| > |V0|
-	native.vec_load(a, .V2, VU_ABS, K)
-	native.vec_copy(a, .V3, .V0)
-	native.vec_op(a, .And, .V3, .V2)
-	native.vec_op(a, .And, .V2, .V1)
-	native.vec_copy(a, .V4, .V2)
-	native.vec_op(a, .Gt32, .V4, .V3)
+	rz := round_zero(a)
+	if a.arch == .X64_SysV {
+		native.call_shared(a, add_rz if rz else add_near, host = false)
+		return
+	}
+	add_body(a, rz)
+}
+
+// ps2_add's shared routines, in round toward zero (rz) and to nearest.
+@(private = "file")
+add_rz :: proc(a: ^native.Asm, done: native.Label) {add_body(a, true)}
+
+@(private = "file")
+add_near :: proc(a: ^native.Asm, done: native.Label) {add_body(a, false)}
+
+// ps2_add's code, for the rounding rz says.
+@(private = "file")
+add_body :: proc(a: ^native.Asm, rz: bool) {
+	// The exponent fields in place (V2 of V0, V3 of V1), and where V1's
+	// field is the larger (V4). big in V0, small in V1: swapped there. By
+	// field, not by magnitude as ps2/vu ps2_add, with the same cut: where
+	// the fields differ the larger field is the larger magnitude, so both
+	// pick the same big; where they are equal d is 0 and neither operand is
+	// cut, so the sum is the same in either order (and Fast2Sum below needs
+	// only big's exponent at least small's).
+	native.vec_copy(a, .V2, .V0)
+	native.vec_op_field(a, .Andf, .V2, .V4, VU_EXP, K)
+	native.vec_copy(a, .V3, .V1)
+	native.vec_op_field(a, .Andf, .V3, .V4, VU_EXP, K)
+	native.vec_copy(a, .V4, .V3)
+	native.vec_op(a, .Gt32, .V4, .V2)
+	// V2 = d << 23, d the fields' difference: (x ^ -1) - -1 is -x
+	native.vec_op(a, .Sub32, .V2, .V3)
+	native.vec_op(a, .Xor, .V2, .V4)
+	native.vec_op(a, .Sub32, .V2, .V4)
 	native.vec_copy(a, .V3, .V0)
 	native.vec_op(a, .Xor, .V3, .V1)
 	native.vec_op(a, .And, .V3, .V4)
 	native.vec_op(a, .Xor, .V0, .V3)
 	native.vec_op(a, .Xor, .V1, .V3)
-	// d = the exponent fields' difference; small &= -(1 << d), or to its
-	// sign where d > 23. 1 << d is the i32 of the f32 with exponent d.
-	native.vec_copy(a, .V2, .V0)
-	native.vec_shift32(a, .Shl, .V2, 1)
-	native.vec_shift32(a, .Shr, .V2, 24)
-	native.vec_copy(a, .V3, .V1)
-	native.vec_shift32(a, .Shl, .V3, 1)
-	native.vec_shift32(a, .Shr, .V3, 24)
-	native.vec_op(a, .Sub32, .V2, .V3)
+	// small &= -(1 << d), or to its sign where d > 23. 1 << d is the i32 of
+	// the f32 with exponent d.
 	native.vec_load(a, .V3, VU_23, K)
 	native.vec_copy(a, .V4, .V2)
+	native.vec_shift32(a, .Shr, .V4, 23)
 	native.vec_op(a, .Gt32, .V4, .V3)
-	native.vec_shift32(a, .Shl, .V2, 23)
 	native.vec_load(a, .V3, VU_ONE, K)
 	native.vec_op(a, .Add32, .V2, .V3)
 	native.vec_op(a, .Ftoi, .V3, .V2)
-	native.vec_load(a, .V2, VU_ZERO, K)
+	native.vec_op(a, .Xor, .V2, .V2)
 	native.vec_op(a, .Sub32, .V2, .V3)
 	native.vec_op(a, .And, .V1, .V2)
-	native.vec_load(a, .V2, VU_ABS, K)
-	native.vec_op(a, .And, .V4, .V2)
+	native.vec_op_field(a, .Andf, .V4, .V2, VU_ABS, K)
 	native.vec_op(a, .Andn, .V4, .V1)
-	if round_zero(a) {
+	if rz {
 		// addps rounds the cut sum toward zero (tests/vu_rz)
 		native.vec_op(a, .Fadd, .V0, .V4)
 		return
@@ -1058,9 +1350,9 @@ ps2_add :: proc(a: ^native.Asm) {
 	native.vec_copy(a, .V2, .V4)
 	native.vec_op(a, .Xor, .V2, .V1)
 	native.vec_shift32(a, .Sar, .V2, 31)
-	native.vec_load(a, .V3, VU_ABS, K)
-	native.vec_op(a, .And, .V3, .V4)
-	native.vec_load(a, .V0, VU_ZERO, K)
+	native.vec_copy(a, .V3, .V4)
+	native.vec_op_field(a, .Andf, .V3, .V0, VU_ABS, K)
+	native.vec_op(a, .Xor, .V0, .V0)
 	native.vec_op(a, .Eq32, .V3, .V0)
 	native.vec_op(a, .Andn, .V3, .V2)
 	native.vec_op(a, .Add32, .V1, .V3)
@@ -1082,15 +1374,20 @@ quad_addr :: proc(a: ^native.Asm, u: Unit, n, off: u32) -> Window {
 }
 
 // ILW and ILWR (store false) from the quadword at byte A: vi[it] = the
-// last dest lane; ISW and ISWR: the dest lanes = vi[it]. Through the
-// scratch quadword, as A cannot index a lane. Uses A, B, C and V0.
+// last dest lane, through the scratch quadword, as A cannot index a lane.
+// ISW and ISWR: the dest lanes = vi[it], vi[it] spread to every lane of a
+// register (through one scratch word) and merged with the quadword as SQ
+// does. Not by storing words into a scratch copy of the quadword and
+// loading it whole: that load cannot take its bytes from the stores
+// before it, and waited for them (NT's VU1 programs, card 89). Uses A, B,
+// C and V0-V2.
 @(private = "file")
 ilw_isw :: proc(a: ^native.Asm, u: Unit, store: bool, dest, it: u32) {
-	scratch := IMPORTS[u][.Scratch]
+	scratch, mem := IMPORTS[u][.Scratch], IMPORTS[u][.Mem]
 	if dest == 0 || (!store && it == 0) {return}
-	native.vec_ldst_at(a, .V0, IMPORTS[u][.Mem], false)
-	native.vec_store(a, SCR_QUAD, .V0, scratch)
 	if !store {
+		native.vec_ldst_at(a, .V0, mem, false)
+		native.vec_store(a, SCR_QUAD, .V0, scratch)
 		k := u32(3)
 		for dest & (8 >> k) == 0 {k -= 1}
 		native.imp_load(a, .A, scratch, SCR_QUAD + 4 * k)
@@ -1099,11 +1396,13 @@ ilw_isw :: proc(a: ^native.Asm, u: Unit, store: bool, dest, it: u32) {
 	}
 	kick_check(a, u)
 	vi_get(a, u, .B, it)
-	for k in u32(0) ..< 4 {
-		if dest & (8 >> k) != 0 {native.imp_store(a, scratch, .B, SCR_QUAD + 4 * k)}
+	native.imp_store(a, scratch, .B, SCR_QUAD)
+	native.vec_splat_load(a, .V0, scratch, SCR_QUAD)
+	if dest != 15 {
+		native.vec_ldst_at(a, .V1, mem, false)
+		merge_dest(a, dest)
 	}
-	native.vec_load(a, .V0, SCR_QUAD, scratch)
-	native.vec_ldst_at(a, .V0, IMPORTS[u][.Mem], true)
+	native.vec_ldst_at(a, .V0, mem, true)
 }
 
 // vi[it] = A c imm as 0 or 1, for the flag tests. Loses A and C.
@@ -1125,6 +1424,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 	imm11 := u32(i32(lw << 21) >> 21)
 	imm15 := ((lw >> 10) & 0x7800) | (lw & 0x7ff)
 	imm24 := lw & 0xffffff
+	imm12 := ((lw >> 10) & 0x800) | (lw & 0x7ff)
 	key := ((lw >> 4) & 0x7c) | (lw & 3)
 	interp :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int, known: ^[32]u8) {
 		if known != nil {known^ = KNOWN_NONE}
@@ -1166,7 +1466,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 		native.alu_imm(a, native.Alu.Add if lw >> 25 == 0x08 else native.Alu.Sub, .A, imm15)
 		vi_put(a, u, it)
 	// The flag reads see the flags four pairs late (program.odin), in
-	// old_clip[2] and old_mac[2].
+	// old_clip[2], old_status[2] and old_mac[2].
 	case 0x10: // FCEQ
 		native.imp_load(a, .A, vf, VU_OLD[.Clip] + 8)
 		native.alu_imm(a, .And, .A, 0xffffff)
@@ -1183,6 +1483,25 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 		native.alu_imm(a, .Or, .A, imm24)
 		native.alu_imm(a, .And, .A, 0xffffff)
 		vi_test(a, u, 1, .Eq, 0xffffff)
+	// Status the same, in old_status[2], sticky bits included: compiled code
+	// keeps it exact there for every bit its unit's programs read
+	// (reads_status), as FSEQ and FSOR read them all.
+	case 0x14: // FSEQ
+		if it == 0 {return}
+		native.imp_load(a, .A, vf, VU_OLD[.Status] + 8)
+		native.alu_imm(a, .And, .A, 0xfff)
+		vi_test(a, u, it, .Eq, imm12)
+	case 0x16: // FSAND
+		if it == 0 {return}
+		native.imp_load(a, .A, vf, VU_OLD[.Status] + 8)
+		native.alu_imm(a, .And, .A, imm12)
+		vi_put(a, u, it)
+	case 0x17: // FSOR
+		if it == 0 {return}
+		native.imp_load(a, .A, vf, VU_OLD[.Status] + 8)
+		native.alu_imm(a, .Or, .A, imm12)
+		native.alu_imm(a, .And, .A, 0xfff)
+		vi_test(a, u, it, .Eq, 0xfff)
 	case 0x18: // FMEQ
 		if it == 0 {return}
 		native.imp_load(a, .A, vf, VU_OLD[.Mac] + 8)
@@ -1218,7 +1537,8 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 		switch key {
 		case 0x30, 0x31, 0x34 ..= 0x37, 0x3b, 0x3d, 0x7b: // MOVE, MR32, LQI-SQD, WAITQ, MFIR, WAITP
 			if key != 0x7b && !op(a, u, lw, .None, pc = pc) {interp(a, u, lw, pc, slow, known)}
-		case 0x38 ..= 0x3a: // DIV, SQRT, RSQRT
+		case 0x38 ..= 0x3a: // DIV, SQRT, RSQRT: the pending Q lands first
+			land_pending(a, u, true)
 			div(a, u, lw, key, true, VU_Q_NEXT, false)
 		case 0x3c: // MTIR
 			if it == 0 {return}
@@ -1231,8 +1551,9 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 			window_end(a, win, lw, pc)
 		case 0x64: // MFP: no flags, clamped
 			if ft == 0 || dest == 0 {return}
+			land_pending(a, u, false)
 			native.imp_load(a, .A, vf, VU_P)
-			fclamp_gpr(a, .A, .C)
+			native.fclamp_gpr(a, .A, .C)
 			for k in u32(0) ..< 4 {
 				if dest & (8 >> k) != 0 {native.imp_store(a, vf, .A, 16 * ft + 4 * k)}
 			}
@@ -1269,6 +1590,7 @@ micro_upper :: proc(a: ^native.Asm, u: Unit, p: Pair, slow: ^map[string]int, kno
 	flags := p.flags // analyze's
 	fn := p.uw & 63
 	inline := fn < 0x30 || (fn >= 0x3c && ((p.uw >> 4) & 0x7c) | (p.uw & 3) < 0x30)
+	if upper_reads_q(p.uw) {land_pending(a, u, true)}
 	if inline && op(a, u, p.uw, flags, known) {return}
 	if known != nil {known^ = KNOWN_NONE}
 	if fn & 0x3c != 0x3c {
@@ -1300,15 +1622,22 @@ micro_pair :: proc(a: ^native.Asm, u: Unit, p: Pair, pc: u32, slow: ^map[string]
 			}
 		}
 	}
-	// vu.vu_q_due: merge q_flags into status if VU_Q_DUE is set, and clear it.
+	// vu.vu_land's I and D: merge q_flags into status if they are pending
+	// and the cycle has reached VU_Q_FLAGS before Q's, and clear the bit.
+	// The pair's Q waits (pair_mid) all at or below Q_FLAGS need no
+	// cycle compare.
 	set_due :: proc(a: ^native.Asm, u: Unit, due: bool) {
 		if !due {return}
 		vf := IMPORTS[u][.Vf]
 		none := native.new_label(a)
-		native.imp_load(a, .A, vf, VU_Q_DUE)
-		native.br_zero(a, .A, none)
-		native.mov_imm(a, .A, 0)
-		native.imp_store(a, vf, .A, VU_Q_DUE)
+		native.imp_load(a, .C, vf, VU_PEND)
+		native.alu_imm(a, .And, .C, PEND_FLAGS)
+		native.br_zero(a, .C, none)
+		if pair_mid.q >> (Q_FLAGS + 1) != 0 {
+			cycle_since(a, u, .A, .B, VU_Q_AT, Q_FLAGS)
+			native.br_cmp_imm(a, .Lt, .A, 0, none)
+		}
+		pend_clear(a, u, PEND_FLAGS)
 		native.imp_load(a, .A, vf, VU_Q_FLAGS)
 		status_merge(a, u, .A)
 		native.bind(a, none)
@@ -1371,94 +1700,76 @@ micro_wait_pair :: proc(a: ^native.Asm, u: Unit, p: Pair, pc: u32, slow: ^map[st
 	vf := IMPORTS[u][.Vf]
 	// The pair's cycle, as emit_wait_pair counts it, added later
 	// (cycle_flush).
-	if u == .VU1 && kick_timed {cycle_pend += 1}
+	if counted {cycle_pend += 1}
 	slow_pair := p.mode == .Slow && !p.ibit
 	mid, stalls := stall_waits(p, w)
+	pair_mid = mid
 	if !slow_pair && stalls &~ 1 != 0 {
-		// The stall: vu_wait for its cycles, known or q_wait, or p_wait - 1.
+		// The stall, as vu_before: vu_wait until Q's cycle, or until one
+		// cycle before P's, while it is pending.
 		skip := native.new_label(a)
-		switch {
-		case stalls & (stalls - 1) == 0:
+		if stalls & (stalls - 1) == 0 {
 			native.mov_imm(a, .A, u32(intrinsics.count_trailing_zeros(stalls)))
-		case q_waits(p):
-			native.imp_load(a, .A, vf, VU_Q_WAIT)
-			native.br_zero(a, .A, skip)
-		case:
-			native.imp_load(a, .A, vf, VU_P_WAIT)
-			native.br_cmp_imm(a, .Ltu, .A, 2, skip)
-			native.alu_imm(a, .Sub, .A, 1)
+		} else {
+			q := q_waits(p)
+			native.imp_load(a, .C, vf, VU_PEND)
+			native.alu_imm(a, .And, .C, PEND_Q if q else PEND_P)
+			native.br_zero(a, .C, skip)
+			// A = at - now (- 1 for P): the cycles to stall, if above 0.
+			native.imp_load(a, .A, vf, VU_Q_AT if q else VU_P_AT)
+			native.imp_load(a, .B, vf, VU_CYCLE)
+			native.alu(a, .Sub, .A, .B)
+			if n := cycle_pend + (0 if q else 1); n != 0 {native.alu_imm(a, .Sub, .A, n)}
+			native.br_cmp_imm(a, .Le, .A, 0, skip)
 		}
 		native.call(a, IMPORTS[u][.Wait], .A)
 		native.bind(a, skip)
 	}
-	if !slow_pair && p_issue(p) != 0 && w.p != 1 {
-		// An EFU op lands the pending P before it starts its own.
+	if !slow_pair && p_issue(p) != 0 && has_p {
+		// An EFU op lands the pending P before it starts its own, as
+		// vu_before: the stall has left at most one cycle.
 		none := native.new_label(a)
-		native.imp_load(a, .A, vf, VU_P_WAIT)
-		native.br_zero(a, .A, none)
+		native.imp_load(a, .C, vf, VU_PEND)
+		native.alu_imm(a, .And, .C, PEND_P)
+		native.br_zero(a, .C, none)
 		native.imp_load(a, .A, vf, VU_P_NEXT)
 		native.imp_store(a, vf, .A, VU_P)
-		native.mov_imm(a, .A, 0)
-		native.imp_store(a, vf, .A, VU_P_WAIT)
+		pend_clear(a, u, PEND_P)
 		native.bind(a, none)
 	}
 	micro_pair(a, u, p, pc, slow, known, !slow_pair && q_due(p, w))
 	if slow_pair {return}
-	mid = issue_waits(p, mid)
-	// One cycle of a wait whose values before it are m: the value at reg
-	// lands from next when the wait at wait reaches 0, and with flags the
-	// I and D bits fall due (VU_Q_DUE) when it reaches Q_FLAGS.
-	tick :: proc(a: ^native.Asm, u: Unit, m: u64, wait, next, reg: u32, flags: bool) {
+	// An issue starts its value's wait, as vu.vu_q_issue and vu_p_issue
+	// (div and efu have stored the value and I and D): it lands lat cycles
+	// on. Nothing runs per pair after that: its readers land it.
+	issue :: proc(a: ^native.Asm, u: Unit, at, bits, lat: u32) {
 		vf := IMPORTS[u][.Vf]
-		if m == 1 {return} // none pending
-		if m & 1 == 0 && m & (m - 1) == 0 { // one wait, known
-			left := u32(intrinsics.count_trailing_zeros(m)) - 1
-			if left == 0 {
-				native.imp_load(a, .A, vf, next)
-				native.imp_store(a, vf, .A, reg)
-			}
-			native.mov_imm(a, .A, left)
-			native.imp_store(a, vf, .A, wait)
-			if flags && left == Q_FLAGS {
-				native.mov_imm(a, .A, 1)
-				native.imp_store(a, vf, .A, VU_Q_DUE)
-			}
-			return
-		}
-		done := native.new_label(a)
-		native.imp_load(a, .A, vf, wait)
-		native.br_zero(a, .A, done)
-		native.alu_imm(a, .Sub, .A, 1)
-		native.imp_store(a, vf, .A, wait)
-		if flags && m & (u64(1) << (Q_FLAGS + 1)) != 0 {
-			land := native.new_label(a)
-			native.br_zero(a, .A, land)
-			native.br_cmp_imm(a, .Ne, .A, Q_FLAGS, done)
-			native.mov_imm(a, .A, 1)
-			native.imp_store(a, vf, .A, VU_Q_DUE)
-			native.jmp(a, done)
-			native.bind(a, land)
-		} else {
-			native.br_zero(a, .A, done, nonzero = true)
-		}
-		native.imp_load(a, .A, vf, next)
-		native.imp_store(a, vf, .A, reg)
-		native.bind(a, done)
+		native.imp_load(a, .A, vf, VU_CYCLE)
+		native.alu_imm(a, .Add, .A, cycle_pend + lat)
+		native.imp_store(a, vf, .A, at)
+		native.imp_load(a, .A, vf, VU_PEND)
+		native.alu_imm(a, .Or, .A, bits)
+		native.imp_store(a, vf, .A, VU_PEND)
 	}
-	tick(a, u, mid.q, VU_Q_WAIT, VU_Q_NEXT, VU_Q, true)
-	tick(a, u, mid.p, VU_P_WAIT, VU_P_NEXT, VU_P, false)
+	if l := q_issue(p); l != 0 {issue(a, u, VU_Q_AT, PEND_Q | PEND_FLAGS, l)}
+	if l := p_issue(p); l != 0 {issue(a, u, VU_P_AT, PEND_P, l)}
 }
 
 // T = whether branch lw is taken, as 0 or 1, or for JR and JALR its
 // target; then the link register. As emit_branch: a delayed branch
-// (delay_pairs) reads its VIs through vu.vi_branch.
+// (delay_pairs) reads its VIs through vu.vi_branch, unless it is fixed
+// (fix_branches): then it reads vi[it] from SCR_VI when saved[0], vi[is]
+// from SCR_VI + 2 when saved[1], and the current value otherwise.
 @(private = "file")
-micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool) {
+micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool, saved: [2]bool) {
 	it, is := (lw >> 16) & 15, (lw >> 11) & 15
 	op := lw >> 25
-	get := proc(a: ^native.Asm, u: Unit, r: native.Reg, n: u32, delayed: bool, signed := false) {
+	get := proc(a: ^native.Asm, u: Unit, r: native.Reg, n: u32, delayed, saved: bool, signed := false) {
+		off := u32(0 if r == .A else 2)
 		if delayed {
-			native.imp_load(a, r, IMPORTS[u][.Scratch], 0 if r == .A else 2, .B16, signed)
+			native.imp_load(a, r, IMPORTS[u][.Scratch], off, .B16, signed)
+		} else if saved {
+			native.imp_load(a, r, IMPORTS[u][.Scratch], SCR_VI + off, .B16, signed)
 		} else {
 			vi_get(a, u, r, n, signed)
 		}
@@ -1466,18 +1777,22 @@ micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool) 
 	if delayed && op >= 0x28 {
 		native.mov_imm(a, .A, lw)
 		native.mov_imm(a, .B, pc)
-		native.call(a, IMPORTS[u][.Branch_Vi], .A, .B)
+		// vu.vi_branch does integer work only (no rounding float op), so
+		// MXCSR stays as the span sets it.
+		native.call_no_float(a, IMPORTS[u][.Branch_Vi], .A, .B)
 	}
 	switch op {
 	case 0x28, 0x29: // IBEQ, IBNE
-		get(a, u, .A, it, delayed)
-		get(a, u, .B, is, delayed)
+		get(a, u, .A, it, delayed, saved[0])
+		get(a, u, .B, is, delayed, saved[1])
 		native.set_cond(a, native.Cond.Eq if lw >> 25 == 0x28 else native.Cond.Ne, .A, .B)
 		native.mov(a, .T, .A)
 	case 0x2c ..= 0x2f: // IBLTZ, IBGTZ, IBLEZ, IBGEZ
 		CONDS := [4]native.Cond{.Lt, .Gt, .Le, .Ge}
 		if delayed {
 			native.imp_load(a, .A, IMPORTS[u][.Scratch], 2, .B16, true)
+		} else if saved[1] {
+			native.imp_load(a, .A, IMPORTS[u][.Scratch], SCR_VI + 2, .B16, true)
 		} else {
 			vi_get(a, u, .A, is, signed = true)
 		}
@@ -1495,12 +1810,25 @@ micro_branch :: proc(a: ^native.Asm, u: Unit, lw, pc, mask: u32, delayed: bool) 
 	}
 }
 
+// The constants a span reads most, held in registers where the target has
+// them to spare (native.func_begin's consts): clamp's, in Jak's hottest VU
+// spans about 2 in 3 of their 16-byte loads from the state, and those spans
+// make one call for each 7 to 67 such loads, so every span holds them.
+@(private = "file", rodata)
+SPAN_CONSTS := [4]u32{VU_MAX, VU_SIGN, VU_NORM, VU_ABS}
+
 // Whether a span of pairs (those ext marks) runs in round toward zero
 // (native.func_begin's round_zero): on x86-64 only, where its adds and
 // multiplies are then addps and mulps of the cut operands (ps2_add,
 // ps2_mul), when they outnumber the ops that need the host's rounding
-// back, each an MXCSR load either side (near_begin: DIV, SQRT, RSQRT, the
-// EFU, ITOF; XGKICK's call), 8 to 1.
+// back, each an MXCSR load either side (near_begin: the EFU; XGKICK's
+// call), 5 to 1. ITOF is not one: it loads MXCSR only for a dest lane
+// outside -2^24 ..< 2^24 (op), about 1 lane in 50 in Jak and SO3. DIV,
+// SQRT and RSQRT round by integer ops there (float_div_rn), with no MXCSR
+// load. Since an RZ add or mul dropped its result clamp and takes a 4-op
+// operand clamp, the break-even sits below the 8 to 1 it once was: in Jak,
+// its VU1 spans 56, 169 and 57, at 6.9, 5.8 and 7.6 to 1 and nearly every
+// near op alone, ran about 0.7 ms a frame faster forced to RZ.
 @(private = "file")
 round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 	if arch != .X64_SysV && arch != .X64_Win {return false}
@@ -1512,15 +1840,14 @@ round_zero_span :: proc(arch: native.Arch, pairs: []Pair, ext: []bool) -> bool {
 		if fn < 0x30 || (fn >= 0x3c && key < 0x30) {
 			switch key {
 			case 0x00 ..= 0x0f, 0x18 ..= 0x1c, 0x1e, 0x20 ..= 0x2a, 0x2c ..= 0x2e: add_mul += 1 // ADD SUB MADD MSUB MUL OPMULA OPMSUB, all forms
-			case 0x10 ..= 0x13: if fn >= 0x3c {near += 1} // ITOF
 			}
 		}
 		if p.ibit || p.lw >> 25 != 0x40 || p.lw & 63 < 0x3c {continue}
 		switch ((p.lw >> 4) & 0x7c) | (p.lw & 3) {
-		case 0x38 ..= 0x3a, 0x6c, 0x70 ..= 0x7a, 0x7c ..= 0x7e: near += 1
+		case 0x6c, 0x70 ..= 0x7a, 0x7c ..= 0x7e: near += 1
 		}
 	}
-	return add_mul > 0 && add_mul >= 8 * near
+	return add_mul > 0 && add_mul >= 5 * near
 }
 
 // The keys outlive the temp allocator, which each program frees.
@@ -1544,8 +1871,15 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	kick_timed = timed
 	defer kick_timed = saved
 	cycle_pend = 0
-	pairs, target := analyze(words, ext, entries, u, u == .VU0 ? STATUS_ALL : status)
-	delayed, enter := delay_pairs(pairs, ext)
+	pairs, target := analyze(words, ext, entries, u, status)
+	has_q, has_p = false, false
+	for p, i in pairs {
+		if ext != nil && !ext[i] {continue}
+		has_q ||= q_issue(p) != 0
+		has_p ||= p_issue(p) != 0
+	}
+	counted = (u == .VU1 && kick_timed) || has_q || has_p
+	delayed, _ := delay_pairs(pairs, ext)
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
 	run_pc := IMPORTS[u][.Run_Pc]
 	// No EE fields are cached here: the code reaches no EE state, and its
@@ -1561,8 +1895,9 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	// The code makes no RAM access, so the vf import's address stays in
 	// RAM's register: the slot never changes, and the interpreter calls
 	// keep the register, callee-saved on every host.
-	a.pin = IMPORTS[u][.Vf]
-	defer a.pin = ""
+	native.pin_import(a, VF_PIN[u])
+	defer native.pin_import(a, "")
+	assert(a.pin == IMPORTS[u][.Vf], "vu: pin slot of another import")
 	// As emit_program: a pair reached only by falling through from one
 	// whose known lanes are not KNOWN_NONE gets no label, and the dispatch
 	// misses it, so the lanes carry into it. Without entries every pair
@@ -1570,8 +1905,10 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	// up front; the others as the loop reaches them, the search after it.
 	known := KNOWN_NONE
 	k := VU_CLAMP_ELIDE && entries != nil ? &known : nil
+	fix, fixed := fix_branches(pairs, ext, target, delayed, k == nil)
+	_, enter := delay_pairs(pairs, ext, fixed)
 	fell := false // the previous pair falls through
-	at := native.func_begin(a, K, round_zero_span(a.arch, pairs, ext))
+	at := native.func_begin(a, K, round_zero_span(a.arch, pairs, ext), SPAN_CONSTS[:])
 	labels := make(map[u32]native.Label, context.temp_allocator)
 	pcs := make([dynamic]u32, context.temp_allocator)
 	for i in 0 ..< len(pairs) {
@@ -1611,7 +1948,8 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 		if !in_ext(ext, i) {continue}
 		pc := u32(i) * 8
 		next := i + 1 < len(pairs) ? pairs[i + 1] : Pair{}
-		if !fell || k == nil || target[i] || known == KNOWN_NONE {
+		// A fixed branch's window takes no label inside (Fix.no_label).
+		if !fell || k == nil || target[i] || (known == KNOWN_NONE && !fix[i].no_label) {
 			if pc not_in labels {labels[pc] = native.new_label(a)}
 			if fell && !fwd[i] {
 				if cycle_pend != 0 {carry[pc] = cycle_pend}
@@ -1631,7 +1969,11 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 		case branch:
 			op := p.lw >> 25
 			micro_wait_pair(a, u, p, pc, slow, k, p.waits)
-			micro_branch(a, u, p.lw, pc, mask, delayed[i])
+			if delayed[i] && op >= 0x28 {
+				delayed_branches += 1
+				fixed_branches += int(fix[i].fixed)
+			}
+			micro_branch(a, u, p.lw, pc, mask, delayed[i] && !fix[i].fixed, fix[i].saved)
 			micro_wait_pair(a, u, next, pc + 8, slow, k, waits_after(p, p.waits))
 			not_taken, go := native.new_label(a), native.new_label(a)
 			cond := op >= 0x28
@@ -1656,16 +1998,10 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 			switch p.lap {
 			case .None:
 			case .Back:
-				vf := IMPORTS[u][.Vf]
 				lap := native.new_label(a)
 				native.imp_load(a, .A, run_pc)
 				native.br_cmp_imm(a, .Ne, .A, p.head | PARK_BIT, lap)
-				native.imp_load(a, .A, vf, VU_Q_WAIT)
-				native.imp_load(a, .B, vf, VU_P_WAIT)
-				native.alu(a, .Or, .A, .B)
-				native.imp_load(a, .B, vf, VU_Q_DUE)
-				native.alu(a, .Or, .A, .B)
-				native.br_zero(a, .A, lap, nonzero = true)
+				if has_q || has_p {park_settle(a, u, u32(carry_go), lap)}
 				cycle_add(a, u, carry_go)
 				leave(a, exit, p.head | PARK_BIT)
 				native.bind(a, lap)
@@ -1707,6 +2043,11 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 			cycle_flush(a, u)
 			leave(a, exit, (pc + 16) & mask, end = true)
 		case:
+			for n, s in fix[i].save { // fix_branches
+				if n == 0 {continue}
+				vi_get(a, u, .A, u32(n))
+				native.imp_store(a, IMPORTS[u][.Scratch], .A, SCR_VI + 2 * u32(s), .B16)
+			}
 			if enter[i] { // delay_pairs: as emit_program
 				vf := IMPORTS[u][.Vf]
 				for off := u32(8); ; off -= 4 {
@@ -1768,6 +2109,7 @@ native_programs :: proc(a: ^native.Asm, img: mips.Image, capture: string, u: Uni
 	if u == .VU0 && capture == "" {return true}
 	progs := load_programs(img, capture, u) or_return
 	carry_stubs = 0
+	delayed_branches, fixed_branches = 0, 0
 	status := status_all ? STATUS_ALL : status_kept(reads_status(progs[:], u))
 	timed := 0
 	for p in progs {
@@ -1787,5 +2129,6 @@ native_programs :: proc(a: ^native.Asm, img: mips.Image, capture: string, u: Uni
 		free_all(context.temp_allocator)
 	}
 	if u == .VU1 {fmt.eprintfln("vu1: %d of %d programs can XGKICK and count their pairs, %d dispatch entries carry pairs", timed, len(progs), carry_stubs)}
+	fmt.eprintfln("vu%d: %d delayed branches, %d of them fixed at compile time", int(u), delayed_branches, fixed_branches)
 	return true
 }

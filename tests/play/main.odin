@@ -106,6 +106,7 @@ import "ps:core"
 import "ps:core/disc"
 import "ps:play"
 import "ps:ps2/kernel"
+import "ps:tests/capture"
 import "ps:tests/discimg"
 
 @(private = "file")
@@ -621,10 +622,11 @@ test_bad_blob :: proc(path, dir: string) {
 	b: [core.NATIVE_HEADER]u8
 	endian.put_u32(b[0:], .Little, core.NATIVE_MAGIC)
 	endian.put_u32(b[4:], .Little, core.NATIVE_VERSION)
-	endian.put_u32(b[8:], .Little, core.NATIVE_ARCH)
-	// The header ends with the code's size and where its import slots start.
-	endian.put_u32(b[core.NATIVE_HEADER - 8:], .Little, 64)
-	endian.put_u32(b[core.NATIVE_HEADER - 4:], .Little, 64)
+	endian.put_u32(b[8:], .Little, core.NATIVE_BLOB_ARCH)
+	// The code's size and where its import slots start, the header's
+	// eleventh and twelfth words.
+	endian.put_u32(b[40:], .Little, 64)
+	endian.put_u32(b[44:], .Little, 64)
 	if !core.blob_valid(b[:]) || !core.blob_store(dir, b[:]) || !core.blob_cached(dir) {
 		check("bad_blob", false, "cannot store the blob")
 		return
@@ -771,7 +773,7 @@ run :: proc(name, path: string, status := 0, frames := FRAMES) -> (errs: string,
 	state: os.Process_State
 	out, e: []u8
 	if err == nil {
-		state, out, e, err = os.process_exec({command = {self, path}}, context.temp_allocator)
+		state, out, e, err = capture.exec({command = {self, path}}, context.temp_allocator)
 	}
 	if err != nil {
 		check(name, false, fmt.tprintf("cannot run play: %v", err))
@@ -825,7 +827,7 @@ test_vu_captures :: proc() {
 	b: [core.NATIVE_HEADER]u8
 	endian.put_u32(b[0:], .Little, core.NATIVE_MAGIC)
 	endian.put_u32(b[4:], .Little, core.NATIVE_VERSION)
-	endian.put_u32(b[8:], .Little, core.NATIVE_ARCH)
+	endian.put_u32(b[8:], .Little, core.NATIVE_BLOB_ARCH)
 	store :: proc(dir: string, b: []u8) -> bool {
 		set, _, _ := play.native_captures(dir, true)
 		return core.blob_store(dir, b, core.COMMIT, .Native, set)
@@ -927,28 +929,91 @@ ps2_vif_disc :: proc(lower0: u32) -> []u8 {
 MIDLOAD_RUN :: play.MIDLOAD_FRAMES + 20
 
 // The frames the background load test runs to: room for the child to end
-// after it starts at MIDLOAD_FRAMES.
+// after it starts at MIDLOAD_FRAMES. Where play stops on SIGTERM it is
+// stopped once the load's line is out (run_to_line), long before.
 @(private = "file")
 MIDLOAD_ASYNC_RUN :: play.MIDLOAD_FRAMES + 20000
 
 // Run play on the image to frames, waiting for the mid-run conversion
 // unless !wait (MIDLOAD_WAIT=1), its child failing with fail
-// (MIDLOAD_FAIL=1), with TMPDIR an empty directory: its stderr, and whether
-// that directory is empty after.
+// (MIDLOAD_FAIL=1), with TMPDIR an empty directory; stopped once its stderr
+// holds until, if given (run_to_line): its stderr, and whether that
+// directory is empty after.
 @(private = "file")
-run_midload :: proc(name, path: string, wait := true, fail := false, frames := MIDLOAD_RUN) -> (errs: string, clean: bool) {
+run_midload :: proc(name, path: string, wait := true, fail := false, frames := MIDLOAD_RUN, until := "") -> (errs: string, clean: bool) {
 	tmpdir, _ := filepath.join({tmp, "midload_tmp"}, context.temp_allocator)
 	_ = os.make_directory(tmpdir)
 	old := os.get_env("TMPDIR", context.temp_allocator)
 	os.set_env("TMPDIR", tmpdir)
 	if wait {os.set_env(core.env_name("MIDLOAD_WAIT"), "1")}
 	if fail {os.set_env(core.env_name("MIDLOAD_FAIL"), "1")}
-	errs = run(name, path, frames = frames) or_else ""
+	if until != "" {
+		errs = run_to_line(name, path, until, frames) or_else ""
+	} else {
+		errs = run(name, path, frames = frames) or_else ""
+	}
 	os.unset_env(core.env_name("MIDLOAD_WAIT"))
 	os.unset_env(core.env_name("MIDLOAD_FAIL"))
 	os.set_env("TMPDIR", old)
 	left, _ := os.read_all_directory_by_path(tmpdir, context.temp_allocator)
 	return errs, len(left) == 0
+}
+
+// Run play on the image like run, but stop it with SIGTERM once its stderr
+// holds line, within 60 s: what a quit there prints (its exit lines) is in
+// the stderr returned, and the run must exit 0 from the signal before
+// frames. Windows has no SIGTERM (test_quit): there it runs to frames.
+@(private = "file")
+run_to_line :: proc(name, path, line: string, frames: int) -> (errs: string, ok: bool) {
+	when ODIN_OS == .Windows {
+		return run(name, path, frames = frames)
+	}
+	os.set_env(core.env_name("FRAMES"), fmt.tprint(frames))
+	defer os.set_env(core.env_name("FRAMES"), fmt.tprint(FRAMES))
+	self, err := os.get_executable_path(context.temp_allocator)
+	if err != nil {
+		check(name, false, fmt.tprintf("cannot run play: %v", err))
+		return
+	}
+	log, _ := filepath.join({tmp, strings.concatenate({name, ".log"}, context.temp_allocator)}, context.temp_allocator)
+	out, ferr := os.create(log)
+	if ferr != nil {
+		check(name, false, fmt.tprintf("cannot make %s: %v", log, ferr))
+		return
+	}
+	p, perr := os.process_start({command = {self, path}, stdout = out, stderr = out})
+	os.close(out)
+	if perr != nil {
+		check(name, false, fmt.tprintf("cannot run play: %v", perr))
+		return
+	}
+	// Polls every 20 ms; stops at once if play exits first.
+	start := time.tick_now()
+	state, werr := os.process_wait(p, 0)
+	for werr == os.General_Error.Timeout && time.tick_since(start) < 60 * time.Second {
+		text, _ := os.read_entire_file(log, context.temp_allocator)
+		if strings.contains(string(text), line) {break}
+		time.sleep(20 * time.Millisecond)
+		state, werr = os.process_wait(p, 0)
+	}
+	if werr != os.General_Error.Timeout {
+		text, _ := os.read_entire_file(log, context.temp_allocator)
+		check(name, false, fmt.tprintf("play quit by itself before %q: %v %v, its output:\n%s", line, werr, state, text))
+		return string(text), false
+	}
+	check(name, sigterm(p.pid), "cannot send SIGTERM")
+	state, werr = os.process_wait(p, 30 * time.Second)
+	if werr != nil {
+		_ = os.process_kill(p)
+		_, _ = os.process_wait(p)
+	}
+	text, _ := os.read_entire_file(log, context.temp_allocator)
+	errs = string(text)
+	if werr != nil || !state.exited || state.exit_code != 0 || !strings.contains(errs, line) {
+		check(name, false, fmt.tprintf("no %q within 60 s, or no clean quit after: %v %v, its output:\n%s", line, werr, state, errs))
+		return errs, false
+	}
+	return errs, true
 }
 
 // The names in the directory at path, sorted.
@@ -1019,7 +1084,7 @@ test_midload_child :: proc() {
 		_, _ = run(c.name, path)
 		os.unset_env(core.env_name("MIDLOAD"))
 		_ = os.remove(core.disc_path(dir, .Vu1_Capture, context.temp_allocator))
-		errs, clean := run_midload(c.name, path, c.wait, c.fail, MIDLOAD_ASYNC_RUN if !c.wait else MIDLOAD_RUN)
+		errs, clean := run_midload(c.name, path, c.wait, c.fail, MIDLOAD_ASYNC_RUN if !c.wait else MIDLOAD_RUN, c.line if !c.wait else "")
 		check(c.name, strings.contains(errs, c.mode), fmt.tprintf("mode line:\n%s", errs))
 		check(c.name, strings.contains(errs, c.line), fmt.tprintf("no %q:\n%s", c.line, errs))
 		check(c.name, strings.contains(errs, c.quit), fmt.tprintf("quit line:\n%s", errs))
@@ -1053,6 +1118,34 @@ test_midlearn :: proc() {
 		errs, clean := run_midload(c.name, path, fail = c.fail)
 		mode := fmt.tprintf("play: mid-run %s loading on, each compile waited for", c.what)
 		check(c.name, strings.contains(errs, mode), fmt.tprintf("mode line:\n%s", errs))
+		check(c.name, strings.contains(errs, c.line), fmt.tprintf("no %q:\n%s", c.line, errs))
+		check(c.name, strings.contains(errs, c.quit), fmt.tprintf("quit line:\n%s", errs))
+		check(c.name, clean, "a temporary file is left")
+	}
+	test_midlearn_age()
+}
+
+// With records that grow every vblank (MIDLOAD_GROW=1), never quiet for
+// MIDLOAD_FRAMES: the EE's job starts at MIDLOAD_AGE vblanks after the
+// first growth (vblank 1) and loads; the PS1's, quiet only, never starts.
+@(private = "file")
+test_midlearn_age :: proc() {
+	Case :: struct {
+		name:  string,
+		label: string,
+		disc:  proc() -> []u8,
+		line:  string,
+		quit:  string,
+	}
+	cases := [?]Case {
+		{"midlearn_age_ee", "MIDLEARN AGE EE", ps2_execps2_disc, fmt.tprintf("play: mid-run learned EE compile done at vblank %d", 1 + play.MIDLOAD_AGE), "play: mid-run learned EE loads: 1 (1 records), 0 stale, 0 failed"},
+		{"midlearn_age", "MIDLEARN AGE", load_exec_disc, "", "play: mid-run learned loads: 0 (0 records), 0 stale, 0 failed"},
+	}
+	for c in cases {
+		path := write(c.name, labeled(c.disc(), c.label))
+		os.set_env(core.env_name("MIDLOAD_GROW"), "1")
+		errs, clean := run_midload(c.name, path, frames = play.MIDLOAD_AGE + 20)
+		os.unset_env(core.env_name("MIDLOAD_GROW"))
 		check(c.name, strings.contains(errs, c.line), fmt.tprintf("no %q:\n%s", c.line, errs))
 		check(c.name, strings.contains(errs, c.quit), fmt.tprintf("quit line:\n%s", errs))
 		check(c.name, clean, "a temporary file is left")
@@ -1318,7 +1411,7 @@ test_export :: proc() {
 	// with the file.
 	when ODIN_OS != .Windows {
 		setup_tsv :: proc(name, out: string) -> string {
-			state, _, e, err := os.process_exec({command = {"sh", "-c", "PS_RECOMP=.; odin() { return 1; }; . ./setup.sh"}, working_dir = out}, context.temp_allocator)
+			state, _, e, err := capture.exec({command = {"sh", "-c", "PS_RECOMP=.; odin() { return 1; }; . ./setup.sh"}, working_dir = out}, context.temp_allocator)
 			check(name, err == nil && state.exit_code != 0, fmt.tprintf("setup.sh in %s did not stop at the odin build: %v %s", out, err, e))
 			return read(out, "build/recomp.tsv")
 		}
@@ -2073,7 +2166,7 @@ run_compat :: proc(name: string, args: []string) -> (out, errs: string, ok: bool
 	append(&command, ..args)
 	state: os.Process_State
 	o, e: []u8
-	state, o, e, err = os.process_exec({command = command[:]}, context.temp_allocator)
+	state, o, e, err = capture.exec({command = command[:]}, context.temp_allocator)
 	if err != nil {
 		check(name, false, fmt.tprintf("cannot run play: %v", err))
 		return

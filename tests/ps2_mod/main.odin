@@ -43,6 +43,7 @@ import "core:os"
 import "core:strings"
 import "ps:core"
 import "ps:ps2"
+import "ps:tests/capture"
 import cpu "ps:ps2/cpu"
 import iop "ps:ps2/iop"
 import kernel "ps:ps2/kernel"
@@ -308,7 +309,7 @@ c_calls: int
 
 fn_c :: proc() {
 	c_calls += 1
-	cpu.state.r[V0].d[0] = cpu.state.r[A0].d[0] + 100
+	cpu.reg(&cpu.state.r, V0).d[0] = cpu.reg(&cpu.state.r, A0).d[0] + 100
 }
 
 test_refusals :: proc() {
@@ -356,9 +357,9 @@ log_words :: proc() -> []u32 {
 }
 
 host_call :: proc(t: u32, arg: u64) -> u64 {
-	cpu.state.r[A0].d[0] = arg
+	cpu.reg(&cpu.state.r, A0).d[0] = arg
 	cpu.call(t)
-	return cpu.state.r[V0].d[0]
+	return cpu.reg(&cpu.state.r, V0).d[0]
 }
 
 // The log of a run with no chain.
@@ -476,7 +477,7 @@ CHILDREN :: [?]Child{{"none", mem.MOD_ORIGINAL}, {"before", G_X}, {"inside", G_Y
 children :: proc() {
 	self, _ := os.get_executable_path(context.temp_allocator)
 	for c in CHILDREN {
-		state, _, errs, perr := os.process_exec({command = {self, c.name}}, context.temp_allocator)
+		state, _, errs, perr := capture.exec({command = {self, c.name}}, context.temp_allocator)
 		check(perr == nil && state.exit_code == 1, fmt.tprintf("child %s: %v exit %d", c.name, perr, state.exit_code))
 		check(strings.contains(string(errs), "outside a replacement"), fmt.tprintf("child %s said %q", c.name, string(errs)))
 	}

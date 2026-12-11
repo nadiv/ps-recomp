@@ -9,6 +9,7 @@
 // itself because snapshots restore it.
 package ps2_gs
 
+import "base:intrinsics"
 import "core:math"
 import "core:simd"
 
@@ -100,12 +101,15 @@ Ctx :: struct {
 write :: proc(reg: u8, v: u64) #no_bounds_check {
 	switch reg {
 	case GS_PRIM: nq = 0
+	// cur's fields are stored at the widths vertex loads them: c as one 16
+	// byte vector, s and t as one 8 byte word, the rest 4 bytes each. A
+	// load spanning several narrower stores cannot take its data from the
+	// store queue and waits for them to retire.
 	case GS_RGBAQ:
-		cur.c = {f32(v & 0xff), f32((v >> 8) & 0xff), f32((v >> 16) & 0xff), f32((v >> 24) & 0xff)}
+		rgba := #simd[4]u32{u32(v), u32(v) >> 8, u32(v) >> 16, u32(v) >> 24} & 0xff
+		intrinsics.unaligned_store((^#simd[4]f32)(&cur.c), cast(#simd[4]f32)rgba)
 		cur.q = transmute(f32)u32(v >> 32)
-	case GS_ST:
-		cur.s = transmute(f32)u32(v)
-		cur.t = transmute(f32)u32(v >> 32)
+	case GS_ST: (^u64)(&cur.s)^ = v
 	case GS_UV:
 		cur.u = f32(v & 0x3fff) / 16
 		cur.v = f32((v >> 16) & 0x3fff) / 16
@@ -119,8 +123,10 @@ write :: proc(reg: u8, v: u64) #no_bounds_check {
 	case 0x16, 0x17: // TEX2_1/2: PSM and CLUT fields of TEX0
 		MASK :: u64(0x3f) << 20 | 0xffff_ffe0_0000_0000
 		t := &state.regs[reg - 0x10]
-		t^ = (t^ &~ MASK) | (v & MASK)
-		clut_load(t^)
+		t0 := (t^ &~ MASK) | (v & MASK)
+		ctx_gen += u64(t0 != t^) // decode_ctx reads TEX0
+		t^ = t0
+		clut_load(t0)
 	case GS_TRXDIR: xfer_start(u32(v))
 	}
 }
@@ -132,17 +138,52 @@ prim_attrs :: proc() -> u64 {
 	return prim
 }
 
+// Stores a queue entry in pieces every reader of the queue loads inside of: x,y,z 16 B,
+// c 16 B, s,t 8 B, q 4 B, u,v 8 B, fog 4 B. A load that lies inside one pending store is
+// forwarded from it at any offset; a load spanning two stores waits for both to retire
+// (about 18 cycles on Zen 4). draw, hw_state and haz load u,v 8 B at +0x2c, which spanned
+// the old 16 B s,t,q,u and 8 B v,fog pieces. The 8 and 4 B pieces are volatile so LLVM
+// does not merge them back into wider stores.
+@(private)
+queue_put :: #force_inline proc "contextless" (e: ^Vertex, xyz: #simd[2]u64, c: #simd[4]f32, st: u64, q: u32, uv: u64, fog: u32) {
+	intrinsics.unaligned_store((^#simd[2]u64)(e), xyz)
+	intrinsics.unaligned_store((^#simd[4]f32)(&e.c), c)
+	intrinsics.volatile_store((^u64)(&e.s), st)
+	intrinsics.volatile_store((^u32)(&e.q), q)
+	intrinsics.volatile_store((^u64)(&e.u), uv)
+	intrinsics.volatile_store((^u32)(&e.fog), fog)
+}
+
+// Copies a queue entry piece by piece, loading each piece at the width queue_put stored it.
+@(private)
+queue_copy :: #force_inline proc "contextless" (d, s: ^Vertex) {
+	xyz := intrinsics.unaligned_load((^#simd[2]u64)(s))
+	c := intrinsics.unaligned_load((^#simd[4]f32)(&s.c))
+	st := intrinsics.volatile_load((^u64)(&s.s))
+	q := intrinsics.volatile_load((^u32)(&s.q))
+	uv := intrinsics.volatile_load((^u64)(&s.u))
+	fog := intrinsics.volatile_load((^u32)(&s.fog))
+	queue_put(d, xyz, c, st, q, uv, fog)
+}
+
 @(private)
 vertex :: proc(xyz: u64, z: f64, kick: bool) #no_bounds_check {
 	prim := prim_attrs()
 	ctx := u32(prim >> 9) & 1
 	off := state.regs[0x18 + ctx]
-	v := cur
-	v.x = (f32(xyz & 0xffff) - f32(off & 0xffff)) / 16
-	v.y = (f32((xyz >> 16) & 0xffff) - f32((off >> 32) & 0xffff)) / 16
-	v.z = z
+	x := (f32(xyz & 0xffff) - f32(off & 0xffff)) / 16
+	y := (f32((xyz >> 16) & 0xffff) - f32((off >> 32) & 0xffff)) / 16
+	// cur is read field by field at the widths write stored it (volatile, so
+	// the loads are not merged into wider ones): a whole-struct copy loads
+	// 16 bytes over its narrow stores and stalls. The queue entry is stored
+	// as queue_put's pieces.
+	c := intrinsics.unaligned_load((^#simd[4]f32)(&cur.c))
+	st := intrinsics.volatile_load((^u64)(&cur.s))
+	q := transmute(u32)intrinsics.volatile_load(&cur.q)
+	uv := u64(transmute(u32)intrinsics.volatile_load(&cur.u)) | u64(transmute(u32)intrinsics.volatile_load(&cur.v)) << 32
+	fog := transmute(u32)intrinsics.volatile_load(&cur.fog)
 	if nq >= len(queue) {panic("gs: vertex queue overrun")}
-	queue[nq] = v
+	queue_put(&queue[nq], #simd[2]u64{transmute(u64)[2]f32{x, y}, transmute(u64)z}, c, st, q, uv, fog)
 	nq += 1
 	kind := prim & 7
 	@(static, rodata) need := [8]int{1, 2, 2, 3, 3, 3, 2, 1}
@@ -150,13 +191,14 @@ vertex :: proc(xyz: u64, z: f64, kick: bool) #no_bounds_check {
 	if kick && kind != 7 {draw(kind, prim)}
 	switch kind {
 	case 2: // line strip
-		queue[0] = queue[1]
+		queue_copy(&queue[0], &queue[1])
 		nq = 1
 	case 4: // triangle strip
-		queue[0], queue[1] = queue[1], queue[2]
+		queue_copy(&queue[0], &queue[1])
+		queue_copy(&queue[1], &queue[2])
 		nq = 2
 	case 5: // triangle fan
-		queue[1] = queue[2]
+		queue_copy(&queue[1], &queue[2])
 		nq = 2
 	case:
 		nq = 0

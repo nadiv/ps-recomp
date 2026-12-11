@@ -38,7 +38,7 @@ main :: proc() {
 		check(core.NATIVE_ARCH != core.NATIVE_ARCH_WASM32, "a native build's arch is not wasm32's")
 	}
 	for arch in u32(0) ..= 5 {
-		want := arch == core.NATIVE_ARCH
+		want := arch == core.NATIVE_BLOB_ARCH
 		check(core.blob_valid(header(arch)) == want, fmt.tprintf("arch %d valid: want %v", arch, want))
 		if want {continue}
 		_, err := core.native_load(header(arch), nil)

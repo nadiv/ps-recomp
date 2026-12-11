@@ -55,6 +55,9 @@ Codec_Put :: struct {
 	// the heap without the walk reaching it, and which a load leaves as
 	// they are. ("drop" fields load zeroed, so none of theirs is kept.)
 	kept:  ^[dynamic]rawptr,
+	// When set: a walk that goes past host values (state_cross's free of a
+	// native build's objects), collecting each coroutine it meets.
+	cos:   ^[dynamic]^Coroutine,
 }
 
 @(private = "file")
@@ -200,7 +203,10 @@ codec_put :: proc(c: ^Codec_Put, p: rawptr, ti: ^runtime.Type_Info, mode: Codec_
 	case runtime.Type_Info_Map: return codec_put_map(c, p, ti, v)
 	}
 	// A pointer, procedure, cstring, any, typeid or union of them: nil only.
-	if !all_zero(p, ti.size) {return codec_fail(c, "a host value")}
+	if !all_zero(p, ti.size) {
+		if c.cos == nil {return codec_fail(c, "a host value")}
+		if ti.id == typeid_of(^Coroutine) {append(c.cos, (^^Coroutine)(p)^)}
+	}
 	return true
 }
 

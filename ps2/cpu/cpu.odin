@@ -9,6 +9,7 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:os"
 import "ps:core"
+import r5900 "../r5900"
 
 // A general-purpose register: 128 bits on the R5900. Non-MMI instructions
 // only touch the low doubleword.
@@ -37,19 +38,45 @@ Fpr :: struct #raw_union {
 	i: i32,
 }
 
+// The GPRs, in the slots r5900.GPR_SLOT gives: reach GPR n through reg.
+// A struct and not an array, so that indexing it by a GPR's number does
+// not compile, and so that a state file from before the permutation
+// refuses to load ("its type changed") instead of loading into the
+// wrong registers.
+Gpr_File :: struct {
+	slot: [32]Gpr,
+}
+
+// GPR n (its low 5 bits) of a register file.
+reg :: #force_inline proc "contextless" (f: ^Gpr_File, n: $T) -> ^Gpr where intrinsics.type_is_integer(T) {
+	return &f.slot[r5900.gpr_slot[n & 31]]
+}
+
+// The header before r is the machine's, not a thread's: state_restore keeps
+// it, and the spin probe and a hook's return leave it out. It sits before r
+// so native code reaches it, and r's first 14 slots (the GPRs it uses
+// most, r5900.GPR_SLOT), with a one-byte displacement (recomp/r5900
+// native.odin STATE_SLOT).
 Cpu :: struct {
-	r:      [32]Gpr,
-	hi, lo: Gpr, // d[1] are HI1/LO1 of the second multiply pipe
-	sa:     u32, // shift amount for QFSRV, in bits
-	f:      [32]Fpr,
-	acc:    Fpr,
-	fcr31:  u32,
-	cop0:   [32]u32, // [9] is not Count but its base (count_read)
-	cycles: u64,
+	cycles:     u64,
+	// The cycles at which run_events next has work: native code, the
+	// interpreter and recompiled code call it once cycles reach it.
+	next_event: u64,
+	// Set while an unwind returns to an outer call (ps2 interp_call): native
+	// code tests it after each guest call (recomp/r5900 native.odin) and
+	// recompiled Odin code too (emit.odin), and returns at once. Set and
+	// cleared within one call chain.
+	unwinding:  bool,
+	r:          Gpr_File,
+	hi, lo:     Gpr, // d[1] are HI1/LO1 of the second multiply pipe
+	sa:         u32, // shift amount for QFSRV, in bits
+	f:          [32]Fpr,
+	acc:        Fpr,
+	fcr31:      u32,
+	cop0:       [32]u32, // [9] is not Count but its base (count_read)
 }
 
 state: Cpu
-next_event: u64
 
 // What the interpreter charges an instruction; matches the recompiler's
 // cycles_per_insn option.
@@ -73,9 +100,8 @@ spin_dirty: u32
 SPIN_SIDE :: 1
 SPIN_EVENT :: 2
 SPIN_ROTATE :: 4
-// The bytes of a Cpu the spin probe compares: all but cycles (and the
-// padding before it).
-STATE_BYTES :: int(offset_of(Cpu, cop0)) + size_of(Cpu{}.cop0)
+// The bytes of a Cpu the spin probe compares, from r: all but the header.
+STATE_BYTES :: int(offset_of(Cpu, cop0)) + size_of(Cpu{}.cop0) - int(offset_of(Cpu, r))
 // The cycles the spin skip added, for STATS.
 spin_cycles: u64
 
@@ -101,11 +127,11 @@ count_write :: proc "contextless" (c: ^Cpu, v: u32) {
 }
 
 // Make state the saved registers of a thread or of interrupted code. The
-// cycles and Count's base are the machine's, so they stay as they are.
+// header and Count's base are the machine's, so they stay as they are.
 state_restore :: proc "contextless" (saved: ^Cpu) {
-	cycles, base := state.cycles, state.cop0[9]
+	cycles, next, unwinding, base := state.cycles, state.next_event, state.unwinding, state.cop0[9]
 	state = saved^
-	state.cycles, state.cop0[9] = cycles, base
+	state.cycles, state.next_event, state.unwinding, state.cop0[9] = cycles, next, unwinding, base
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -260,7 +286,7 @@ call :: proc(addr: u32) {
 		interp_hook(addr)
 		return
 	}
-	fatal("call to unknown function %08x (ra %08x)", addr, u32(state.r[31].d[0]))
+	fatal("call to unknown function %08x (ra %08x)", addr, u32(reg(&state.r, 31).d[0]))
 }
 
 // cpu.call from host code that runs guest code and goes on after it (an
@@ -273,7 +299,7 @@ host_call :: proc(addr: u32) {
 	} else {
 		fr := Interp_Frame {
 			target  = addr,
-			sp      = u32(state.r[29].d[0]),
+			sp      = u32(reg(&state.r, 29).d[0]),
 			depth   = interp_top == nil ? 0 : interp_top.depth,
 			barrier = true,
 			prev    = interp_top,
@@ -374,11 +400,6 @@ Interp_Frame :: struct {
 	prev:            ^Interp_Frame,
 }
 interp_top: ^Interp_Frame
-// Set while an unwind returns to an outer call (ps2 interp_call): native
-// code tests it after each guest call (recomp/r5900 native.odin) and
-// recompiled Odin code too (emit.odin), and returns at once. Set and
-// cleared within one call chain: not state.
-unwinding: bool
 interp_tops: [256]^Interp_Frame
 
 // A run's own facts, an interpreted one's (ps2 interp_body) or a learned
@@ -530,7 +551,7 @@ GPR_NAMES := [32]string {
 
 dump_regs :: proc() {
 	for n in 0 ..< 32 {
-		fmt.eprintf("%4s %016x%s", GPR_NAMES[n], state.r[n].d[0], n % 4 == 3 ? "\n" : "  ")
+		fmt.eprintf("%4s %016x%s", GPR_NAMES[n], reg(&state.r, n).d[0], n % 4 == 3 ? "\n" : "  ")
 	}
 	fmt.eprintfln("  hi %016x    lo %016x  cycles %d", state.hi.d[0], state.lo.d[0], state.cycles)
 }
@@ -538,13 +559,19 @@ dump_regs :: proc() {
 // Emulated state, saved and restored by snapshots (snap.odin).
 cpu_snap :: proc() {
 	core.snap_add(&state)
-	core.snap_add(&next_event)
+	// A state file from before GPR_SLOT holds r as [32]Gpr in register order.
+	core.state_convert(Gpr_File, [32]Gpr, proc(dst: ^Gpr_File, src: ^[32]Gpr) {
+		for g, n in src {reg(dst, n)^ = g}
+	})
+	// Before it moved into state, its own region: the name stays, so state
+	// files from then load.
+	core.snap_add(&state.next_event, "&next_event")
 	core.snap_add(&in_interrupt)
 	core.snap_add(&reported)
 	when !core.FLAT {
-		core.snap_add(&interp_top)
-		core.snap_add(&interp_tops)
-		core.snap_add(&learned_top)
-		core.snap_add(&learned_tops)
+		core.snap_add_native(&interp_top)
+		core.snap_add_native(&interp_tops)
+		core.snap_add_native(&learned_top)
+		core.snap_add_native(&learned_tops)
 	}
 }

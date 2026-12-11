@@ -41,6 +41,7 @@ import "core:slice"
 import "core:strings"
 import "ps:core"
 import "ps:ps2"
+import "ps:tests/capture"
 import ps2_cpu "ps:ps2/cpu"
 import ps2_host "ps:ps2/host"
 import "ps:ps2/iop"
@@ -147,7 +148,7 @@ run :: proc(name: string, compat: bool, status: int, frames: u64 = FRAMES) -> (l
 	state: os.Process_State
 	out, errs: []u8
 	if err == nil {
-		state, out, errs, err = os.process_exec({command = {self, name}}, context.temp_allocator)
+		state, out, errs, err = capture.exec({command = {self, name}}, context.temp_allocator)
 	}
 	if err != nil {
 		check(name, false, fmt.tprintf("cannot run the child: %v", err))
@@ -224,14 +225,14 @@ child :: proc(name: string) -> ! {
 		mem.mem_init()
 		kernel.kernel_init()
 		iop.sif_init()
-		ps2_cpu.state.r[31].d[0] = PS2_RA
-		ps2_cpu.state.r[2].d[0] = 1
-		ps2_cpu.state.r[3].d[0] = 1 // ResetEE
+		ps2_cpu.reg(&ps2_cpu.state.r, 31).d[0] = PS2_RA
+		ps2_cpu.reg(&ps2_cpu.state.r, 2).d[0] = 1
+		ps2_cpu.reg(&ps2_cpu.state.r, 3).d[0] = 1 // ResetEE
 		kernel.syscall(PS2_FUNC)
-		if ps2_cpu.state.r[2].d[0] != 0 {os.exit(3)}
+		if ps2_cpu.reg(&ps2_cpu.state.r, 2).d[0] != 0 {os.exit(3)}
 		// SetTLBEntry, a number the retail table leaves undefined: retail
 		// only prints and returns, so it is no gap and goes uncounted.
-		ps2_cpu.state.r[3].d[0] = 0x56
+		ps2_cpu.reg(&ps2_cpu.state.r, 3).d[0] = 0x56
 		kernel.syscall(PS2_FUNC)
 		// SifSetDma of an RPC bind packet {header, rec_id, pkt, rpc_id,
 		// client, sid} to the IOP's command buffer.
@@ -243,9 +244,9 @@ child :: proc(name: string) -> ! {
 		for w, i in ([]u32{PKT, iop.IOP_CMDBUF, 0x40, 0}) {
 			mem.wr32(LIST + 4 * u32(i), w)
 		}
-		ps2_cpu.state.r[3].d[0] = 0x77
-		ps2_cpu.state.r[4].d[0] = LIST
-		ps2_cpu.state.r[5].d[0] = 1
+		ps2_cpu.reg(&ps2_cpu.state.r, 3).d[0] = 0x77
+		ps2_cpu.reg(&ps2_cpu.state.r, 4).d[0] = LIST
+		ps2_cpu.reg(&ps2_cpu.state.r, 5).d[0] = 1
 		kernel.syscall(SIF_PC)
 		for w, i in ([]u32{0x00000029, 0x03e00008, 0}) {
 			mem.wr32(PS2_FUNC + 4 * u32(i), w)

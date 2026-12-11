@@ -68,6 +68,7 @@ import "ps:core/disc"
 import "ps:ps2"
 import "ps:psx"
 import "ps:recomp/native"
+import "ps:recomp/r5900"
 
 main :: proc() {
 	os.exit(run(os.args))
@@ -76,6 +77,8 @@ main :: proc() {
 // Run play with the command line args (args[0] the executable). The exit
 // status: 0 when the game ends, 1 on a failure, 2 on a usage error.
 run :: proc(args: []string) -> int {
+	// Before any EE compile, here or in a child, which runs this too.
+	r5900.trace_entries = ee_trace()
 	switch {
 	case len(args) == 1:
 		return launcher(args[0])
@@ -247,7 +250,8 @@ learned_set :: proc(recs: []core.Learn_Record, cpu: core.Learn_Cpu, interp: []na
 	}
 	key := slice.clone_to_dynamic(([^]u8)(raw_data(keys))[:len(keys) * size_of(Key)], context.temp_allocator)
 	append(&key, ..learned_interp_bytes(interp))
-	return fmt.tprintf("%016x", xxhash.XXH3_64_default(key[:])), true
+	set := fmt.tprintf("%016x", xxhash.XXH3_64_default(key[:]))
+	return ee_key(set) if cpu == .Ee else set, true
 }
 
 // The rows of cpu's records in the disc directory dir's learn directory,
@@ -355,6 +359,7 @@ mods_blob :: proc(dir: string, ee, compile: bool, deadline: time.Duration) -> st
 		return ""
 	}
 	key := fmt.tprintf("%016x", core.mod_set_hash(set))
+	if ee {key = ee_key(key)}
 	if !core.blob_cached(dir, core.COMMIT, .Mods, key) {
 		if !compile {
 			fmt.eprintln("play: no native code for the mods (not compiled in the compat run)")
