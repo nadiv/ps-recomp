@@ -415,13 +415,19 @@ Fault_Site :: struct {
 
 // x86-64 SysV: a routine call_shared emits once per Asm for every call
 // of body under the same entry state, which finish places after the slow
-// routines. Only a host-calling one (host) keeps that state: the MXCSR
-// swap its host call makes (swap), the rbx bias and the kregs it reloads.
+// routines. Every one keeps the state rbx points into and its bias (state,
+// bias): finish emits it after the last function, whose state may not be
+// the site's: a body reads an import's field through rbx only where that
+// import is the state (an EE function's VU0 macro op reads vu.k through
+// rdx, and its routine read it through rbx without the site's state).
+// Only a host-calling one (host) keeps the rest: the MXCSR swap its host
+// call makes (swap) and the kregs it reloads.
 @(private)
 Shared :: struct {
 	body:  proc(a: ^Asm, done: Label),
 	host:  bool,
 	swap:  bool,
+	state: string,
 	bias:  u32,
 	kregs: int,
 	kreg:  [4]u32,
@@ -1983,9 +1989,9 @@ out_of_line :: proc(a: ^Asm, body: proc(a: ^Asm)) -> (far, done: Label) {
 // host call does.
 call_shared :: proc(a: ^Asm, body: proc(a: ^Asm, done: Label), host: bool) {
 	assert(a.arch == .X64_SysV, "native: call_shared is x86-64 SysV's")
-	key := Shared{body = body, host = host}
+	key := Shared{body = body, host = host, state = a.state, bias = a.rbx_bias}
 	if host {
-		key.swap, key.bias, key.kregs, key.kreg = a.round_zero && a.near == 0, a.rbx_bias, a.kregs, a.kreg
+		key.swap, key.kregs, key.kreg = a.round_zero && a.near == 0, a.kregs, a.kreg
 	}
 	at, found := Label(0), false
 	for s in a.shared {
@@ -2012,10 +2018,10 @@ call_shared :: proc(a: ^Asm, body: proc(a: ^Asm, done: Label), host: bool) {
 @(private = "file")
 emit_shared :: proc(a: ^Asm) {
 	#assert(CACHE_MAX == 4) // x64.odin's X64_CACHE: rsi, rdi, r8, r9
-	cached, rz, near, bias, kregs, kreg := a.cached, a.round_zero, a.near, a.rbx_bias, a.kregs, a.kreg
+	cached, rz, near, state, bias, kregs, kreg := a.cached, a.round_zero, a.near, a.state, a.rbx_bias, a.kregs, a.kreg
 	for s in a.shared {
 		bind(a, s.at)
-		a.cached, a.round_zero, a.near, a.rbx_bias, a.kregs, a.kreg = nil, s.swap, 0, s.bias, s.kregs, s.kreg
+		a.cached, a.round_zero, a.near, a.state, a.rbx_bias, a.kregs, a.kreg = nil, s.swap, 0, s.state, s.bias, s.kregs, s.kreg
 		if s.host {emit8(a, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x51)} // push rsi, rdi, r8, r9, rcx
 		done := new_label(a)
 		s.body(a, done)
@@ -2023,7 +2029,7 @@ emit_shared :: proc(a: ^Asm) {
 		if s.host {emit8(a, 0x59, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e)} // pop rcx, r9, r8, rdi, rsi
 		emit8(a, 0xc3) // ret
 	}
-	a.cached, a.round_zero, a.near, a.rbx_bias, a.kregs, a.kreg = cached, rz, near, bias, kregs, kreg
+	a.cached, a.round_zero, a.near, a.state, a.rbx_bias, a.kregs, a.kreg = cached, rz, near, state, bias, kregs, kreg
 }
 
 // A cold path is emitted at func_end, outside every near region, so it
