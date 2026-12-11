@@ -1343,14 +1343,40 @@ rn_by_bits :: proc(a: ^Asm) -> bool {
 // result is the correctly rounded one. A result with exponent 0 or 255 is
 // redone out of line as float_op in a near region: f32 denormals round
 // at a coarser step, and NaN, infinity and zero need no rounding.
+// With clamp, A is then clamped as fclamp_gpr does, on the redone path
+// only where integer ops round: the hot path's exponent is 1..254.
 // Uses B, C and V0-V3.
-float_div_rn :: proc(a: ^Asm) {
+float_div_rn :: proc(a: ^Asm, clamp := false) {
 	if !rn_by_bits(a) {
 		float_op(a, .Fdiv, .A, .B)
+		if clamp {fclamp_gpr(a, .A, .C)}
 		return
 	}
-	far, done := out_of_line(a, x64_div_near)
+	far, done := out_of_line(a, clamp ? div_near_clamp : x64_div_near)
 	x64_float_rn(a, far, div = true)
+	bind(a, done)
+}
+
+// float_div_rn's rare path with clamp.
+@(private = "file")
+div_near_clamp :: proc(a: ^Asm) {
+	x64_div_near(a)
+	fclamp_gpr(a, .A, .C)
+}
+
+// r = the f32 bits in r clamped as the VU's cpu.fclamp: exponent 255 to
+// +-FMAX, exponent 0 to +-0. Uses t.
+fclamp_gpr :: proc(a: ^Asm, r, t: Reg) {
+	zero, done := new_label(a), new_label(a)
+	mov(a, t, r)
+	alu_imm(a, .And, t, 0x7f800000)
+	br_zero(a, t, zero)
+	br_cmp_imm(a, .Ne, t, 0x7f800000, done)
+	alu_imm(a, .And, r, 0x80000000)
+	alu_imm(a, .Or, r, 0x7f7fffff)
+	jmp(a, done)
+	bind(a, zero)
+	alu_imm(a, .And, r, 0x80000000)
 	bind(a, done)
 }
 

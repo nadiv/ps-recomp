@@ -945,13 +945,17 @@ x64_float_sqrt :: proc(a: ^Asm, r: Reg) {
 // float_div_rn's and float_sqrt_rn's hot path, with MXCSR rounding toward
 // zero: the f32 bits in A (and B for div) to V0 (V1), widened to V2 (V3),
 // divided or square-rooted in f64, and the f64 bits rounded to f32 nearest
-// in rax: plus half an f32 ulp (bit 28), then the low 29 bits dropped, and
-// the exponent rebiased by 1023 - 127. No tie arises (float_div_rn), so
-// none is broken to even.
+// in rax: plus half an f32 ulp (bit 28) and less the exponent rebias
+// (1023 - 127) << 52 in one add of RN_ADD, then the low 29 bits dropped.
+// No tie arises (float_div_rn), so none is broken to even. A quotient's
+// sign is the xor of the operands' (B), not taken off rax: it is bit 34
+// after the shift, past the 32 bits A keeps.
 // A result whose f32 exponent is not 1..254, or a negative root, goes to
-// far, with V0 and V1 still the operands.
+// far, with V0 and V1 still the operands. The rebias wraps an f64 exponent
+// under 1023 - 127 (zero too) to 1152 or more, out of that range.
 @(private)
 x64_float_rn :: proc(a: ^Asm, far: Label, div: bool) {
+	RN_ADD :: u64(0xc800_0000_1000_0000) // 2^28 - (1023 - 127) << 52, mod 2^64
 	A, B, C := X64_REG[.A], X64_REG[.B], X64_REG[.C]
 	V0, V1, V2, V3 := u8(Vreg.V0), u8(Vreg.V1), u8(Vreg.V2), u8(Vreg.V3)
 	emit8(a, 0x66)
@@ -965,36 +969,33 @@ x64_float_rn :: proc(a: ^Asm, far: Label, div: bool) {
 		op_rr(a, false, 0x0f5a, V3, V1)
 		emit8(a, 0xf2)
 		op_rr(a, false, 0x0f5e, V2, V3) // divsd
+		op_rr(a, false, 0x31, A, B) // xor: the sign to B
+		op_imm(a, 4, B, 0x80000000) // and
 	} else {
 		emit8(a, 0xf2)
 		op_rr(a, false, 0x0f51, V2, V2) // sqrtsd
 	}
+	rex(a, true, 0, C)
+	emit8(a, 0xb8 | C & 7) // mov rcx, imm64
+	emit32(a, u32(RN_ADD & 0xffff_ffff))
+	emit32(a, u32(RN_ADD >> 32))
 	emit8(a, 0x66)
 	op_rr(a, true, 0x0f7e, V2, A) // movq rax, xmm2
-	if div { 	// the sign to B, and off rax
-		op_rr(a, true, 0x89, A, B)
-		op_rr(a, true, 0xc1, 5, B) // shr 32
-		emit8(a, 32)
-		op_imm(a, 4, B, 0x80000000) // and
-		op_rr(a, true, 0x0fba, 6, A) // btr 63
-		emit8(a, 63)
-	}
-	op_rr(a, true, 0x81, 0, A) // add half an f32 ulp: no tie to break
-	emit32(a, 0x1000_0000)
+	op_rr(a, true, 0x01, C, A) // add
 	op_rr(a, true, 0xc1, 5, A) // shr 29
 	emit8(a, 29)
-	// In range when the f64 exponent, now bits 23-33, is 897..1150 (f32
-	// 1..254); a root's sign bit, now bit 34, puts rcx past it too.
+	// In range when the f32 exponent, now bits 23-33, is 1..254; a
+	// quotient's sign bit, now bit 34, is masked off, a root's puts ecx
+	// past the range too.
 	op_rr(a, true, 0x89, A, C)
 	op_rr(a, true, 0xc1, 5, C) // shr 23
 	emit8(a, 23)
-	op_rr(a, true, 0x81, 5, C) // sub
-	emit32(a, 897)
-	op_rr(a, true, 0x81, 7, C) // cmp
-	emit32(a, 254)
+	if div {op_imm(a, 4, C, 0x7ff)} // and
+	op_imm(a, 5, C, 1) // sub
+	op_imm(a, 7, C, 254) // cmp
 	jump(a, int(CC[.Geu]), far)
-	op_imm(a, 5, A, 0xc000_0000) // sub (1023 - 127) << 23 in 32 bits: the result is under 2^31
-	if div {op_rr(a, false, 0x09, B, A)} // or the sign in
+	// An in-range root is under 2^31 already.
+	if div {op_rr(a, false, 0x09, B, A)} // or the sign in, bit 34 cleared
 }
 
 // float_div_rn's rare path: A = V0 / V1 as divss rounds to nearest.

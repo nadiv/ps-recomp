@@ -699,8 +699,8 @@ window_call :: proc(a: ^native.Asm, lw, pc: u32) {
 // float_sqrt_rn). Uses C, LD and V0-V3.
 @(private = "file")
 quotient :: proc(a: ^native.Asm, key: u32) {
-	if key != 0x39 {fclamp_gpr(a, .A, .C)}
-	fclamp_gpr(a, .B, .C)
+	if key != 0x39 {native.fclamp_gpr(a, .A, .C)}
+	native.fclamp_gpr(a, .B, .C)
 	store, fmax := native.new_label(a), native.new_label(a)
 	switch key {
 	case 0x38:
@@ -711,7 +711,7 @@ quotient :: proc(a: ^native.Asm, key: u32) {
 		native.mov(a, .LD, .A)
 		native.alu(a, .Xor, .LD, .B)
 		native.br_zero(a, .C, fmax)
-		native.float_div_rn(a)
+		native.float_div_rn(a, clamp = true)
 	case 0x39:
 		// math.sqrt(abs(ct[ftf])), the root not clamped
 		native.mov(a, .A, .B)
@@ -730,9 +730,8 @@ quotient :: proc(a: ^native.Asm, key: u32) {
 		native.alu_imm(a, .And, .C, 0x7f800000)
 		native.mov(a, .A, .LD)
 		native.br_zero(a, .C, fmax)
-		native.float_div_rn(a)
+		native.float_div_rn(a, clamp = true)
 	}
-	fclamp_gpr(a, .A, .C)
 	native.jmp(a, store)
 	native.bind(a, fmax) // the sign in LD
 	native.mov(a, .A, .LD)
@@ -757,7 +756,7 @@ efu :: proc(a: ^native.Asm, u: Unit, lw, key: u32) {
 	fs, fsf := (lw >> 11) & 31, (lw >> 21) & 3
 	lane :: proc(a: ^native.Asm, u: Unit, r: native.Reg, fs, k: u32) {
 		native.imp_load(a, r, IMPORTS[u][.Vf], 16 * fs + 4 * k)
-		fclamp_gpr(a, r, .C)
+		native.fclamp_gpr(a, r, .C)
 	}
 	switch key {
 	case 0x70 ..= 0x73: // s.x * s.x + s.y * s.y + s.z * s.z
@@ -783,7 +782,7 @@ efu :: proc(a: ^native.Asm, u: Unit, lw, key: u32) {
 	}
 	switch key {
 	case 0x70, 0x76: // ESADD, ESUM
-		fclamp_gpr(a, .A, .C)
+		native.fclamp_gpr(a, .A, .C)
 	case 0x71, 0x73, 0x79, 0x7a: // ERSADD, ERLENG, ERSQRT, ERCPR: of 1
 		native.mov(a, .B, .A)
 		native.mov_imm(a, .A, 0x3f800000)
@@ -799,23 +798,6 @@ efu :: proc(a: ^native.Asm, u: Unit, lw, key: u32) {
 		native.call(a, EFU, .A, .B)
 	}
 	native.imp_store(a, IMPORTS[u][.Vf], .A, VU_P_NEXT) // P lands after the op's latency
-}
-
-// r = cpu.fclamp of the f32 bits in r: exponent 255 to +-FMAX, exponent 0
-// to +-0. Uses t.
-@(private = "file")
-fclamp_gpr :: proc(a: ^native.Asm, r, t: native.Reg) {
-	zero, done := native.new_label(a), native.new_label(a)
-	native.mov(a, t, r)
-	native.alu_imm(a, .And, t, 0x7f800000)
-	native.br_zero(a, t, zero)
-	native.br_cmp_imm(a, .Ne, t, 0x7f800000, done)
-	native.alu_imm(a, .And, r, 0x80000000)
-	native.alu_imm(a, .Or, r, 0x7f7fffff)
-	native.jmp(a, done)
-	native.bind(a, zero)
-	native.alu_imm(a, .And, r, 0x80000000)
-	native.bind(a, done)
 }
 
 // Code for VU0 macro op w as vu.vu_op runs it, or false to leave it there.
@@ -1571,7 +1553,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 			if ft == 0 || dest == 0 {return}
 			land_pending(a, u, false)
 			native.imp_load(a, .A, vf, VU_P)
-			fclamp_gpr(a, .A, .C)
+			native.fclamp_gpr(a, .A, .C)
 			for k in u32(0) ..< 4 {
 				if dest & (8 >> k) != 0 {native.imp_store(a, vf, .A, 16 * ft + 4 * k)}
 			}
