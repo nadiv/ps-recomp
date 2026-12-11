@@ -860,8 +860,14 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 	// CSM2 reads one row of a cbw-wide buffer; CSM1 at most 4 blocks.
 	if csm2 {shown_read(cbp, cbw, cpsm, cov, 1)} else {shown_read_blocks(cbp, cbp + 4)}
 	if csm2 {band_read(cpsm, cbp, cbw, cou * 16, cov, n, 1)} else {band_read_blocks(cbp, cbp + 4)}
+	// A load that changes what a draw reads moves ctx_gen: draw keeps its
+	// context, hw_state its CLUT copy and the texture cache its decoded
+	// tiles while ctx_gen holds. Here: the copy named (a hit or a dispatch
+	// moves clut_off); in software, the entries.
 	if hw_on {
+		off, ok, exact := hw.clut_off, hw.clut_ok, hw.clut_exact
 		hw_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
+		ctx_gen += u64(hw.clut_off != off || hw.clut_ok != ok || hw.clut_exact != exact)
 		// The texture dump and pack (texdump.odin) note where the load read
 		// from, and fill clut from their copy of local memory only for a
 		// texture they hash: games load CLUTs thousands of times a frame.
@@ -872,7 +878,10 @@ clut_load :: proc(tex0: u64) #no_bounds_check {
 	// the entry last compared, so it moves only when a stored word differs
 	// from the one it replaces: a load of what is there already leaves every
 	// entry's last verdict standing.
-	if clut_copy(cpsm, cbp, cbw, cou, cov, csm2, base, 0, n) != 0 {clut_gen += 1}
+	if clut_copy(cpsm, cbp, cbw, cou, cov, csm2, base, 0, n) != 0 {
+		clut_gen += 1
+		ctx_gen += 1
+	}
 }
 
 // Entries lo..hi of a CLUT load of (cpsm, cbp, cbw, cou, cov, csm2) at

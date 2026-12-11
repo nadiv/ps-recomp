@@ -216,6 +216,8 @@ CASES := [?]Case {
 	{"clut hit wrap", clut_hit_wrap},
 	{"clut hit full", clut_hit_full},
 	{"clut hit ctx2", clut_hit_ctx2},
+	{"clut same tex0", clut_same_tex0},
+	{"clut same tex0 ref", clut_same_tex0_ref},
 	{"clut pass", clut_pass},
 	{"clut chain", clut_chain},
 	{"clut pass drawn", clut_pass_drawn},
@@ -1695,6 +1697,17 @@ child :: proc(scale: u32) -> ! {
 			want[r][i] = slice.clone(gs.vram[:])
 		}
 	}
+	// The GPU rounds compare against the software ones: a case both
+	// renderers could get wrong alike checks against its reference here.
+	same, ref := -1, -1
+	for c, i in CASES {
+		if c.draw == clut_same_tex0 {same = i}
+		if c.draw == clut_same_tex0_ref {ref = i}
+	}
+	if !slice.equal(want[0][same], want[0][ref]) {
+		fmt.eprintfln("FAIL gs_hw scale %d, clut same tex0: software draws differ from clut same tex0 ref", scale)
+		os.exit(1)
+	}
 
 	if !gs.hw_init(nil, scale) {
 		fmt.eprintln("gs_hw: skip, no Vulkan device")
@@ -2191,6 +2204,30 @@ clut_hit_ctx2 :: proc() {
 	clut_band(1, b)
 	gs.gs_write(0x07, t4) // TEX0_2
 	band_draw(2)
+}
+
+// TEX0_2 loads B, TEX0_1 loads A and draws, then TEX0_2 is written again
+// with the value it holds (a load of B, a hit) and context 1 draws with no
+// TEX0_1 write: B's entries. The registers are unchanged, so only the
+// load's ctx_gen bump (clut_load) moves the drawn state (the GPU's CLUT
+// copy, the software texture cache's tiles) off A's entries. Both renderers
+// would keep them alike without it, so child checks the software result
+// against clut_same_tex0_ref, whose second write also changes context 2's
+// TFX.
+@(private = "file")
+clut_same_tex0 :: proc() {same_tex0(0)}
+
+@(private = "file")
+clut_same_tex0_ref :: proc() {same_tex0(1 << 36)}
+
+@(private = "file")
+same_tex0 :: proc(tfx: u64) {
+	hit_setup(150)
+	a, b := clut_tex(HA), clut_tex(HB)
+	gs.gs_write(0x07, b) // TEX0_2
+	clut_band(0, a)
+	gs.gs_write(0x07, b ~ tfx) // TEX0_2: B again
+	band_draw(1)
 }
 
 // The clut pass cases keep CLUT loads inside one render pass, which the GPU

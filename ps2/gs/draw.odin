@@ -123,8 +123,10 @@ write :: proc(reg: u8, v: u64) #no_bounds_check {
 	case 0x16, 0x17: // TEX2_1/2: PSM and CLUT fields of TEX0
 		MASK :: u64(0x3f) << 20 | 0xffff_ffe0_0000_0000
 		t := &state.regs[reg - 0x10]
-		t^ = (t^ &~ MASK) | (v & MASK)
-		clut_load(t^)
+		t0 := (t^ &~ MASK) | (v & MASK)
+		ctx_gen += u64(t0 != t^) // decode_ctx reads TEX0
+		t^ = t0
+		clut_load(t0)
 	case GS_TRXDIR: xfer_start(u32(v))
 	}
 }

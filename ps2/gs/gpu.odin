@@ -2055,8 +2055,8 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 	t := &c.tex
 	// c is draw's ctx_cur, decoded at ctx_key. The same context gives the
 	// same state while its CLUT copy and decoded texture stand: the CLUT's
-	// offset moves only on a load (a TEX0/TEX2 write, which changes ctx_key)
-	// or below. A primitive that writes no pixel leaves hw.seq, so the next
+	// offset moves only on a load (clut_load, which then changes ctx_key) or
+	// below. A primitive that writes no pixel leaves hw.seq, so the next
 	// one gets here with the state of a primitive that may have read its own
 	// pixel where this one reads a copy, or the reverse.
 	pal := c.tme && psm_bits(t.psm) <= 8

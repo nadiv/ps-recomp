@@ -23,9 +23,12 @@ GS_SIGNAL :: 0x60
 GS_FINISH :: 0x61
 GS_LABEL :: 0x62
 
-// Bumped by every register write that can change the drawing context
+// Bumped by every register write that changes the drawing context
 // (decode_ctx), and by snapshot loads: draw keeps the last context it
-// decoded while this and PRIM's attribute bits are unchanged. Not emulated
+// decoded while this and PRIM's attribute bits are unchanged. A write of
+// the value a register already holds changes no context and does not bump
+// it, except where the write itself acts: a TRXDIR (gs_write), or a CLUT
+// load that changes what draws read (clut_load). Not emulated
 // state, so not saved; never reused, so a load cannot bring back a stale one.
 @(private)
 ctx_gen: u64 = 1
@@ -48,10 +51,17 @@ state: struct {
 gs_write :: proc(reg: u8, v: u64) #no_bounds_check {
 	if reg >= len(state.regs) {return}
 	if cpu.debug == 3 {debug_write(reg, v)}
+	old := state.regs[reg]
 	state.regs[reg] = v
 	switch reg {
 	case GS_PRIM, GS_RGBAQ, GS_ST, GS_UV, GS_XYZF2, GS_XYZ2, GS_FOG, GS_XYZF3, GS_XYZ3, GS_HWREG:
-	case: ctx_gen += 1
+	// TRXDIR starts a transfer into local memory whatever its value.
+	case GS_TRXDIR: ctx_gen += 1
+	// Anything else changes the context only with its value. Games write
+	// the same TEST, ALPHA, TEX0... per object: about 70% of the bumps. A
+	// TEX0/TEX2 write's CLUT load bumps where it changes what draws read
+	// (clut_load), and TEX2's rewrite of TEX0 where it changes TEX0 (write).
+	case: ctx_gen += u64(v != old)
 	}
 	if state.write != nil {state.write(reg, v)}
 	switch reg {
