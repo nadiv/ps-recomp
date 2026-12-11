@@ -338,7 +338,15 @@ vif_unpack :: proc(v: ^Vif, cmd, imm, num: u32, src: []u32) #no_bounds_check {
 		case 0x89: F(v, addr, num, qmask, bytes, 2, 1, true, 2, false)
 		case 0x0a: F(v, addr, num, qmask, bytes, 2, 2, true, 0, false)
 		case 0x4a: F(v, addr, num, qmask, bytes, 2, 2, true, 1, false)
-		// masked: S-8, V2-16, V3-16
+		// S-8 unsigned; MODE 2: V3-32, V2-16, V2-8, V3-8
+		case 0x22: F(v, addr, num, qmask, bytes, 0, 2, false, 0, false)
+		case 0x88, 0xa8: F(v, addr, num, qmask, bytes, 2, 0, false, 2, false)
+		case 0x85: F(v, addr, num, qmask, bytes, 1, 1, true, 2, false)
+		case 0x86: F(v, addr, num, qmask, bytes, 1, 2, true, 2, false)
+		case 0x8a: F(v, addr, num, qmask, bytes, 2, 2, true, 2, false)
+		// masked: V2-32, V3-32, S-8, V2-16, V3-16
+		case 0x14, 0x34: F(v, addr, num, qmask, bytes, 1, 0, false, 0, true)
+		case 0x18, 0x38: F(v, addr, num, qmask, bytes, 2, 0, false, 0, true)
 		case 0x32: F(v, addr, num, qmask, bytes, 0, 2, false, 0, true)
 		case 0x72: F(v, addr, num, qmask, bytes, 0, 2, false, 1, true)
 		case 0x15: F(v, addr, num, qmask, bytes, 1, 1, true, 0, true)

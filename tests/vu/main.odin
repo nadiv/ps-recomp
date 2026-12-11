@@ -59,7 +59,8 @@
 // Then UNPACK against a reference model, the common shapes vif_unpack
 // takes a fast loop for and some it does not, over the cycle settings,
 // modes, signedness and TOPS-relative addresses; then random packets of
-// every format against a full model, with the write mask and filling.
+// every format against a full model, with the write mask and filling; then
+// random packets pinned to the shapes whose fast loops games added.
 //
 // Then the XGKICK latch: the packet is read when the program stops or kicks
 // again, not at the instruction, so a tag stored in the pair after the kick
@@ -494,9 +495,16 @@ unpacks :: proc() {
 // format (V4-5 included), the write mask, signedness, modes 0, 1 and 2,
 // cycle settings that skip quadwords and ones that fill (WL > CL), random
 // MASK, ROW and COL, and addresses that wrap or are TOPS-relative. Each
-// packet's VU1 memory and ROW must match the model's.
+// packet's VU1 memory and ROW must match the model's. With pins, each case
+// takes the next pinned shape (code with the mask bit, MODE, unsigned) and a
+// cycle setting with no filling, so a shape vif_unpack sends to a fast loop
+// runs that loop on every case.
+Unpack_Pin :: struct {
+	code, mode, unsigned: u32,
+}
+
 @(private = "file")
-unpacks_random :: proc() {
+unpacks_random :: proc(pins: []Unpack_Pin = nil, cases := 6000) {
 	v := &vu.vifs[1]
 	saved := v^
 	codes := [?]u32{0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x8, 0x9, 0xa, 0xc, 0xd, 0xe, 0xf} // VN << 2 | VL
@@ -506,12 +514,17 @@ unpacks_random :: proc() {
 		return seed^ ~ seed^ << 13 ~ seed^ >> 17
 	}
 	want: [vu.VU1_MEM / 16][4]u32
-	for case_ in 0 ..< 6000 {
+	for case_ in 0 ..< cases {
 		code := codes[next(&seed) % len(codes)] | (next(&seed) & 1 != 0 ? 0x10 : 0)
-		vn, vl := code >> 2 & 3, code & 3
 		cl, wl := next(&seed) % 6 + 1, next(&seed) % 6 + 1
 		mode := next(&seed) % 3
 		unsigned := next(&seed) & 1
+		if len(pins) != 0 {
+			p := pins[case_ % len(pins)]
+			code, mode, unsigned = p.code, p.mode, p.unsigned
+			wl = wl % cl + 1
+		}
+		vn, vl := code >> 2 & 3, code & 3
 		mask := next(&seed)
 		row := [4]u32{next(&seed), next(&seed), next(&seed), next(&seed)}
 		col := [4]u32{next(&seed), next(&seed), next(&seed), next(&seed)}
@@ -2508,6 +2521,13 @@ main :: proc() {
 	tops_wrap()
 	unpacks()
 	unpacks_random()
+	// The shapes games sent to the general loop until they had fast loops:
+	// S-8 unsigned; V3-32, V2-16, V2-8 and V3-8 in MODE 2; V2-32 and V3-32
+	// under the write mask.
+	unpacks_random([]Unpack_Pin{
+		{0x02, 0, 1}, {0x08, 2, 0}, {0x08, 2, 1}, {0x05, 2, 0}, {0x06, 2, 0}, {0x0a, 2, 0},
+		{0x14, 0, 0}, {0x14, 0, 1}, {0x18, 0, 0}, {0x18, 0, 1},
+	}, 1000)
 	gif_paths()
 	gif_tte()
 	vif_dma()
