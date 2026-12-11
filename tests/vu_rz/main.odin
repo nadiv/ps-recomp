@@ -18,7 +18,7 @@
 // round_zero span emits them, with no result clamp but in the vectors the
 // guard sent to ps2_mul ("bare"): RZ saturates at FMAX, and FTZ flushes
 // every result below 2^-126 to a zero of its sign, exact or not (Zen 4). The case
-// classes: random pairs; exponent differences 0..30 with all-ones and
+// classes: random pairs; exponent differences 0..40 with all-ones and
 // all-zero mantissa bits below the cut; x + -x; results near the largest
 // and smallest normal; denormal operands, each paired with zeros, normals
 // and FMAX in either order; results below 2^-126; MADD and MSUB with
@@ -36,8 +36,9 @@
 // nearest, PS_RZ_MUTANT=guard runs MADD and MSUB without the guard,
 // PS_RZ_MUTANT=ftz runs them round toward zero without FTZ, =daz without
 // DAZ, =sign with an operand clamp that drops the sign, =step with one
-// that leaves infinities, and =near with the guard's product of the
-// operands as they are; the test must then fail.
+// that leaves infinities, =near with the guard's product of the
+// operands as they are, =cut with small kept whole at a difference of 24,
+// and =order with big the smaller exponent field; the test must then fail.
 //
 // x64 only.
 package test_vu_rz
@@ -118,13 +119,15 @@ fo :: proc(x: u32) -> u32 {
 	return sign_mutant ? m : m | sign
 }
 
-// The emitter's cut: big holds the larger magnitude (b only where strictly
-// larger), small loses the bits below big's last mantissa bit.
+// The emitter's cut: big holds the larger exponent field (b only where
+// strictly larger), small loses the bits below big's last mantissa bit.
+// ps2_add picks big by magnitude; where the fields are equal d is 0 and
+// neither is cut, so the two agree.
 cut :: proc(a, b: u32) -> (big, small: u32) {
 	big, small = a, b
-	if b & 0x7fffffff > a & 0x7fffffff {big, small = b, a}
+	if (b >> 23 & 0xff > a >> 23 & 0xff) != order_mutant {big, small = b, a}
 	d := (big >> 23 & 0xff) - (small >> 23 & 0xff)
-	if d >= 24 {small &= 0x80000000} else {small &~= (u32(1) << d) - 1}
+	if d >= (cut_mutant ? 25 : 24) {small &= 0x80000000} else {small &~= (u32(1) << (d & 31)) - 1}
 	return
 }
 
@@ -142,7 +145,7 @@ Stat :: struct {
 }
 
 stats: [dynamic]Stat
-mutant, no_guard, no_ftz, no_daz, sign_mutant, step_mutant, no_near: bool
+mutant, no_guard, no_ftz, no_daz, sign_mutant, step_mutant, no_near, cut_mutant, order_mutant: bool
 
 // Run the batch in A, B, C as kind and tally it into s. Every index is
 // below N (vectors of 4 from g < N, N a multiple of 4): no bounds checks,
@@ -286,6 +289,8 @@ main :: proc() {
 	sign_mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "sign"
 	step_mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "step"
 	no_near = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "near"
+	cut_mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "cut"
+	order_mutant = os.get_env("PS_RZ_MUTANT", context.temp_allocator) == "order"
 
 	// The code built here, in round to nearest, is the host's f32 add.
 	cases("sanity", 16, proc(i: int) {A[i], B[i], C[i] = r32(), r32(), 0}, .Rn_Add)
@@ -294,10 +299,10 @@ main :: proc() {
 	// exponent and mantissa.
 	cases("random", 24415, proc(i: int) {A[i], B[i], C[i] = r32(), r32(), r32()}, .Add, .Sub, .Mul)
 
-	// Exponent differences 0..30: big of any normal exponent and a mantissa
+	// Exponent differences 0..40: big of any normal exponent and a mantissa
 	// of all zeros, all ones or random; small d exponents down with its
 	// bits below the cut all ones or all zeros; every sign; either order.
-	for d in u32(0) ..= 30 {
+	for d in u32(0) ..= 40 {
 		sweep_d = d
 		cases(fmt.aprintf("d%02d", d), 64, proc(i: int) {
 			d := sweep_d

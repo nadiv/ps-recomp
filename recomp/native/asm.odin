@@ -420,8 +420,10 @@ Fault_Site :: struct {
 // the site's: a body reads an import's field through rbx only where that
 // import is the state (an EE function's VU0 macro op reads vu.k through
 // rdx, and its routine read it through rbx without the site's state).
-// Only a host-calling one (host) keeps the rest: the MXCSR swap its host
-// call makes (swap) and the kregs it reloads.
+// Every one keeps the site's kregs too (kregs, kreg): the call leaves them
+// in their registers, so a body reads a constant from one; a host one
+// reloads them after its host call. Only a host-calling one (host) keeps
+// the MXCSR swap its host call makes (swap).
 @(private)
 Shared :: struct {
 	body:  proc(a: ^Asm, done: Label),
@@ -2010,10 +2012,8 @@ out_of_line :: proc(a: ^Asm, body: proc(a: ^Asm)) -> (far, done: Label) {
 // a body that reads through an import sets.
 call_shared :: proc(a: ^Asm, body: proc(a: ^Asm, done: Label), host: bool) {
 	assert(a.arch == .X64_SysV, "native: call_shared is x86-64 SysV's")
-	key := Shared{body = body, host = host, state = a.state, bias = a.rbx_bias}
-	if host {
-		key.swap, key.kregs, key.kreg = a.round_zero && a.near == 0, a.kregs, a.kreg
-	}
+	key := Shared{body = body, host = host, state = a.state, bias = a.rbx_bias, kregs = a.kregs, kreg = a.kreg}
+	if host {key.swap = a.round_zero && a.near == 0}
 	at, found := Label(0), false
 	for s in a.shared {
 		k := key

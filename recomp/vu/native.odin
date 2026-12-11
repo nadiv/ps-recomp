@@ -1295,7 +1295,8 @@ round_zero :: proc(a: ^native.Asm) -> bool {return a.round_zero && a.near == 0}
 // infinite V0 (a product) gives an infinite or the largest. Uses V0-V4.
 // On x86-64 SysV a call of one routine its sites share (call_shared), as
 // inline it was about 143 bytes a site: the call keeps MXCSR, so the
-// routine of the site's rounding runs in it. Uses rdx there too.
+// routine of the site's rounding runs in it, and the kregs, so it reads
+// VU_ABS from its register. Uses rdx there too.
 @(private = "file")
 ps2_add :: proc(a: ^native.Asm) {
 	rz := round_zero(a)
@@ -1316,39 +1317,41 @@ add_near :: proc(a: ^native.Asm, done: native.Label) {add_body(a, false)}
 // ps2_add's code, for the rounding rz says.
 @(private = "file")
 add_body :: proc(a: ^native.Asm, rz: bool) {
-	// big in V0, small in V1: swapped where |V1| > |V0|
-	native.vec_load(a, .V2, VU_ABS, K)
-	native.vec_copy(a, .V3, .V0)
-	native.vec_op(a, .And, .V3, .V2)
-	native.vec_op(a, .And, .V2, .V1)
-	native.vec_copy(a, .V4, .V2)
-	native.vec_op(a, .Gt32, .V4, .V3)
+	// The exponent fields in place (V2 of V0, V3 of V1), and where V1's
+	// field is the larger (V4). big in V0, small in V1: swapped there. By
+	// field, not by magnitude as ps2/vu ps2_add, with the same cut: where
+	// the fields differ the larger field is the larger magnitude, so both
+	// pick the same big; where they are equal d is 0 and neither operand is
+	// cut, so the sum is the same in either order (and Fast2Sum below needs
+	// only big's exponent at least small's).
+	native.vec_copy(a, .V2, .V0)
+	native.vec_op_field(a, .Andf, .V2, .V4, VU_EXP, K)
+	native.vec_copy(a, .V3, .V1)
+	native.vec_op_field(a, .Andf, .V3, .V4, VU_EXP, K)
+	native.vec_copy(a, .V4, .V3)
+	native.vec_op(a, .Gt32, .V4, .V2)
+	// V2 = d << 23, d the fields' difference: (x ^ -1) - -1 is -x
+	native.vec_op(a, .Sub32, .V2, .V3)
+	native.vec_op(a, .Xor, .V2, .V4)
+	native.vec_op(a, .Sub32, .V2, .V4)
 	native.vec_copy(a, .V3, .V0)
 	native.vec_op(a, .Xor, .V3, .V1)
 	native.vec_op(a, .And, .V3, .V4)
 	native.vec_op(a, .Xor, .V0, .V3)
 	native.vec_op(a, .Xor, .V1, .V3)
-	// d = the exponent fields' difference; small &= -(1 << d), or to its
-	// sign where d > 23. 1 << d is the i32 of the f32 with exponent d.
-	native.vec_copy(a, .V2, .V0)
-	native.vec_shift32(a, .Shl, .V2, 1)
-	native.vec_shift32(a, .Shr, .V2, 24)
-	native.vec_copy(a, .V3, .V1)
-	native.vec_shift32(a, .Shl, .V3, 1)
-	native.vec_shift32(a, .Shr, .V3, 24)
-	native.vec_op(a, .Sub32, .V2, .V3)
+	// small &= -(1 << d), or to its sign where d > 23. 1 << d is the i32 of
+	// the f32 with exponent d.
 	native.vec_load(a, .V3, VU_23, K)
 	native.vec_copy(a, .V4, .V2)
+	native.vec_shift32(a, .Shr, .V4, 23)
 	native.vec_op(a, .Gt32, .V4, .V3)
-	native.vec_shift32(a, .Shl, .V2, 23)
 	native.vec_load(a, .V3, VU_ONE, K)
 	native.vec_op(a, .Add32, .V2, .V3)
 	native.vec_op(a, .Ftoi, .V3, .V2)
-	native.vec_load(a, .V2, VU_ZERO, K)
+	native.vec_op(a, .Xor, .V2, .V2)
 	native.vec_op(a, .Sub32, .V2, .V3)
 	native.vec_op(a, .And, .V1, .V2)
-	native.vec_load(a, .V2, VU_ABS, K)
-	native.vec_op(a, .And, .V4, .V2)
+	native.vec_op_field(a, .Andf, .V4, .V2, VU_ABS, K)
 	native.vec_op(a, .Andn, .V4, .V1)
 	if rz {
 		// addps rounds the cut sum toward zero (tests/vu_rz)
@@ -1365,9 +1368,9 @@ add_body :: proc(a: ^native.Asm, rz: bool) {
 	native.vec_copy(a, .V2, .V4)
 	native.vec_op(a, .Xor, .V2, .V1)
 	native.vec_shift32(a, .Sar, .V2, 31)
-	native.vec_load(a, .V3, VU_ABS, K)
-	native.vec_op(a, .And, .V3, .V4)
-	native.vec_load(a, .V0, VU_ZERO, K)
+	native.vec_copy(a, .V3, .V4)
+	native.vec_op_field(a, .Andf, .V3, .V0, VU_ABS, K)
+	native.vec_op(a, .Xor, .V0, .V0)
 	native.vec_op(a, .Eq32, .V3, .V0)
 	native.vec_op(a, .Andn, .V3, .V2)
 	native.vec_op(a, .Add32, .V1, .V3)

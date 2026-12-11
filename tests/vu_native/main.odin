@@ -242,6 +242,7 @@ main :: proc() {
 	rz_fails += test_div_rn(arch)
 	rz_fails += test_itof_rz(arch)
 	rz_fails += test_macc_guard(arch)
+	rz_fails += test_add_cut(arch)
 
 	// A VU1 program with no status read, registered alone, so compiled VU1
 	// code does not compute status: its outside readers are compat rows.
@@ -974,6 +975,101 @@ test_macc_guard :: proc(arch: native.Arch) -> (fails: int) {
 		}
 	}
 	fmt.printfln("vu_native MACC_GUARD: %d cases, failing MADD %d, MSUB %d", 2 * MACC_GUARD_CASES, op_fails[0], op_fails[1])
+	return fails + op_fails[0] + op_fails[1]
+}
+
+// ADD's cut of the smaller operand as recomp/vu emits it (big by exponent
+// field, small cut below big's last mantissa bit, or to its sign past 23)
+// leaves the interpreter's vf4 bit for bit: an ADD alone in a VU1 program
+// (a round_zero span) and beside an ESADD (a round to nearest one, as the
+// EFU op is near), each from ADD_CUT_CASES vectors whose lanes are a pair
+// of exponent difference 0, 1, 2, 22, 23, 24, 25, 30, 31, 64 or random,
+// small's bits below the cut all ones, all zeros or random, every sign,
+// either order. The failures.
+ADD_CUT_CASES :: 200_000
+@(private = "file")
+test_add_cut :: proc(arch: native.Arch) -> (fails: int) {
+	P :: vu_programs
+	progs: [2][]u32
+	a := r5900.native_asm(arch)
+	spans: [2]native.Blob_Span
+	status := [2]u32{}
+	lows := [2]u32{P.NOP_L, P.lower_sp(P.ESADD, P.XYZ, 0, 5)}
+	for low, k in lows {
+		progs[k] = make([]u32, 6)
+		copy(progs[k], []u32{low, P.upper(P.ADD, 4, 1, 2), P.NOP_L, P.NOP_U | P.E_BIT, P.NOP_L, P.NOP_U})
+		status[k] = P.status_kept(progs[k], .VU1)
+		slow: map[string]int
+		ranges := make([]native.Blob_Range, 1)
+		ranges[0] = {0, progs[k]}
+		spans[k] = {.Vu1, 0, u32(rvu.native_program(&a, progs[k], nil, nil, .VU1, status[k], &slow)), ranges}
+		if len(slow) != 0 {
+			fmt.eprintfln("FAIL vu_native ADD_CUT: program %d calls the interpreter for %v", k, slow)
+			fails += 1
+		}
+	}
+	code, err := core.native_load(native.make_blob(&a, nil, {}, spans[:]), ps2.native_imports())
+	if err != "" {
+		fmt.eprintln("FAIL vu_native ADD_CUT: native_load:", err)
+		return fails + 1
+	}
+
+	v := &vu.vu1
+	saved := v^
+	saved_micro := slice.clone(v.micro[:])
+	defer {
+		copy(v.micro[:], saved_micro)
+		delete(saved_micro)
+		v^ = saved
+		vu.vu1_micro_touch()
+	}
+	mem := ([^]u32)(raw_data(v.mem))[:len(v.mem) / 4]
+	mem_init := make([]u32, len(mem))
+	defer delete(mem_init)
+	init: vu.Vu = v^
+	random_state(&init, mem_init)
+	copy(mem, mem_init)
+	nr := &vu.native_run[1]
+	op_fails := [2]int{}
+	ds := [?]u32{0, 1, 2, 22, 23, 24, 25, 30, 31, 64}
+	for k in 0 ..< 2 {
+		for &b in v.micro {b = 0}
+		copy(([^]u32)(&v.micro[0])[:len(progs[k])], progs[k])
+		vu.vu1_micro_touch()
+		for _ in 0 ..< ADD_CUT_CASES {
+			start := init
+			for l in 0 ..< u32(4) {
+				n := rand.uint32() % (len(ds) + 1)
+				d := n < len(ds) ? ds[n] : rand.uint32() % 254
+				eb := 1 + d + rand.uint32() % (254 - d)
+				low := d >= 23 ? u32(0x7fffff) : (u32(1) << d) - 1
+				sm := rand.uint32() & 0x7fffff
+				switch rand.uint32() % 3 {
+				case 0: sm |= low
+				case 1: sm &~= low
+				}
+				x := rand.uint32() & 0x807fffff | eb << 23
+				y := rand.uint32() & 0x80000000 | (eb - d) << 23 | sm
+				if rand.uint32() & 1 != 0 {x, y = y, x}
+				start.vf[1].u[l], start.vf[2].u[l] = x, y
+			}
+			v^ = start
+			vu.vu1_start(0)
+			want := v^
+			v^ = start
+			nr.pc, nr.budget = 0, BUDGET
+			run := cast(proc())rawptr(code.base + uintptr(code.spans[k].off))
+			run()
+			drain(v, u32(nr.pc))
+			if u32(nr.pc) == want.tpc | END_BIT && same_regs(v, &want, status[k]) && v.cycle == want.cycle {continue}
+			op_fails[k] += 1
+			if op_fails[k] <= 5 {
+				fmt.eprintfln("FAIL vu_native ADD_CUT %s, a %08x b %08x: vf4 %08x, want %08x",
+					k == 0 ? "rz" : "near", start.vf[1].u, start.vf[2].u, v.vf[4].u, want.vf[4].u)
+			}
+		}
+	}
+	fmt.printfln("vu_native ADD_CUT: %d cases, failing rz %d, near %d", 2 * ADD_CUT_CASES, op_fails[0], op_fails[1])
 	return fails + op_fails[0] + op_fails[1]
 }
 
