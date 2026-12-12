@@ -543,6 +543,8 @@ Prim_Mode :: struct {
 	// raster.keeps; 0 none): kept when a move rewrote the row while the draw
 	// was queued (clut_keep).
 	clut_keep:  u8,
+	// Its texels are a kept grab's and the margins beside it (wide_grab.odin).
+	from_grab:  bool,
 	clut_x:     i32,
 	clut_y:     i32,
 }
@@ -584,8 +586,8 @@ Texel_Map :: struct {
 	// The CLUT's row (VRAM's, or a copy kept for the draw) and column.
 	clut:                     [^]u16,
 	clut_x:                   i32,
-	// Where a 15-bit page's texels are: VRAM, or the wide picture's buffers,
-	// laid out as VRAM is (Prim_Mode.from_wide).
+	// Where a 15-bit page's texels are: VRAM, or the wide picture's buffers
+	// or the kept grabs, laid out as VRAM is (Prim_Mode.from_wide, from_grab).
 	src:                      [^]u16,
 }
 
@@ -601,7 +603,7 @@ texel_map :: #force_inline proc(st: ^Draw_State, m: ^Prim_Mode) -> Texel_Map {
 		tp = st.tp,
 		clut = m.clut_keep > 0 ? raw_data(raster.keeps[m.clut_keep - 1][:]) : raw_data(vram[vram_row(m.clut_y):]),
 		clut_x = m.clut_x,
-		src = m.from_wide ? raw_data(wide.t.pix) : raw_data(vram[:]),
+		src = m.from_wide ? raw_data(wide.t.pix) : m.from_grab ? raw_data(grabs.pix) : raw_data(vram[:]),
 	}
 }
 
@@ -2212,6 +2214,7 @@ backdrop_rows: [512 << 2]u32
 // ClearImage).
 fill_rect :: proc(x, y, w, h: i32, c: u16) {
 	raster_sync()
+	wide_grab_touch(x, y, w, h)
 	hi_cover(x, y, w, h)
 	f := Fill{x = x, y = y, w = w, h = h, c = c}
 	for &t in live_targets() {
@@ -2750,6 +2753,7 @@ gp0_exec :: proc(words: []u32) {
 			move_image(sx, sy, dx, dy, cw, ch, !(grab && hi_only.on))
 			if grab {
 				wide_grab(column, sy, dx, dy, cw, ch)
+				wide_grab_keep(column, sy, dx, dy, cw, ch)
 			}
 		case 7:
 			exec_env(w)
@@ -2774,6 +2778,7 @@ move_image :: proc(sx, sy, dx, dy, w, h: i32, reads := true) #no_bounds_check {
 		return
 	}
 	raster_sync_move(sx, sy, dx, dy, w, h)
+	wide_grab_touch(dx, dy, w, h)
 	if reads {
 		hi_only_read(sx, sy, w, h)
 	}
@@ -2811,6 +2816,7 @@ move_pixels :: proc(t: ^Target, pix: []$P, sx, sy, dx, dy, w, h: i32) #no_bounds
 // w, h; none when empty) keeps what it holds, in both.
 vram_replace :: proc(src: ^[VRAM_W * VRAM_H]u16, keep := [4]i32{}) #no_bounds_check {
 	raster_sync()
+	wide_grab_forget()
 	x0, y0 := clamp(keep.x, 0, VRAM_W), clamp(keep.y, 0, VRAM_H)
 	x1, y1 := clamp(keep.x + keep.z, x0, VRAM_W), clamp(keep.y + keep.w, y0, VRAM_H)
 	for y in i32(0) ..< VRAM_H {
@@ -2855,6 +2861,7 @@ vram_replace :: proc(src: ^[VRAM_W * VRAM_H]u16, keep := [4]i32{}) #no_bounds_ch
 // textures): the hi-res target takes it as a block.
 vram_put :: proc(x, y: i32, c: u16) #no_bounds_check {
 	raster_sync_write(x, y, 1, 1)
+	wide_grab_touch(x, y, 1, 1)
 	hi_touch(x, y, 1, 1)
 	vram_pixel(x, y)^ = c
 	wide_mirror(x & (VRAM_W - 1), y & (VRAM_H - 1), 1, 1)
@@ -2878,6 +2885,7 @@ vram_put_run :: proc(x0, y: i32, px: []u16) #no_bounds_check {
 	x := x0 & (VRAM_W - 1)
 	assert(x + n <= VRAM_W, "a VRAM run leaves its row")
 	raster_sync_write(x, y, n, 1)
+	wide_grab_touch(x, y, n, 1)
 	hi_touch(x, y, n, 1)
 	row := vram[(y & (VRAM_H - 1)) * VRAM_W + x:][:n]
 	set: u16 = gpu.set_mask ? 0x8000 : 0

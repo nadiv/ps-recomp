@@ -104,6 +104,7 @@ wide_drop :: proc() {
 	delete(t.walk)
 	delete(t.zbuf)
 	wide = {}
+	wide_grab_forget()
 }
 
 // Whether a draw under st goes into the wide picture too: its drawing area
@@ -137,7 +138,7 @@ wide_env :: proc(e: ^Plot_Env) -> Plot_Env {
 	return w
 }
 
-@(private = "file")
+@(private)
 wide_vertex :: #force_inline proc(v: Vertex, dx: i32) -> Vertex {
 	w := v
 	w.x += dx
@@ -211,6 +212,7 @@ wide_polygon_draw :: proc(w: ^Plot_Env, st: ^Draw_State, m: ^Prim_Mode, vs: []Ve
 	draw_triangle(&wide.t, w, m, q[0], q[1], q[2])
 	if len(vs) == 4 {
 		draw_triangle(&wide.t, w, m, q[1], q[2], q[3])
+		wide_grab_sides(w, st, m, vs)
 	}
 }
 
@@ -225,7 +227,7 @@ FEEDBACK_SLACK :: 32
 // at it. Kept tight: a quad away from the edge (a see-through shape's piece)
 // must not get a strip across the margin. A mesh turning about the centre,
 // the swirl, always has one corner of each side out past the edge.
-@(private = "file")
+@(private)
 FEEDBACK_EDGE :: 4
 
 // Whether quad vs lays a frame buffer over itself, as a game does to blur or
@@ -261,7 +263,7 @@ wide_nudge :: #force_inline proc(v: Vertex, dx, dy: i32) -> Vertex {
 // is and what it reads. A turned mesh's sides lean, and a corner moved
 // straight across would shear what the quad reads; a quad that copies the
 // buffer onto itself reads its own place along any side.
-@(private = "file")
+@(private)
 wide_along :: proc(p, q: Vertex, shift, run: i32) -> Vertex {
 	dx := q.x - p.x
 	if abs(dx) < 8 {

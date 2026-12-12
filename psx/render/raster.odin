@@ -741,7 +741,7 @@ raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
 				sync_cause = .Other
 			}
 			reads_add(&raster.reads, d)
-			if hi_only.on && !hi_only.missed && !d.m.from_wide && texture_cells(&hi_only.cells, &d.env.st, &d.m) {
+			if hi_only.on && !hi_only.missed && !d.m.from_wide && !d.m.from_grab && texture_cells(&hi_only.cells, &d.env.st, &d.m) {
 				hi_only.missed = true
 			}
 		}
@@ -758,6 +758,7 @@ raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
 		sync_cause = .Other
 	}
 	cells_add(&raster.writes, x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+	wide_grab_touch(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
 	if stream_on() {
 		if d.m.textured && texture_cells(&stream.writes, &d.env.st, &d.m) {
 			sync_cause = .Vram_Raw
@@ -1104,6 +1105,9 @@ draw_in_band :: proc(ra: ^Raster, d: ^Draw) -> bool {
 // queues them), draw the GPU target's queue if it reads them.
 @(private)
 queue_read_sync :: #force_inline proc(t: ^Target, x0, y0, x1, y1: i32) {
+	if t == &targets[0] && x0 <= x1 && y0 <= y1 {
+		wide_grab_touch(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+	}
 	if t.shift == 0 && prim_queue.prim_n > 0 && x0 <= x1 && y0 <= y1 && reads_hit(&raster.reads, x0, y0, x1 - x0 + 1, y1 - y0 + 1) {
 		raster_sync()
 	}
