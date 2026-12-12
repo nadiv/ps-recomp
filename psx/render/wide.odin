@@ -425,10 +425,63 @@ wide_rect :: proc(e: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v: i32) {
 	at := x - e.st.off_x
 	if wide_stretches(m, &e.st) && at <= 0 && at + w >= WIDE_COLS {
 		w += 2 * wide.margin
+	} else if wide_rect_feedback(m, &e.st, x, y, w, h, u, v) {
+		wide_rect_feed(&env, m, x, y, w, h, r, g, b, u, v)
+		return
 	} else {
 		x += wide.margin
 	}
 	rect_issue(&wide.t, &env, m, x, y, w, h, r, g, b, u, v)
+}
+
+// Whether the rect at VRAM column x lays the other frame buffer over the one
+// drawn, about its own place (BOF4's burning forest, 041b: ten 32-column
+// strips of the last picture, a row up, at half strength, a haze over the
+// whole frame). Read from VRAM it can only cover the console's columns; read
+// from the wide buffers, the margins too. At the console's resolution only,
+// where the wide target holds VRAM's kind of pixel, and only reading rows it
+// does not draw: the band drawing a row may run before the one reading it.
+@(private = "file")
+wide_rect_feedback :: proc(m: ^Prim_Mode, st: ^Draw_State, x, y, w, h, u, v: i32) -> bool {
+	if wide.t.shift != 0 || !m.textured || st.tp != 2 || st.tex_x >= WIDE_COLS || st.x1 != 0 || st.x2 != WIDE_COLS - 1 {
+		return false
+	}
+	return x >= 0 && x + w <= WIDE_COLS && abs(st.tex_x + u - x) <= FEEDBACK_SLACK && cell_rows(st.tex_y + v, h) & cell_rows(y, h) == 0
+}
+
+// wide_rect for a wide_rect_feedback rect: itself, read from the wide
+// buffers, and beside it out to the wide picture's edge when it lies at the
+// console's edge, reading the margins' own pixels as far off their place.
+@(private = "file")
+wide_rect_feed :: proc(env: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v: i32) {
+	n := wide.margin
+	page := env.st.tex_x
+	// Columns the texels lie right of the pixels they go to.
+	d := page + u - x
+	wm := m^
+	wm.from_wide = true
+	// The rows read must be drawn first, and are not drawn again before
+	// the rects are (raster_queue).
+	rows := cell_rows(env.st.tex_y + v, h)
+	if raster.touch.wide_rows & rows != 0 {
+		raster_sync()
+	}
+	raster.touch.wide_reads |= rows
+	// A column of VRAM is n further right in the wide buffers.
+	env.st.tex_x = page + n
+	rect_issue(&wide.t, env, &wm, x + n, y, w, h, r, g, b, u, v)
+	if x <= FEEDBACK_EDGE && d >= 0 {
+		env.st.tex_x = d
+		rect_issue(&wide.t, env, &wm, 0, y, x + n, h, r, g, b, 0, v)
+	}
+	if x + w >= WIDE_COLS - FEEDBACK_EDGE {
+		run := WIDE_COLS + n - (x + w) - max(d, 0)
+		if run > 0 && x + w + d + n >= 0 {
+			env.st.tex_x = x + w + d + n
+			rect_issue(&wide.t, env, &wm, x + w + n, y, run, h, r, g, b, 0, v)
+		}
+	}
+	env.st.tex_x = page
 }
 
 @(private)

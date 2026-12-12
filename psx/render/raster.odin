@@ -75,13 +75,15 @@ Queues :: struct {
 // What a walk's queued draws reach besides the texels they read
 // (raster.reads): the cells of VRAM drawn by VRAM's draws and the hi-res
 // target's, the rows of cells the wide target's draws reach (its columns are
-// not VRAM's), and whether any reads the wide target or may lay a ghost.
+// not VRAM's) and those its draws read (wide_rect_feed), and whether any
+// reads the wide target or may lay a ghost.
 @(private)
 Touch :: struct {
-	drawn:     Cells,
-	wide_rows: u64,
-	from_wide: bool,
-	ghosts:    bool,
+	drawn:      Cells,
+	wide_rows:  u64,
+	wide_reads: u64,
+	from_wide:  bool,
+	ghosts:     bool,
 }
 
 // Portal masks a batch drawn while the game runs on can hold (raster_fly):
@@ -540,6 +542,10 @@ raster_queue :: proc(t: ^Target, d: ^Draw, x0, y0, x1, y1: i32) {
 	// The wide target's draws read textures from VRAM, as the hi-res
 	// target's do, whatever its resolution.
 	wider := t == &wide.t
+	if wider && raster.touch.wide_reads & cell_rows(y0 >> t.shift, (y1 >> t.shift) - (y0 >> t.shift) + 1) != 0 {
+		// Rows a queued draw reads (wide_rect_feed): it reads them first.
+		raster_sync()
+	}
 	if wider && d.m.textured && stream_on() && texture_cells(&stream.writes, &d.env.st, &d.m) {
 		sync_cause = .Vram_Raw
 		raster_sync()
