@@ -539,6 +539,12 @@ Prim_Mode :: struct {
 	// decal lying on another.
 	world:      bool,
 	decal:      bool,
+	// A copy of its CLUT's row to read in place of VRAM's (index + 1 in
+	// raster.keeps; 0 none): kept when a move rewrote the row while the draw
+	// was queued (clut_keep).
+	clut_keep:  u8,
+	// Its texels are a kept grab's and the margins beside it (wide_grab.odin).
+	from_grab:  bool,
 	clut_x:     i32,
 	clut_y:     i32,
 }
@@ -577,11 +583,11 @@ Texel_Map :: struct {
 	and_u, or_u, and_v, or_v: u32,
 	tex_x, tex_y:             i32,
 	tp:                       u32,
-	// The CLUT's row in VRAM, and its column.
+	// The CLUT's row (VRAM's, or a copy kept for the draw) and column.
 	clut:                     [^]u16,
 	clut_x:                   i32,
-	// Where a 15-bit page's texels are: VRAM, or the wide picture's buffers,
-	// laid out as VRAM is (Prim_Mode.from_wide).
+	// Where a 15-bit page's texels are: VRAM, or the wide picture's buffers
+	// or the kept grabs, laid out as VRAM is (Prim_Mode.from_wide, from_grab).
 	src:                      [^]u16,
 }
 
@@ -595,9 +601,9 @@ texel_map :: #force_inline proc(st: ^Draw_State, m: ^Prim_Mode) -> Texel_Map {
 		tex_x = st.tex_x,
 		tex_y = st.tex_y,
 		tp = st.tp,
-		clut = raw_data(vram[vram_row(m.clut_y):]),
+		clut = m.clut_keep > 0 ? raw_data(raster.keeps[m.clut_keep - 1][:]) : raw_data(vram[vram_row(m.clut_y):]),
 		clut_x = m.clut_x,
-		src = m.from_wide ? raw_data(wide.t.pix) : raw_data(vram[:]),
+		src = m.from_wide ? raw_data(wide.t.pix) : m.from_grab ? raw_data(grabs.pix) : raw_data(vram[:]),
 	}
 }
 
@@ -874,6 +880,10 @@ gpu_ghost_flush :: proc() {
 	// The Vulkan target's flush is queued after its draws: only VRAM's are
 	// drawn first.
 	streamed := stream_live()
+	if raster.on && !streamed && !gpu_vk.on {
+		ghost_queue_all()
+		return
+	}
 	if !streamed {
 		sync_cause = .Ghost
 		if gpu_vk.on {
@@ -908,6 +918,54 @@ gpu_ghost_flush :: proc() {
 		g.lo, g.hi = {t.w, t.h}, {0, 0}
 	}
 	wide_ghost_flush()
+}
+
+// gpu_ghost_flush in a walk with software targets: each band lays its rows of
+// each layer after the draws queued before, and the walk's queues stay
+// queued. Drawing them at the flush, a dense wood seen through (BOF4's
+// burning forest, 041b) waited for its whole picture there every frame, and
+// laid both layers on one thread, and the batch could not be drawn while the
+// game ran on (raster_fly). The draws after the flush blend straight in
+// (see.direct) and leave no ghosts, so nothing is left to lay at the walk's
+// end.
+@(private = "file")
+ghost_queue_all :: proc() {
+	for &t in drawn_targets() {
+		ghost_queue(&t, gpu.x1, gpu.x2)
+	}
+	if wide.margin > 0 {
+		st := wide_state(gpu)
+		ghost_queue(&wide.t, st.x1, st.x2)
+	}
+	raster.touch.ghosts = false
+}
+
+// Queue the lay of target t's ghost layer: in the box the walk side knows of
+// and the one each band's own draws left. What it may write, for the
+// queues' order, is the box and the drawing area's rows from column x1 to x2
+// (VRAM's or the wide target's columns, in console pixels).
+@(private = "file")
+ghost_queue :: proc(t: ^Target, x1, x2: i32) {
+	g := &t.ghost
+	d := Draw {
+		kind = .Ghost,
+	}
+	d.ghost = {g.lo, g.hi}
+	k := t.shift
+	lo := [2]i32{x1 << k, gpu.y1 << k}
+	hi := [2]i32{((x2 + 1) << k) - 1, ((gpu.y2 + 1) << k) - 1}
+	if g.lo.x < g.hi.x && g.lo.y < g.hi.y {
+		lo = {min(lo.x, g.lo.x), min(lo.y, g.lo.y)}
+		hi = {max(hi.x, g.hi.x - 1), max(hi.y, g.hi.y - 1)}
+	}
+	g.lo, g.hi = {t.w, t.h}, {0, 0}
+	if lo.x > hi.x || lo.y > hi.y {
+		return
+	}
+	if k > 0 {
+		hi_touch(lo.x >> k, lo.y >> k, (hi.x >> k) - (lo.x >> k) + 1, (hi.y >> k) - (lo.y >> k) + 1)
+	}
+	raster_queue(t, &d, lo.x, lo.y, hi.x, hi.y)
 }
 
 // Lay target t's ghost layer over it in rows y0 ..< y1, columns x0 ..< x1.
@@ -2159,6 +2217,7 @@ backdrop_rows: [512 << 2]u32
 // ClearImage).
 fill_rect :: proc(x, y, w, h: i32, c: u16) {
 	raster_sync()
+	wide_grab_touch(x, y, w, h)
 	hi_cover(x, y, w, h)
 	f := Fill{x = x, y = y, w = w, h = h, c = c}
 	for &t in live_targets() {
@@ -2697,6 +2756,7 @@ gp0_exec :: proc(words: []u32) {
 			move_image(sx, sy, dx, dy, cw, ch, !(grab && hi_only.on))
 			if grab {
 				wide_grab(column, sy, dx, dy, cw, ch)
+				wide_grab_keep(column, sy, dx, dy, cw, ch)
 			}
 		case 7:
 			exec_env(w)
@@ -2720,7 +2780,8 @@ move_image :: proc(sx, sy, dx, dy, w, h: i32, reads := true) #no_bounds_check {
 	if sx == dx && sy == dy {
 		return
 	}
-	raster_sync()
+	raster_sync_move(sx, sy, dx, dy, w, h)
+	wide_grab_touch(dx, dy, w, h)
 	if reads {
 		hi_only_read(sx, sy, w, h)
 	}
@@ -2758,6 +2819,7 @@ move_pixels :: proc(t: ^Target, pix: []$P, sx, sy, dx, dy, w, h: i32) #no_bounds
 // w, h; none when empty) keeps what it holds, in both.
 vram_replace :: proc(src: ^[VRAM_W * VRAM_H]u16, keep := [4]i32{}) #no_bounds_check {
 	raster_sync()
+	wide_grab_forget()
 	x0, y0 := clamp(keep.x, 0, VRAM_W), clamp(keep.y, 0, VRAM_H)
 	x1, y1 := clamp(keep.x + keep.z, x0, VRAM_W), clamp(keep.y + keep.w, y0, VRAM_H)
 	for y in i32(0) ..< VRAM_H {
@@ -2802,6 +2864,7 @@ vram_replace :: proc(src: ^[VRAM_W * VRAM_H]u16, keep := [4]i32{}) #no_bounds_ch
 // textures): the hi-res target takes it as a block.
 vram_put :: proc(x, y: i32, c: u16) #no_bounds_check {
 	raster_sync_write(x, y, 1, 1)
+	wide_grab_touch(x, y, 1, 1)
 	hi_touch(x, y, 1, 1)
 	vram_pixel(x, y)^ = c
 	wide_mirror(x & (VRAM_W - 1), y & (VRAM_H - 1), 1, 1)
@@ -2825,6 +2888,7 @@ vram_put_run :: proc(x0, y: i32, px: []u16) #no_bounds_check {
 	x := x0 & (VRAM_W - 1)
 	assert(x + n <= VRAM_W, "a VRAM run leaves its row")
 	raster_sync_write(x, y, n, 1)
+	wide_grab_touch(x, y, n, 1)
 	hi_touch(x, y, n, 1)
 	row := vram[(y & (VRAM_H - 1)) * VRAM_W + x:][:n]
 	set: u16 = gpu.set_mask ? 0x8000 : 0

@@ -104,6 +104,7 @@ wide_drop :: proc() {
 	delete(t.walk)
 	delete(t.zbuf)
 	wide = {}
+	wide_grab_forget()
 }
 
 // Whether a draw under st goes into the wide picture too: its drawing area
@@ -114,7 +115,7 @@ wide_takes :: #force_inline proc(st: ^Draw_State) -> bool {
 }
 
 // Draw state st as the wide target takes it.
-@(private = "file")
+@(private)
 wide_state :: proc(st: Draw_State) -> Draw_State {
 	w := st
 	if w.x1 > 0 {
@@ -137,7 +138,7 @@ wide_env :: proc(e: ^Plot_Env) -> Plot_Env {
 	return w
 }
 
-@(private = "file")
+@(private)
 wide_vertex :: #force_inline proc(v: Vertex, dx: i32) -> Vertex {
 	w := v
 	w.x += dx
@@ -211,6 +212,7 @@ wide_polygon_draw :: proc(w: ^Plot_Env, st: ^Draw_State, m: ^Prim_Mode, vs: []Ve
 	draw_triangle(&wide.t, w, m, q[0], q[1], q[2])
 	if len(vs) == 4 {
 		draw_triangle(&wide.t, w, m, q[1], q[2], q[3])
+		wide_grab_sides(w, st, m, vs)
 	}
 }
 
@@ -225,7 +227,7 @@ FEEDBACK_SLACK :: 32
 // at it. Kept tight: a quad away from the edge (a see-through shape's piece)
 // must not get a strip across the margin. A mesh turning about the centre,
 // the swirl, always has one corner of each side out past the edge.
-@(private = "file")
+@(private)
 FEEDBACK_EDGE :: 4
 
 // Whether quad vs lays a frame buffer over itself, as a game does to blur or
@@ -261,7 +263,7 @@ wide_nudge :: #force_inline proc(v: Vertex, dx, dy: i32) -> Vertex {
 // is and what it reads. A turned mesh's sides lean, and a corner moved
 // straight across would shear what the quad reads; a quad that copies the
 // buffer onto itself reads its own place along any side.
-@(private = "file")
+@(private)
 wide_along :: proc(p, q: Vertex, shift, run: i32) -> Vertex {
 	dx := q.x - p.x
 	if abs(dx) < 8 {
@@ -425,10 +427,63 @@ wide_rect :: proc(e: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v: i32) {
 	at := x - e.st.off_x
 	if wide_stretches(m, &e.st) && at <= 0 && at + w >= WIDE_COLS {
 		w += 2 * wide.margin
+	} else if wide_rect_feedback(m, &e.st, x, y, w, h, u, v) {
+		wide_rect_feed(&env, m, x, y, w, h, r, g, b, u, v)
+		return
 	} else {
 		x += wide.margin
 	}
 	rect_issue(&wide.t, &env, m, x, y, w, h, r, g, b, u, v)
+}
+
+// Whether the rect at VRAM column x lays the other frame buffer over the one
+// drawn, about its own place (BOF4's burning forest, 041b: ten 32-column
+// strips of the last picture, a row up, at half strength, a haze over the
+// whole frame). Read from VRAM it can only cover the console's columns; read
+// from the wide buffers, the margins too. At the console's resolution only,
+// where the wide target holds VRAM's kind of pixel, and only reading rows it
+// does not draw: the band drawing a row may run before the one reading it.
+@(private = "file")
+wide_rect_feedback :: proc(m: ^Prim_Mode, st: ^Draw_State, x, y, w, h, u, v: i32) -> bool {
+	if wide.t.shift != 0 || !m.textured || st.tp != 2 || st.tex_x >= WIDE_COLS || st.x1 != 0 || st.x2 != WIDE_COLS - 1 {
+		return false
+	}
+	return x >= 0 && x + w <= WIDE_COLS && abs(st.tex_x + u - x) <= FEEDBACK_SLACK && cell_rows(st.tex_y + v, h) & cell_rows(y, h) == 0
+}
+
+// wide_rect for a wide_rect_feedback rect: itself, read from the wide
+// buffers, and beside it out to the wide picture's edge when it lies at the
+// console's edge, reading the margins' own pixels as far off their place.
+@(private = "file")
+wide_rect_feed :: proc(env: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v: i32) {
+	n := wide.margin
+	page := env.st.tex_x
+	// Columns the texels lie right of the pixels they go to.
+	d := page + u - x
+	wm := m^
+	wm.from_wide = true
+	// The rows read must be drawn first, and are not drawn again before
+	// the rects are (raster_queue).
+	rows := cell_rows(env.st.tex_y + v, h)
+	if raster.touch.wide_rows & rows != 0 {
+		raster_sync()
+	}
+	raster.touch.wide_reads |= rows
+	// A column of VRAM is n further right in the wide buffers.
+	env.st.tex_x = page + n
+	rect_issue(&wide.t, env, &wm, x + n, y, w, h, r, g, b, u, v)
+	if x <= FEEDBACK_EDGE && d >= 0 {
+		env.st.tex_x = d
+		rect_issue(&wide.t, env, &wm, 0, y, x + n, h, r, g, b, 0, v)
+	}
+	if x + w >= WIDE_COLS - FEEDBACK_EDGE {
+		run := WIDE_COLS + n - (x + w) - max(d, 0)
+		if run > 0 && x + w + d + n >= 0 {
+			env.st.tex_x = x + w + d + n
+			rect_issue(&wide.t, env, &wm, x + w + n, y, run, h, r, g, b, 0, v)
+		}
+	}
+	env.st.tex_x = page
 }
 
 @(private)
