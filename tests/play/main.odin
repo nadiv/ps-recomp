@@ -1145,11 +1145,20 @@ test_midlearn :: proc() {
 @(private = "file")
 MIDLEARN_LATE :: 30
 
+// The ms test_midlearn_late's background child waits once it dies with the
+// run: past the end of the thread that made its compile ready, which
+// MIDLEARN_LATE keeps 200 ms (MIDLEARN_HOLD).
+@(private = "file")
+MIDLEARN_CHILD_SLEEP :: 600
+
 // A native build's compile is made ready on a thread of its own and taken
 // at a later vblank's poll: one taken in the background MIDLEARN_LATE
 // vblanks after it started (MIDLEARN_LATE) loads the same records as one
 // waited for at the vblank that started it, its blob the one this process
-// compiles from them (MIDLEARN_CHECK), and leaves no temporary file.
+// compiles from them (MIDLEARN_CHECK), and leaves no temporary file. Its
+// child outlives that thread (MIDLOAD_CHILD_SLEEP) and is not killed when
+// it ends: the play thread started it, and the child's death signal comes
+// only with the thread that started it.
 @(private = "file")
 test_midlearn_late :: proc() {
 	when core.NATIVE_ARCH == core.NATIVE_ARCH_WASM32 {return}
@@ -1183,7 +1192,9 @@ test_midlearn_late :: proc() {
 		late_name := fmt.tprintf("%s_bg", c.name)
 		late_path := write(late_name, labeled(c.disc(), fmt.tprintf("%s BG", c.label)))
 		os.set_env(core.env_name("MIDLEARN_LATE"), fmt.tprint(MIDLEARN_LATE))
+		os.set_env(core.env_name("MIDLOAD_CHILD_SLEEP"), fmt.tprint(MIDLEARN_CHILD_SLEEP))
 		late, clean_late := run_midload(late_name, late_path, false, false, MIDLOAD_ASYNC_RUN, c.load)
+		os.unset_env(core.env_name("MIDLOAD_CHILD_SLEEP"))
 		os.unset_env(core.env_name("MIDLEARN_LATE"))
 		os.unset_env(core.env_name("MIDLEARN_CHECK"))
 		same :: "play: mid-run learned check: worker blob same"

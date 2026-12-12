@@ -227,7 +227,7 @@ midlearn_prep :: proc(size: i64) -> Midload_Start {
 	mlrn.interp = make([]native.Blob_Interp, len(interp))
 	copy(mlrn.interp, interp)
 	mlrn.set = fmt.aprint(set)
-	return midlearn_host_spawn()
+	return midlearn_host_ready()
 }
 
 // The first size bytes of the records file (all of it for a size < 0), in

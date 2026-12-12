@@ -53,7 +53,7 @@ midlearn_host_begin :: proc() -> Midload_Start {
 
 // Start the host compiling mlrn's stream; .Off for a host with no worker.
 @(private)
-midlearn_host_spawn :: proc() -> Midload_Start {
+midlearn_host_ready :: proc() -> Midload_Start {
 	bytes := learned_interp_bytes(mlrn.interp)
 	mlw.gen = learn_host_start(raw_data(mlrn.stream), i32(len(mlrn.stream)), raw_data(bytes), i32(len(bytes)), 0 if mlrn.cpu == .Psx else 1)
 	if mlw.gen <= 0 {

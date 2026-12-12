@@ -8,11 +8,14 @@
 // ended without removing theirs (midload_tmp_sweep).
 //
 // What comes before the child, reading and compacting the records, picking
-// the ones to compile and writing them out, then starting the child, runs
-// on a thread of its own (midlearn_work), so the vblank that starts a
-// compile does not wait for it (gt4's race: 5 to 11 ms on the play thread,
-// card 151). The play thread only starts it, and sees it done at a later
-// vblank's poll; the blob is loaded there, as before.
+// the ones to compile and writing them out, runs on a thread of its own
+// (midlearn_work), so the vblank that starts a compile does not wait for it
+// (gt4's race: 5 to 11 ms on the play thread, card 151). The play thread
+// starts that thread, and at the first later poll that sees it done starts
+// the child (a posix_spawn, well under a millisecond): the child's death
+// signal (midload_die_with) is tied to the thread that started it, and
+// would come when that thread ends, so it is never that short-lived one.
+// The blob is loaded at a later poll, as before.
 package play
 
 import "core:fmt"
@@ -40,13 +43,20 @@ mln: struct {
 	// reads of the records file; temp: its temporary allocator's memory,
 	// mapped for it and unmapped when it ends, so what it read and compacted
 	// is given back (a malloc-backed one, in its own malloc arena, kept
-	// about 17 MiB of gt4's resident).
+	// about 17 MiB of gt4's resident); ready: it wrote the records out, and
+	// the play thread is to start the child.
 	worker:  ^thread.Thread,
 	temp:    virtual.Arena,
 	done:    bool,
+	ready:   bool,
 	size:    i64,
 	late:    int, // COMMIT=test, MIDLEARN_LATE: the polls in the background still to say .Running
+	hold:    bool, // COMMIT=test, MIDLEARN_LATE: the thread making the compile ready lives MIDLEARN_HOLD longer
 }
+
+// How much longer MIDLEARN_LATE keeps the thread making the compile ready.
+@(private = "file")
+MIDLEARN_HOLD :: 200 * time.Millisecond
 
 // Find this executable and remove what runs that ended left; false, after
 // a message, when there is no executable to start.
@@ -63,7 +73,7 @@ midlearn_host_init :: proc() -> bool {
 }
 
 // Start a thread making the compile ready from the records file as it is
-// now (its size, taken here) and starting it.
+// now (its size, taken here).
 @(private)
 midlearn_host_begin :: proc() -> Midload_Start {
 	assert(mln.worker == nil, "play: a mid-run learned compile is still being made ready")
@@ -71,7 +81,11 @@ midlearn_host_begin :: proc() -> Midload_Start {
 	if !ok {return .Not}
 	mln.size = size
 	mln.spawned = false
-	when core.COMMIT == "test" {mln.late = strconv.parse_int(core.env("MIDLEARN_LATE")) or_else 0}
+	mln.ready = false
+	when core.COMMIT == "test" {
+		mln.late = strconv.parse_int(core.env("MIDLEARN_LATE")) or_else 0
+		mln.hold = mln.late > 0
+	}
 	sync.atomic_store_explicit(&mln.done, false, .Relaxed)
 	if err := virtual.arena_init_growing(&mln.temp); err != nil {
 		fmt.eprintln("play: mid-run learned compile: no memory for it:", err)
@@ -94,7 +108,13 @@ midlearn_host_begin :: proc() -> Midload_Start {
 
 @(private = "file")
 midlearn_work :: proc(_: ^thread.Thread) {
-	_ = midlearn_prep(mln.size)
+	mln.ready = midlearn_prep(mln.size) == .Started
+	when core.COMMIT == "test" {
+		// MIDLEARN_LATE: this thread would outlive the child's start, were
+		// it the thread starting it, and its end kill the child (the
+		// MIDLOAD_CHILD_SLEEP child of tests/play outlives it).
+		if mln.hold {time.sleep(MIDLEARN_HOLD)}
+	}
 	virtual.arena_destroy(&mln.temp)
 	sync.atomic_store_explicit(&mln.done, true, .Release)
 }
@@ -108,9 +128,10 @@ midlearn_host_join :: proc() {
 	mln.worker = nil
 }
 
-// Start the child compiling mlrn's stream into a new temporary file.
+// Write mlrn's stream to a new temporary file, for a child to compile into
+// another, started by the play thread (midlearn_host_spawn).
 @(private)
-midlearn_host_spawn :: proc() -> Midload_Start {
+midlearn_host_ready :: proc() -> Midload_Start {
 	ok: bool
 	if mln.records, ok = midload_tmp(MIDLEARN_TMP, ".rec", "learned compile"); !ok {
 		midlearn_clear()
@@ -125,6 +146,13 @@ midlearn_host_spawn :: proc() -> Midload_Start {
 		midlearn_clear()
 		return .Not
 	}
+	return .Started
+}
+
+// On the play thread, start the child compiling the records file
+// midlearn_host_ready wrote.
+@(private = "file")
+midlearn_host_spawn :: proc() -> Midload_Start {
 	ppid := fmt.tprint(os.get_pid())
 	command := []string{mln.self, "--learned-midload", learned_files(mlrn.cpu).name, mln.records, mln.out, ppid}
 	err: os.Error
@@ -142,8 +170,8 @@ midlearn_host_spawn :: proc() -> Midload_Start {
 	return .Started
 }
 
-// Wait up to timeout for the thread making the compile ready, then for the
-// child, taking its blob when it has ended.
+// Wait up to timeout for the thread making the compile ready, then start
+// the child and wait for it, taking its blob when it has ended.
 @(private)
 midlearn_host_poll :: proc(timeout: time.Duration) -> Midload_Poll {
 	when core.COMMIT == "test" {
@@ -158,6 +186,10 @@ midlearn_host_poll :: proc(timeout: time.Duration) -> Midload_Poll {
 	if mln.worker != nil {
 		if timeout == 0 && !sync.atomic_load_explicit(&mln.done, .Acquire) {return .Running}
 		midlearn_host_join()
+	}
+	if mln.ready {
+		mln.ready = false
+		if midlearn_host_spawn() != .Started {return .Idle}
 	}
 	if !mln.spawned {return .Idle}
 	state, err := os.process_wait(mln.child, timeout)
@@ -192,6 +224,7 @@ midlearn_host_poll :: proc(timeout: time.Duration) -> Midload_Poll {
 @(private)
 midlearn_host_stop :: proc(_: bool) -> bool {
 	midlearn_host_join()
+	mln.ready = false
 	if !mln.spawned {return true}
 	_ = os.process_kill(mln.child)
 	if _, err := os.process_wait(mln.child); err != nil {
