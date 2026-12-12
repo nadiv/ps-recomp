@@ -100,6 +100,12 @@ host: struct {
 	late_cycles: u64,
 	late_n:      int,
 	late:        bool,
+	// The last vblank's work (vblank_busy): from the end of the vblank
+	// before it to the end of its present, less the time in draw, and
+	// whether that vblank was paced. draw's time is summed in drawing.
+	busy:        time.Duration,
+	busy_paced:  bool,
+	drawing:     time.Duration,
 	unpaced:     bool,
 	// Whether RenderPresent waits for the display's vblank (see vsync_update),
 	// and how many display refreshes each emulated vblank is shown for.
@@ -1224,8 +1230,10 @@ vblank_work :: proc() {
 	present()
 	// Before the pause wait, which is not work. With vsync, work includes
 	// the wait for the display.
+	host.busy = 0
 	if host.work_mark != {} {
 		work := time.tick_since(host.work_mark)
+		host.busy = max(work - host.drawing, 0)
 		field := time.Duration(io.cycles_ns(io.video.last))
 		if work > field && !host.vsync && .Perf in core.trace.active {
 			core.tracef(.Perf, "late vblank: %.1f ms of work", time.duration_milliseconds(work))
@@ -1256,6 +1264,8 @@ vblank_work :: proc() {
 		vblank_hook()
 	}
 	unpaced := fast_forward() || host.unpaced
+	host.busy_paced = !unpaced
+	host.drawing = 0
 	late_judge(unpaced)
 	vsync_update(!unpaced)
 	defer host.work_mark = time.tick_now()
@@ -1293,6 +1303,17 @@ LATE_WINDOW :: 30
 // LATE_WINDOW vblanks: work a port can do without should wait.
 running_late :: proc() -> bool {
 	return host.late
+}
+
+// The last vblank's work and the time a vblank has at the console's pace;
+// ok false when that vblank says nothing of the machine's pace: unpaced
+// (headless, fast-forward) or a stall (a pause, a load, the app set aside).
+// Work leaves out draw, where the wait for the display is with vsync: on a
+// phone the driver may block in the present or in the next frame's first
+// draw, both inside draw.
+vblank_busy :: proc() -> (busy, field: time.Duration, ok: bool) {
+	field = time.Duration(f64(io.cycles_ns(io.video.last)) / host.speed)
+	return host.busy, field, host.busy_paced && host.busy > 0 && host.busy < field * 4
 }
 
 @(private = "file")
