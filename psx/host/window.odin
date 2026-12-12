@@ -313,6 +313,9 @@ draw :: proc() {
 	if core.headless && !window_read_due() {
 		return
 	}
+	// Left out of the vblank's work (vblank_busy).
+	start := time.tick_now()
+	defer host.drawing += time.tick_since(start)
 	logical_size_sync()
 	compose()
 	overlays_draw()
