@@ -99,7 +99,7 @@ midlearn_init :: proc(dir, records: string, cpu: core.Learn_Cpu, startup: bool) 
 		// were not measured.
 		age     = cpu == .Ee,
 		grown   = midlearn_grown,
-		start   = midlearn_start,
+		start   = midlearn_host_begin,
 		poll    = midlearn_host_poll,
 		stop    = midlearn_host_stop,
 		cleanup = midlearn_cleanup,
@@ -143,9 +143,12 @@ midlearn_init :: proc(dir, records: string, cpu: core.Learn_Cpu, startup: bool) 
 }
 
 // cpu's stored learned blob would not load (learned_failed): none of its
-// records are covered.
+// records are covered. A native build's compile being made ready reads
+// them (midlearn_host_begin): it is waited for first.
 midlearn_uncover :: proc(cpu: core.Learn_Cpu) {
-	if mlrn.cpu == cpu {clear(&mlrn.covered)}
+	if mlrn.cpu != cpu {return}
+	midlearn_host_join()
+	clear(&mlrn.covered)
 }
 
 // What the compile leaves to the interpreter (learned_interp): in a wasm32
@@ -172,15 +175,28 @@ midlearn_report :: proc(fails: int) {
 	fmt.eprintfln("play: mid-run %s loads: %d (%d records), %d stale, %d failed", "learned" if mlrn.cpu == .Psx else "learned EE", mlrn.loads, mlrn.recs, mlrn.stale, fails)
 }
 
-// Start compiling the records no loaded blob covers, the first
-// MIDLEARN_RECORDS (MIDLEARN_EE_RECORDS for the EE) of them.
-@(private = "file")
-midlearn_start :: proc() -> Midload_Start {
-	data, err := os.read_entire_file(mlrn.records, context.temp_allocator)
+// The records file's size as it is now: what a compile started now reads
+// of it (midlearn_prep), the records written after it left to the next.
+@(private)
+midlearn_size :: proc() -> (i64, bool) {
+	fi, err := os.stat(mlrn.records, context.temp_allocator)
 	if err != nil {
 		fmt.eprintln("play: mid-run learned compile: cannot read", mlrn.records, err)
-		return .Not
+		return 0, false
 	}
+	return fi.size, true
+}
+
+// Start compiling the records no loaded blob covers, the first
+// MIDLEARN_RECORDS (MIDLEARN_EE_RECORDS for the EE) of them, from the first
+// size bytes of the records file (all of it for a size < 0). A native
+// build runs this on a thread of its own (midlearn_host_begin), with its
+// own temporary allocator: it reads no guest memory, and of mlrn only what
+// the play thread leaves alone while a compile is in flight.
+@(private)
+midlearn_prep :: proc(size: i64) -> Midload_Start {
+	data, ok := midlearn_read(size)
+	if !ok {return .Not}
 	// Compacted, the records are in the order a load's compile has them.
 	compact, _ := core.learn_compact(data)
 	defer delete(compact)
@@ -199,7 +215,7 @@ midlearn_start :: proc() -> Midload_Start {
 	if len(kept) == 0 {return .Not}
 	interp := midlearn_interp()
 	set, _ := learned_set(kept[:], mlrn.cpu, interp)
-	midlearn_cleanup()
+	midlearn_clear()
 	for r in kept {
 		at := len(mlrn.stream)
 		resize(&mlrn.stream, at + core.LEARN_HEADER + 4 * len(r.words))
@@ -211,7 +227,36 @@ midlearn_start :: proc() -> Midload_Start {
 	mlrn.interp = make([]native.Blob_Interp, len(interp))
 	copy(mlrn.interp, interp)
 	mlrn.set = fmt.aprint(set)
-	return midlearn_host_start()
+	return midlearn_host_spawn()
+}
+
+// The first size bytes of the records file (all of it for a size < 0), in
+// the temporary allocator; false after a message.
+@(private = "file")
+midlearn_read :: proc(size: i64) -> ([]u8, bool) {
+	if size < 0 {
+		data, err := os.read_entire_file(mlrn.records, context.temp_allocator)
+		if err != nil {
+			fmt.eprintln("play: mid-run learned compile: cannot read", mlrn.records, err)
+			return nil, false
+		}
+		return data, true
+	}
+	f, err := os.open(mlrn.records)
+	if err != nil {
+		fmt.eprintln("play: mid-run learned compile: cannot read", mlrn.records, err)
+		return nil, false
+	}
+	defer os.close(f)
+	data := make([]u8, size, context.temp_allocator)
+	got := 0
+	for got < len(data) {
+		n, rerr := os.read_at(f, data[got:], i64(got))
+		got += max(n, 0)
+		if n <= 0 || rerr != nil {break}
+	}
+	// Short of size only when the file shrank, which a LEARN file does not.
+	return data[:got], true
 }
 
 // Load the compile's blob, unless it is stale (the comment above); start:
@@ -259,10 +304,19 @@ midlearn_take :: proc(blob: []u8, start: time.Tick) -> Midload_Poll {
 	return .More if mlrn.more else .Done
 }
 
-// Forget the compile in flight, and its host's state.
+// Forget the compile in flight, and its host's state, once a native
+// build's thread making it ready has ended.
 @(private)
 midlearn_cleanup :: proc() {
-	midlearn_host_cleanup()
+	midlearn_host_join()
+	midlearn_clear()
+}
+
+// Forget the compile in flight, and its host's state: on the thread making
+// it ready too (midlearn_prep).
+@(private)
+midlearn_clear :: proc() {
+	midlearn_host_clear()
 	clear(&mlrn.stream)
 	clear(&mlrn.keys)
 	mlrn.more = false

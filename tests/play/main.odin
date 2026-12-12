@@ -1138,6 +1138,63 @@ test_midlearn :: proc() {
 		check(c.name, clean, "a temporary file is left")
 	}
 	test_midlearn_age()
+	test_midlearn_late()
+}
+
+// The vblanks MIDLEARN_LATE holds test_midlearn_late's compile back.
+@(private = "file")
+MIDLEARN_LATE :: 30
+
+// A native build's compile is made ready on a thread of its own and taken
+// at a later vblank's poll: one taken in the background MIDLEARN_LATE
+// vblanks after it started (MIDLEARN_LATE) loads the same records as one
+// waited for at the vblank that started it, its blob the one this process
+// compiles from them (MIDLEARN_CHECK), and leaves no temporary file.
+@(private = "file")
+test_midlearn_late :: proc() {
+	when core.NATIVE_ARCH == core.NATIVE_ARCH_WASM32 {return}
+	Case :: struct {
+		name:  string,
+		label: string,
+		disc:  proc() -> []u8,
+		what:  string,
+		load:  string,
+		quit:  string,
+	}
+	cases := [?]Case {
+		{"midlearn_late", "MIDLEARN LATE", load_exec_disc, "learned", "play: mid-run learned load: 1 records", "play: mid-run learned loads: 1 (1 records), 0 stale, 0 failed"},
+		{"midlearn_late_ee", "MIDLEARN LATE EE", ps2_execps2_disc, "learned EE", "play: mid-run learned load: 1 records", "play: mid-run learned EE loads: 1 (1 records), 0 stale, 0 failed"},
+	}
+	// The vblank of the "done" line in errs, -1 none.
+	done_at :: proc(errs, what: string) -> int {
+		mark := fmt.tprintf("play: mid-run %s compile done at vblank ", what)
+		at := strings.index(errs, mark)
+		if at < 0 {return -1}
+		rest := errs[at + len(mark):]
+		end := strings.index_byte(rest, '\n')
+		return strconv.parse_int(rest[:end] if end >= 0 else rest) or_else -1
+	}
+	for c in cases {
+		os.set_env(core.env_name("MIDLEARN_CHECK"), "1")
+		path := write(c.name, labeled(c.disc(), c.label))
+		once, clean_once := run_midload(c.name, path)
+		// The same code on a disc of its own, with no records the first
+		// run left.
+		late_name := fmt.tprintf("%s_bg", c.name)
+		late_path := write(late_name, labeled(c.disc(), fmt.tprintf("%s BG", c.label)))
+		os.set_env(core.env_name("MIDLEARN_LATE"), fmt.tprint(MIDLEARN_LATE))
+		late, clean_late := run_midload(late_name, late_path, false, false, MIDLOAD_ASYNC_RUN, c.load)
+		os.unset_env(core.env_name("MIDLEARN_LATE"))
+		os.unset_env(core.env_name("MIDLEARN_CHECK"))
+		same :: "play: mid-run learned check: worker blob same"
+		for errs, k in ([2]string{once, late}) {
+			how := "waited for" if k == 0 else "in the background"
+			check(c.name, strings.contains(errs, c.load) && strings.contains(errs, c.quit) && strings.contains(errs, same), fmt.tprintf("%s: no %q, %q or %q:\n%s", how, c.load, c.quit, same, errs))
+		}
+		v_once, v_late := done_at(once, c.what), done_at(late, c.what)
+		check(c.name, v_once > 0 && v_late >= v_once + MIDLEARN_LATE, fmt.tprintf("done at vblank %d waited for, %d in the background (%d later at the least)", v_once, v_late, MIDLEARN_LATE))
+		check(c.name, clean_once && clean_late, "a temporary file is left")
+	}
 }
 
 // With records that grow every vblank (MIDLOAD_GROW=1), never quiet for

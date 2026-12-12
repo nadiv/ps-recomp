@@ -64,6 +64,7 @@ Midload_Poll :: enum {
 	More, // Done, and it left part of what it loads from for another job, which starts at the next vblank
 	Failed, // ended without code to load (said)
 	Lost, // cannot be waited for (said)
+	Idle, // ended with nothing to do, or a failure it said, as a start's .Not: a later vblank may start
 }
 
 // A job: what it is called in the messages ("VU" and its "conversion"), and
@@ -235,6 +236,9 @@ midload_poll :: proc(ml: ^Midload, timeout: time.Duration) {
 	case .Failed:
 		ml.running = false
 		ml.fails += 1
+		return
+	case .Idle:
+		ml.running = false
 		return
 	case .Lost:
 	}
