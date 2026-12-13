@@ -1931,10 +1931,11 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
 	run_pc := IMPORTS[u][.Run_Pc]
 	// No EE fields are cached here: the code reaches no EE state, and its
-	// state register holds K instead.
-	cached := a.cached
-	a.cached = nil
-	defer a.cached = cached
+	// state register holds K instead. That goes for wasm32's cached 64-bit
+	// field (the EE's cycles, at offset 0) too: K's row 0 is VU_EXP.
+	cached, cached64 := a.cached, a.cached64
+	a.cached, a.cached64 = nil, native.NO_CACHE64
+	defer a.cached, a.cached64 = cached, cached64
 	// The runtime calls the function as a Vu_Native, an Odin proc(): on
 	// wasm32 it has type (ctx) -> (), with no entry pc (Asm.ctx_only).
 	ctx_only := a.ctx_only
