@@ -33,6 +33,11 @@ SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 	// An app's stdout and stderr are /dev/null; a child's inherit these.
 	// A failure has nowhere to be printed.
 	_ = android.redirect_stdio_to_logcat("ps-recomp")
+	if !stderr_tail_init() {
+		fmt.eprintln("android: stderr keeps no lines for a failed game's dialog")
+	}
+	// What the GPU offers a renderer, for the log of a phone's run.
+	core.vk_facts()
 	// The app's own storage. Set before anything runs, so a child gets it
 	// from the environment and never asks SDL, which needs Java.
 	files := sdl.AndroidGetInternalStoragePath()
@@ -60,8 +65,19 @@ SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 	status := run(args)
 	if status == 0 && android_disc != "" {
 		status = run({args[0], android_disc})
+		if status != 0 {game_failed()}
 	}
 	return i32(status)
+}
+
+// Show why the game stopped (stderr's last lines) in a dialog, which waits
+// for the player, before SDL_main returns and the activity closes.
+@(private = "file")
+game_failed :: proc() {
+	text := fmt.ctprintf("The game stopped with an error:\n\n%s", stderr_tail())
+	if sdl.ShowSimpleMessageBox({.ERROR}, "ps-recomp", text, nil) != 0 {
+		fmt.eprintln("android: SDL_ShowSimpleMessageBox:", sdl.GetError())
+	}
 }
 
 // The child's entry: libplay.so (android/child.c) is an executable that

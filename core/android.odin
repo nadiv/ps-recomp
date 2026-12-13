@@ -1,8 +1,10 @@
 #+build linux:android
 package core
 
+import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 
 // ANDROID_CHILD_EXE is the executable the APK ships in jniLibs beside
@@ -34,6 +36,34 @@ foreign libc {
 // on the 16K-page devices Android 15 allows.
 android_page_size :: proc() -> uint {
 	return getauxval(AT_PAGESZ)
+}
+
+// android_band_workers is the software GS's default band worker count on
+// Android: the big cores (those faster than the slowest cluster) less the
+// one the game's own thread takes, at least 1. Bands split a frame evenly,
+// so a frame waits on its slowest worker: a band on a little core would
+// hold up every frame. A Pixel 9 (1 X4, 3 A720, 4 A520) draws on its 3
+// A720s, the game on the X4. 4 when the kernel shows no clocks (an
+// emulator) or every core has the same one.
+android_band_workers :: proc() -> int {
+	MAX_CPUS :: 64
+	freqs: [MAX_CPUS]int
+	n := 0
+	for i in 0 ..< MAX_CPUS {
+		path := fmt.tprintf("/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i)
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		if err != nil {break}
+		freqs[n] = strconv.parse_int(strings.trim_space(string(data))) or_else 0
+		n += 1
+	}
+	if n == 0 {return 4}
+	lo, big := freqs[0], 0
+	for f in freqs[:n] {lo = min(lo, f)}
+	for f in freqs[:n] {
+		if f > lo {big += 1}
+	}
+	if big == 0 {return 4}
+	return max(big - 1, 1)
 }
 
 @(private = "file", default_calling_convention = "c")

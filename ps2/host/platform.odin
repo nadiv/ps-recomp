@@ -82,6 +82,20 @@ shown: [2]int
 @(private)
 PRESS_FRAMES :: 6
 
+// Make the game's window, hidden in a headless run, and for Vulkan when
+// vulkan is set (the GPU GS presents to it); nil, after saying why, when
+// SDL cannot.
+@(private)
+window_make :: proc(title: cstring, vulkan: bool) -> ^sdl.Window {
+	flags := sdl.WindowFlags{.RESIZABLE}
+	if vulkan && !core.headless {flags += {.VULKAN}}
+	if core.headless {flags += {.HIDDEN}}
+	w := sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
+		gs.DISP_W * 2, 480 * 2, flags)
+	if w == nil {fmt.eprintln("SDL_CreateWindow:", sdl.GetError())}
+	return w
+}
+
 // Open the window (titled title) or set up a headless run, and take over the
 // vblank. Returns false, after saying why, when the host cannot run.
 platform_init :: proc(title: cstring) -> bool {
@@ -149,14 +163,9 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	// SW=1, and every wasm build (which has no GPU GS): the software GS and
 	// SDL's renderer; otherwise the Vulkan GS at SCALE times the native
-	// resolution (default 1 headless, 3 in a window).
+	// resolution (default 1 headless, 3 in a window). With no device the
+	// Vulkan GS can use, the software GS too.
 	hw = gs.HW && core.env("SW") != "1"
-	// BANDS=n: the software GS draws with n worker threads (default 1: on
-	// the GS write path).
-	if v, ok := strconv.parse_int(core.env("BANDS")); ok && !hw {gs.band_set(v)}
-	// HAZ=1: the software GS counts where a GPU consumer of its primitive
-	// stream would need barriers (gs/haz.odin), in the stats lines.
-	if !hw && core.env("HAZ") == "1" {gs.haz_set(true)}
 	if v := core.env("VBLOG"); v != "" {
 		lo, _, hi := strings.partition(v, "-")
 		vblog = {strconv.parse_int(lo) or_else 0, strconv.parse_int(hi) or_else 0}
@@ -164,18 +173,33 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	scale := core.headless ? 1 : 3
 	if v, ok := strconv.parse_int(core.env("SCALE")); ok && v >= 1 && v <= 8 {scale = v}
-	flags := sdl.WindowFlags{.RESIZABLE}
-	if hw && !core.headless {flags += {.VULKAN}}
-	if core.headless {flags += {.HIDDEN}}
-	win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
-		gs.DISP_W * 2, 480 * 2, flags)
-	if win == nil {
-		fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
-		return false
+	win = window_make(title, hw)
+	if win == nil {return false}
+	if hw && !gs.hw_init(core.headless ? nil : win, u32(scale)) {
+		// vk_device has said what each device lacks. The window, made for
+		// Vulkan, is made again for SDL's renderer.
+		fmt.eprintln("ps2: no Vulkan device the GPU GS can use: the software GS draws")
+		hw = false
+		if !core.headless {
+			sdl.DestroyWindow(win)
+			win = window_make(title, false)
+			if win == nil {return false}
+		}
 	}
-	if hw {
-		if !gs.hw_init(core.headless ? nil : win, u32(scale)) {return false}
-	} else {
+	// BANDS=n: the software GS draws with n worker threads (default 1: on
+	// the GS write path; on Android, the big cores', core.android_band_workers).
+	bands, bands_set := strconv.parse_int(core.env("BANDS"))
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if !bands_set {bands, bands_set = core.android_band_workers(), true}
+	}
+	if bands_set && !hw {
+		gs.band_set(bands)
+		when ODIN_PLATFORM_SUBTARGET == .Android {fmt.eprintfln("ps2: the software GS draws with %d band workers", bands)}
+	}
+	// HAZ=1: the software GS counts where a GPU consumer of its primitive
+	// stream would need barriers (gs/haz.odin), in the stats lines.
+	if !hw && core.env("HAZ") == "1" {gs.haz_set(true)}
+	if !hw {
 		// No flags when windowed: SDL takes an accelerated renderer first and
 		// falls back to software where none is (as psx/host's window does).
 		ren = sdl.CreateRenderer(win, -1, core.headless ? {.SOFTWARE} : {})
@@ -279,8 +303,18 @@ quit :: proc(code: int) -> ! {
 	os.exit(code)
 }
 
+// Called at every emulated vblank, from whichever console thread is running.
+// All of it on the thread's own stack (core.on_host_stack): SDL calls into
+// Java from under the events and the controllers (its joystick scan, every 3
+// s), which on Android aborts the app from a coroutine's stack. The kernel
+// does any snapshot operation before this hook, never under it.
 @(private)
 vblank_frame :: proc() {
+	core.on_host_stack(proc(_: rawptr) {vblank_work()})
+}
+
+@(private = "file")
+vblank_work :: proc() {
 	// Nothing outlives a frame in the temp arena; without this it grows
 	// with every DMA transfer gathered into it.
 	free_all(context.temp_allocator)

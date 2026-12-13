@@ -7,6 +7,7 @@ package core
 import "core:dynlib"
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import vk "vendor:vulkan"
 
 Vk_Buf :: struct {
@@ -129,7 +130,11 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
 		// Vulkan 1.3's feature struct is only valid to ask a 1.3 device.
 		dp: vk.PhysicalDeviceProperties
 		vk.GetPhysicalDeviceProperties(d, &dp)
-		if dp.apiVersion < vk.API_VERSION_1_3 {continue}
+		name := cstring(&dp.deviceName[0])
+		if dp.apiVersion < vk.API_VERSION_1_3 {
+			fmt.eprintfln("vulkan: %s has Vulkan %d.%d, not 1.3", name, dp.apiVersion >> 22, (dp.apiVersion >> 12) & 0x3ff)
+			continue
+		}
 		lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
 			sType = .PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
 		}
@@ -142,8 +147,10 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
 			pNext = &v13,
 		}
 		vk.GetPhysicalDeviceFeatures2(d, &f2)
-		if !v13.synchronization2 || !v13.shaderDemoteToHelperInvocation || !f2.features.independentBlend {continue}
-		if pixel_interlock && !lock.fragmentShaderPixelInterlock {continue}
+		if lacks := vk_lacks(f2.features, v13, lock, pixel_interlock); lacks != "" {
+			fmt.eprintfln("vulkan: %s lacks %s", name, lacks)
+			continue
+		}
 		qn: u32
 		vk.GetPhysicalDeviceQueueFamilyProperties(d, &qn, nil)
 		qs := make([]vk.QueueFamilyProperties, qn, context.temp_allocator)
@@ -276,6 +283,83 @@ vk_device :: proc(pixel_interlock: bool, want_interlock := false) -> bool {
 		return false
 	}
 	return true
+}
+
+// The features of those vk_device needs that a Vulkan 1.3 device lacks,
+// pixel interlock among them when asked for, comma-separated; "" when it
+// has them all.
+@(private)
+vk_lacks :: proc(
+	f: vk.PhysicalDeviceFeatures,
+	v13: vk.PhysicalDeviceVulkan13Features,
+	lock: vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
+	pixel_interlock: bool,
+) -> string {
+	names: [4]string
+	n := 0
+	if !v13.synchronization2 {names[n] = "synchronization2"; n += 1}
+	if !v13.shaderDemoteToHelperInvocation {names[n] = "demote to helper invocation"; n += 1}
+	if !f.independentBlend {names[n] = "independent blend"; n += 1}
+	if pixel_interlock && !lock.fragmentShaderPixelInterlock {names[n] = "fragment shader pixel interlock"; n += 1}
+	return strings.join(names[:n], ", ", context.temp_allocator)
+}
+
+// Print, once per device, its name and Vulkan version and whether it has
+// the features a GPU renderer could build on: fragment shader pixel
+// interlock, rasterization order color attachment access (EXT or ARM),
+// dynamic rendering local read, shaderInt64 and shaderFloat64. Android
+// prints these at startup, so a phone's log says what its GPU offers.
+// Leaves nothing made (vk_release).
+vk_facts :: proc() {
+	if !vk_instance({}) {return}
+	defer vk_release()
+	n: u32
+	if !vk_ok(vk.EnumeratePhysicalDevices(vkc.instance, &n, nil), "vkEnumeratePhysicalDevices") {return}
+	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
+	vk.EnumeratePhysicalDevices(vkc.instance, &n, raw_data(devs))
+	for d in devs[:n] {
+		dp: vk.PhysicalDeviceProperties
+		vk.GetPhysicalDeviceProperties(d, &dp)
+		ne: u32
+		vk.EnumerateDeviceExtensionProperties(d, nil, &ne, nil)
+		eps := make([]vk.ExtensionProperties, ne, context.temp_allocator)
+		vk.EnumerateDeviceExtensionProperties(d, nil, &ne, raw_data(eps))
+		has_lock, has_order, has_read: bool
+		for &e in eps {
+			switch string(cstring(&e.extensionName[0])) {
+			case "VK_EXT_fragment_shader_interlock":
+				has_lock = true
+			case "VK_EXT_rasterization_order_attachment_access", "VK_ARM_rasterization_order_attachment_access":
+				has_order = true
+			case vk.KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME:
+				has_read = true
+			}
+		}
+		// Only the features of extensions the device has are asked for.
+		lock := vk.PhysicalDeviceFragmentShaderInterlockFeaturesEXT {
+			sType = .PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
+		}
+		order := vk.PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT {
+			sType = .PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+		}
+		read := vk.PhysicalDeviceDynamicRenderingLocalReadFeatures {
+			sType = .PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+		}
+		f2 := vk.PhysicalDeviceFeatures2 {
+			sType = .PHYSICAL_DEVICE_FEATURES_2,
+		}
+		if has_lock {lock.pNext = f2.pNext; f2.pNext = &lock}
+		if has_order {order.pNext = f2.pNext; f2.pNext = &order}
+		if has_read {read.pNext = f2.pNext; f2.pNext = &read}
+		vk.GetPhysicalDeviceFeatures2(d, &f2)
+		v := dp.apiVersion
+		fmt.eprintfln(
+			"vulkan: %s, Vulkan %d.%d.%d: pixel interlock %v, rasterization order color access %v, dynamic rendering local read %v, shaderInt64 %v, shaderFloat64 %v",
+			cstring(&dp.deviceName[0]), v >> 22, (v >> 12) & 0x3ff, v & 0xfff,
+			bool(lock.fragmentShaderPixelInterlock), bool(order.rasterizationOrderColorAttachmentAccess),
+			bool(read.dynamicRenderingLocalRead), bool(f2.features.shaderInt64), bool(f2.features.shaderFloat64),
+		)
+	}
 }
 
 // Undo vk_instance and vk_device, or as much of them as was made: the
