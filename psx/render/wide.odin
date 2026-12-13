@@ -158,6 +158,14 @@ wide_stretches :: #force_inline proc(m: ^Prim_Mode, st: ^Draw_State) -> bool {
 	return !m.textured && !m.persp && st.x1 == 0 && st.x2 == WIDE_COLS - 1
 }
 
+// Cut the drawing area of wide environment w to the console's columns, so the
+// margins keep what they have (packet_console).
+@(private = "file")
+console_cut :: #force_inline proc(w: ^Plot_Env) {
+	w.st.x1 = max(w.st.x1, wide.margin)
+	w.st.x2 = min(w.st.x2, wide.margin + WIDE_COLS - 1)
+}
+
 // A polygon's wide copy: its corners vs, or for a world polygon its fan. With
 // `margins` (the game keeps the polygon off the console's columns), only the
 // margins take it: the drawing area is cut to the strip left of the console's
@@ -200,6 +208,9 @@ wide_polygon_draw :: proc(w: ^Plot_Env, st: ^Draw_State, m: ^Prim_Mode, vs: []Ve
 		lo, hi = min(lo, v.x - st.off_x), max(hi, v.x - st.off_x)
 	}
 	stretch := wide_stretches(m, st) && lo <= 0 && hi >= WIDE_COLS
+	if packet_console && !stretch {
+		console_cut(w)
+	}
 	q: [4]Vertex
 	for v, i in vs {
 		dx := n
@@ -432,6 +443,9 @@ wide_rect :: proc(e: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v: i32) {
 		return
 	} else {
 		x += wide.margin
+		if packet_console {
+			console_cut(&env)
+		}
 	}
 	rect_issue(&wide.t, &env, m, x, y, w, h, r, g, b, u, v)
 }
@@ -489,6 +503,9 @@ wide_rect_feed :: proc(env: ^Plot_Env, m: ^Prim_Mode, x, y, w, h, r, g, b, u, v:
 @(private)
 wide_line :: proc(e: ^Plot_Env, m: ^Prim_Mode, a, b: Vertex) {
 	w := wide_env(e)
+	if packet_console {
+		console_cut(&w)
+	}
 	line_issue(&wide.t, &w, m, wide_vertex(a, wide.margin), wide_vertex(b, wide.margin))
 }
 
