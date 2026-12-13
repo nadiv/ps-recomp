@@ -9,6 +9,8 @@
 //   - A snapshot load that puts other words back interprets it; the words
 //     written back run it native again.
 //   - Two versions at one entry: each runs native while RAM holds its words.
+//   - Entries in one set of the find cache, more than its ways: each runs
+//     its own function, and one written over is interpreted.
 //   - A record stored into (.Smc, .Smc_Unknown) or too large (.Large) is not
 //     compiled (core.learn_compilable).
 //   - A blob of no functions loads, with no code to map.
@@ -132,12 +134,23 @@ put_loop :: proc(first: u32) {
 // Call LOOP with a0 3 and a1 5: v0, and whether a learned function ran it.
 @(private = "file")
 run :: proc() -> (u32, bool) {
+	return run_at(LOOP)
+}
+
+// run of a copy of the loop at at.
+@(private = "file")
+run_at :: proc(at: u32) -> (u32, bool) {
 	cpu.state.r = {}
 	cpu.reg(&cpu.state.r, 4).d[0], cpu.reg(&cpu.state.r, 5).d[0], cpu.reg(&cpu.state.r, 29).d[0], cpu.reg(&cpu.state.r, 31).d[0] = 3, 5, 0x001ff000, RA
 	calls := cpu.learned_calls
-	cpu.call(LOOP)
+	cpu.call(at)
 	return u32(cpu.reg(&cpu.state.r, 2).d[0]), cpu.learned_calls != calls
 }
+
+// Copies of the loop, each v0 a different start, at entries 16 KiB apart,
+// the span of ps2's learned_cache sets: one set, more of them than its ways.
+@(private = "file")
+SAME_SET := [?]u32{0x00104000, 0x00108000, 0x0010c000, 0x00114000}
 
 // Call SLOT_RA: the registers it leaves, and whether a learned function ran it.
 @(private = "file")
@@ -330,6 +343,32 @@ game :: proc(_: rawptr) {
 	put(LOOP, 0x24020002) // addiu v0, zero, 2: neither
 	v0, native_ran = run()
 	check(v0 == 17 && !native_ran, "code neither version holds ran native")
+
+	// Entries sharing a cache set, more than its ways: each finds its own
+	// function, found twice round, and one written finds none.
+	same: [len(SAME_SET)]r5900.Learned
+	same_words: [len(SAME_SET)][len(CODE_LOOP)]u32
+	for at, k in SAME_SET {
+		same_words[k] = CODE_LOOP
+		same_words[k][0] = 0x24020000 | u32(16 * (k + 1)) // addiu v0, zero, 16(k+1)
+		for w, j in same_words[k] {put(at + 4 * u32(j), w)}
+		same[k] = {at, at, same_words[k][:]}
+	}
+	check(ps2.load_learned(write_blob(tmp, "same.bin", same[:])), "load the loops sharing a set")
+	for round in 0 ..< 2 {
+		for at, k in SAME_SET {
+			v0, native_ran = run_at(at)
+			check(v0 == 15 + 16 * u32(k + 1) && native_ran, fmt.tprintf("round %d: loop %x sharing a set gave v0 %d native %v", round, at, v0, native_ran))
+		}
+	}
+	put(SAME_SET[1], CHANGED)
+	v0, native_ran = run_at(SAME_SET[1])
+	check(v0 == 16 && !native_ran, "loop sharing a set written by the host ran native")
+	for at, k in SAME_SET {
+		if k == 1 {continue}
+		v0, native_ran = run_at(at)
+		check(v0 == 15 + 16 * u32(k + 1) && native_ran, fmt.tprintf("loop %x beside the written one gave v0 %d native %v", at, v0, native_ran))
+	}
 
 	// A return whose delay slot writes $ra, interpreted and then learned.
 	for w, k in CODE_SLOT_RA {put(SLOT_RA + 4 * u32(k), w)}

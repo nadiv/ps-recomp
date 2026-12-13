@@ -45,31 +45,74 @@ Learned_Fn :: struct {
 @(private = "file")
 learned_fns: map[u32][dynamic]Learned_Fn
 
-// learned_fns by entry, direct mapped, for learned_find: a hit skips the
-// map's hash and probe. tag is entry | 1 (entries are word aligned), 0
-// empty; fns is empty for an entry with none. Registration, the only
-// change to learned_fns, clears it, so fns never outlives its array.
+// learned_fns by entry, 2-way set associative, the way last used first,
+// with learned_find's answer: a hit skips the map's hash and probe and the
+// load of the entry's array. tag is entry | 1 (entries are word aligned),
+// 0 empty; fns is empty for an entry with none. fn is what learned_find
+// gave while mem.code_writes was clean: a write to code bumps code_writes,
+// and the next find compares fns' words again without the map. An entry
+// RAM held none of is clean at 0, which code_writes never is (it starts at
+// 1), so each find compares again: a later write to a page not armed could
+// make it match, and that write does not bump code_writes. Registration,
+// the only change to learned_fns, clears it, so fns never outlives its
+// array. 4096 sets of one 64 B line: 256 KiB. On gt4w the old 4096
+// direct-mapped slots missed 3.7% of finds, these 0.9%; 2048 sets missed
+// 2.5%, and a miss costs about 1000 cycles (the map, then the guest's words).
 @(private = "file")
-LEARNED_CACHE :: 4096
+LEARNED_SETS :: 4096
 @(private = "file")
 Learned_Hit :: struct {
-	tag: u32,
-	fns: []Learned_Fn,
+	tag:   u32,
+	clean: u32,
+	fn:    cpu.Func_Proc,
+	fns:   []Learned_Fn,
 }
 @(private = "file")
-learned_cache: [LEARNED_CACHE]Learned_Hit
+Learned_Set :: struct #align (64) {
+	way: [2]Learned_Hit,
+}
+@(private = "file")
+learned_cache: [LEARNED_SETS]Learned_Set
 
 // The learned function at entry whose words RAM holds now, else nil.
-learned_find :: proc(entry: u32) -> cpu.Func_Proc #no_bounds_check {
-	hit := &learned_cache[(entry >> 2) & (LEARNED_CACHE - 1)]
-	if hit.tag != entry | 1 {
-		hit^ = {entry | 1, learned_fns[entry][:]}
+learned_find :: #force_inline proc(entry: u32) -> cpu.Func_Proc #no_bounds_check {
+	set := &learned_cache[(entry >> 2) & (LEARNED_SETS - 1)].way
+	if set[0].tag == entry | 1 && set[0].clean == mem.code_writes {
+		if set[0].fn != nil {cpu.learned_calls += 1}
+		return set[0].fn
 	}
-	if len(hit.fns) == 0 {return nil}
-	for &l, i in hit.fns {
+	return learned_find_slow(entry, set)
+}
+
+// learned_find past way 0: the entry's versions from its way, else the
+// map, the one RAM holds found and put in way 0 of set, the way there
+// before moved to way 1.
+@(private = "file")
+learned_find_slow :: #force_no_inline proc(entry: u32, set: ^[2]Learned_Hit) -> cpu.Func_Proc #no_bounds_check {
+	tag := entry | 1
+	fns: []Learned_Fn
+	if set[0].tag == tag {
+		fns = set[0].fns
+	} else if set[1].tag == tag {
+		fns = set[1].fns
+	} else {
+		fns = learned_fns[entry][:]
+	}
+	fn, ok := learned_pick(fns)
+	if set[0].tag != tag {set[1] = set[0]}
+	set[0] = {tag, ok ? mem.code_writes : 0, fn, fns}
+	return fn
+}
+
+// The version in fns that RAM holds, counted in cpu.learned_calls; nil and
+// true when fns is empty, false when RAM holds none.
+@(private = "file")
+learned_pick :: proc(fns: []Learned_Fn) -> (cpu.Func_Proc, bool) #no_bounds_check {
+	if len(fns) == 0 {return nil, true}
+	for &l, i in fns {
 		if l.clean == mem.code_writes {
 			cpu.learned_calls += 1
-			return l.fn
+			return l.fn, true
 		}
 		n := len(l.words)
 		cpu.learned_words += u64(n)
@@ -80,12 +123,12 @@ learned_find :: proc(entry: u32) -> cpu.Func_Proc #no_bounds_check {
 			fn := l.fn
 			// The version RAM holds goes first, so the next call takes it
 			// on the clean test without comparing the others.
-			if i != 0 {hit.fns[0], hit.fns[i] = hit.fns[i], hit.fns[0]}
-			return fn
+			if i != 0 {fns[0], fns[i] = fns[i], fns[0]}
+			return fn, true
 		}
 	}
 	cpu.learned_stale += 1
-	return nil
+	return nil, false
 }
 
 // Register the learned functions in the blob at path: its spans, each a
