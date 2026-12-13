@@ -519,7 +519,7 @@ fatal :: proc(format: string, args: ..any) -> ! {
 	when core.FLAT {flat_print()} else {interp_print()}
 	core.learn_report()
 	core.compat_report(msg)
-	os.exit(1)
+	core.exit(1, fmt.tprint("fatal:", msg))
 }
 
 // Debug aid: RAMDUMP=<file> saves main RAM for post-mortem, and a

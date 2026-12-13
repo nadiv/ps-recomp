@@ -6,7 +6,6 @@ package core
 
 import "core:dynlib"
 import "core:fmt"
-import "core:os"
 import "core:strings"
 import vk "vendor:vulkan"
 
@@ -54,7 +53,7 @@ vk_ok :: proc(r: vk.Result, what: string, loc := #caller_location) -> bool {
 // fails, once vk_device has found one.
 vk_check :: proc(r: vk.Result, what: string, loc := #caller_location) {
 	if !vk_ok(r, what, loc) {
-		os.exit(1)
+		exit(1, fmt.tprintf("vulkan: %s failed: %v", what, r))
 	}
 }
 

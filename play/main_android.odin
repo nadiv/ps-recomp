@@ -10,6 +10,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:sys/android"
+import "core:thread"
 import "ps:core"
 import sdl "vendor:sdl2"
 
@@ -62,19 +63,40 @@ SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 	for i in 1 ..< int(argc) {
 		args[i] = string(argv[i])
 	}
+	// The library, or the game the activity was started on (its disc
+	// extra), then the game picked in the library. A console's quit and
+	// fatal paths end the process (core.exit) rather than return here: the
+	// dialog comes from there too.
+	core.exit_hook = game_failed
 	status := run(args)
 	if status == 0 && android_disc != "" {
 		status = run({args[0], android_disc})
-		if status != 0 {game_failed()}
 	}
+	core.exit_hook = nil
+	if status != 0 {game_failed("")}
 	return i32(status)
 }
 
-// Show why the game stopped (stderr's last lines) in a dialog, which waits
-// for the player, before SDL_main returns and the activity closes.
+// Show why the game stopped (reason, else stderr's last lines) in a dialog, which waits
+// for the player, before the process ends and the activity closes. Called
+// from any thread and stack (core.exit's caller): the box goes up from a
+// thread of its own, as SDL's call into Java aborts the app from a
+// coroutine's stack. SDL attaches that thread to Java, and the activity
+// shows the box on its UI thread.
 @(private = "file")
-game_failed :: proc() {
-	text := fmt.ctprintf("The game stopped with an error:\n\n%s", stderr_tail())
+game_failed :: proc(reason: string) {
+	text := fmt.ctprintf("The game stopped with an error:\n\n%s", reason if reason != "" else stderr_tail())
+	t := thread.create_and_start_with_poly_data(text, game_failed_box)
+	if t == nil {
+		fmt.eprintln("android: no thread for the failed game's dialog")
+		return
+	}
+	thread.join(t)
+	thread.destroy(t)
+}
+
+@(private = "file")
+game_failed_box :: proc(text: cstring) {
 	if sdl.ShowSimpleMessageBox({.ERROR}, "ps-recomp", text, nil) != 0 {
 		fmt.eprintln("android: SDL_ShowSimpleMessageBox:", sdl.GetError())
 	}

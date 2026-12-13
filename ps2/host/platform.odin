@@ -282,8 +282,9 @@ quit_hook: proc()
 // Exit, after writing the memory card's pending blocks and printing the
 // fallback counters when built with them, the VU1 program counters when
 // VU1_STATS is set, and the unmapped access counts when some went unlogged.
+// reason is a failure's error, for core.exit (printed before, not here).
 @(private)
-quit :: proc(code: int) -> ! {
+quit :: proc(code: int, reason := "") -> ! {
 	iop.mcraw_flush_all() // the card's last changes, before anything else can fail
 	when ODIN_ARCH != .wasm32 {
 		gs.gst_join(.Quit)
@@ -300,7 +301,7 @@ quit :: proc(code: int) -> ! {
 	cpu.flat_print()
 	core.learn_report()
 	core.compat_report()
-	os.exit(code)
+	core.exit(code, reason)
 }
 
 // Called at every emulated vblank, from whichever console thread is running.
@@ -426,7 +427,7 @@ vblank_work :: proc() {
 		probe_maybe()
 	}
 	if core.frames_done(u64(vblank)) {quit(0)}
-	if core.input_watch_failed() != "" {quit(1)}
+	if core.input_watch_failed() != "" {quit(1, core.input_watch_failed())}
 	if pace == 0 || rerun {return}
 	// Netplay time sync stretches the frame while this host is ahead.
 	// NTSC's vblank: pace * 1000 / 1001 Hz, as the guest's clock runs.

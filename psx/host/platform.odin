@@ -4,7 +4,6 @@ package psx_host
 import "base:runtime"
 import "core:fmt"
 import "core:hash/xxhash"
-import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -1252,7 +1251,7 @@ vblank_work :: proc() {
 		if quit_hook != nil {quit_hook()}
 		core.learn_report()
 		core.compat_report()
-		os.exit(failed ? 1 : 0)
+		core.exit(failed ? 1 : 0, core.input_watch_failed())
 	}
 	if vblank_hook != nil {
 		vblank_hook()
