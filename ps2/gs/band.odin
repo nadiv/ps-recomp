@@ -35,6 +35,7 @@
 package ps2_gs
 
 import "base:intrinsics"
+import "core:math"
 import "core:math/bits"
 import "core:fmt"
 import "core:sync"
@@ -143,9 +144,12 @@ band: struct {
 	// Pages the producer wrote drawing serially, not yet sent to workers.
 	spages:       Page_Set,
 	spend:        bool,
-	// The current context: drawn serially, its texture's pages, the word
-	// bits its texture reads and its frame writes.
+	// The current context: drawn serially, its texture reaching the
+	// frame's pages (tex_frame: serial unless a sprite's own texels miss
+	// them, band_draw), its texture's pages, the word bits its texture
+	// reads and its frame writes.
 	serial:       bool,
+	tex_frame:    bool,
 	cr:           Page_Set,
 	crbits, fbits: u32,
 	wake:         sync.Futex, // bumped when a sleeping worker has work
@@ -324,8 +328,73 @@ band_ctx_new :: proc() {
 	// bits the frame writes (T8H under FBMSK ff000000): a masked pixel's
 	// single 32-bit store puts back the bits it keeps as it read them, so a
 	// worker reading them meanwhile sees the same value. Z writes every bit.
-	tex_frame := pages_meet(&band.cr, &fw) && band.crbits & band.fbits != 0
-	band.serial = !ok || tex_frame || pages_meet(&band.cr, &zw) || pages_meet(&fw, &zw)
+	band.tex_frame = pages_meet(&band.cr, &fw) && band.crbits & band.fbits != 0
+	band.serial = !ok || pages_meet(&band.cr, &zw) || pages_meet(&fw, &zw)
+}
+
+// The pages the current sprite's (queue[0], queue[1]) texels take, exact:
+// the taps of its corner pixels as draw_sprite and sample_level take them
+// (sprite_span, sprite_tex, the UV_EPS shift and 1/256 weights), a second
+// tap of weight 0 left out, as lerp8 then returns the first exactly. A
+// pixel's texel coordinates are monotonic along each axis, so the corners
+// bound every tap. Every level the sprite can sample counts: haz_levels
+// over the LOD of both vertices' Q (draw_sprite takes the second's; K
+// alone under LCM), which adds level n + 1 for the linear-mipmap MMIN
+// modes, clamps to MXL and gives level 0 under MMAG. Each level's taps are
+// its texel coordinates scaled by level_scale, as haz_taps takes them, on
+// that level's own TBP and TBW (MIPTBP1/2). False, so the context's pages
+// (band.cr) stand, unless the texture's format is a known one and the
+// sprite samples under REPEAT or CLAMP with every tap of every level
+// inside it, where neither wraps. On Okami's NOW LOADING screen 16
+// sprites a frame copy a 512x448 frame from a 512x512 REPEAT texture
+// whose last 64 rows are the destination's first: by context serial, by
+// texel not. nt's 3D scenes draw 800 sprites a frame over a CT16S frame
+// textured as T8 at the same base, minified: they read levels 1 and up
+// only, never their own frame's pages.
+@(private)
+band_sprite_reads :: proc(c: ^Ctx, out: ^Page_Set) -> bool #no_bounds_check {
+	t := &c.tex
+	if t.wms >= 2 || t.wmt >= 2 {return false}
+	switch t.psm {
+	case PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH, PSMZ32, PSMZ24, PSMZ16, PSMZ16S:
+	case: return false
+	}
+	s, ok := sprite_span(c, &queue[0], &queue[1])
+	if !ok || s.px1 < s.px0 || s.py1 < s.py0 {return true}
+	q := queue[1].q
+	va, ta := sprite_row(&s, s.py0)
+	vb, tb := sprite_row(&s, s.py1)
+	ua, vva, la := sprite_tex(c, &s, s.px0, va, ta, q)
+	ub, vvb, _ := sprite_tex(c, &s, s.px1, vb, tb, q)
+	// The sprite's LOD rests on Q alone (or K), so one pixel gives it; the
+	// first vertex's Q is taken too.
+	_, _, lq := sprite_tex(c, &s, s.px0, va, ta, queue[0].q)
+	n0, n1, bil := haz_levels(t, la)
+	m0, m1, bilq := haz_levels(t, lq)
+	bil = bil || bilq
+	for n in min(n0, m0) ..= max(n1, m1) {
+		sc := level_scale[n]
+		u0, u1, uok := band_taps(ua * sc, ub * sc, max(t.w >> n, 1), bil)
+		v0, v1, vok := band_taps(vva * sc, vvb * sc, max(t.h >> n, 1), bil)
+		if !uok || !vok {return false}
+		page_rect(t.psm, t.mtbp[n], t.mtbw[n], u32(u0), u32(v0), u32(u1) + 1, u32(v1) + 1, out)
+	}
+	return true
+}
+
+// The taps lo..hi along one axis of a level n texels wide, from texel
+// coordinates a..b, as sample_level takes them; false past the level (a
+// wrap or clamp moves them) or for NaN.
+@(private)
+band_taps :: proc(a, b: f32, n: u32, bil: bool) -> (lo, hi: i32, ok: bool) {
+	UV_EPS :: 1.0 / 512
+	x0, x1 := min(a, b), max(a, b)
+	if !(x0 >= -1 && x1 <= f32(n) + 1) {return}
+	if bil {x0, x1 = x0 - 0.5 + UV_EPS, x1 - 0.5 + UV_EPS}
+	f0, f1 := math.floor(x0), math.floor(x1)
+	lo, hi = i32(f0), i32(f1)
+	if bil && i32((x1 - f1) * 256) > 0 {hi += 1}
+	return lo, hi, lo >= 0 && hi < i32(n)
 }
 
 // The bits of each 32-bit word a texture of format psm reads: T8H, T4HL
@@ -382,7 +451,12 @@ band_draw :: proc(c: ^Ctx, kind: u64) #no_bounds_check {
 	wp := fp
 	if zwrite {for &w, i in wp {w |= zp[i]}}
 	for w, i in wp {tc_main.pending[i] |= w}
-	if band.serial || px_force != nil {
+	// A sprite's own texel pages in place of its context's when exact.
+	cr := &band.cr
+	sr: Page_Set
+	if c.tme && kind == 6 && band_sprite_reads(c, &sr) {cr = &sr}
+	tex_frame := band.tex_frame && (cr == &band.cr || pages_meet(cr, &fp))
+	if band.serial || tex_frame || px_force != nil {
 		band_stats.serial += 1
 		band_join()
 		for w, i in wp {band.spages[i] |= w}
@@ -393,7 +467,7 @@ band_draw :: proc(c: ^Ctx, kind: u64) #no_bounds_check {
 	// Bits this primitive changes: its frame's, every bit with Z written.
 	wbits := zwrite ? 0xffffffff : band.fbits
 	if band.base != band.next {
-		if pages_meet(&band.cr, &band.wout) && band.crbits & band.wbits != 0 {
+		if pages_meet(cr, &band.wout) && band.crbits & band.wbits != 0 {
 			band_stats.raw += 1
 			band_join()
 		} else if pages_meet(&wp, &band.rout) && wbits & band.rbits != 0 {
@@ -408,7 +482,7 @@ band_draw :: proc(c: ^Ctx, kind: u64) #no_bounds_check {
 		band_map(c.fpsm, c.fbp, c.fbw, &fp)
 		if zuse {band_map(c.zpsm, c.zbp, c.fbw, &zp)}
 	}
-	for w, i in band.cr {band.rout[i] |= w}
+	for w, i in cr {band.rout[i] |= w}
 	band.rbits |= band.crbits
 	if c.z_read && !zwrite {
 		for w, i in zp {band.rout[i] |= w}

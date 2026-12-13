@@ -338,6 +338,63 @@ in_place :: proc(mask: u64, psm: u64 = 0x1b) {
 	}
 }
 
+// Context 0 draws CT32 page f in eight 32 x 128 sprite strips from a
+// mipmapped CT32 texture whose level 0 is f itself (nt's CT16S frame read
+// as T8): nearest, MMIN 2 (nearest level), LCM 1 with K = k (7.4, 16 =
+// 1.0) picks the level. Level 1 (128 x 64, TBW 2) sits on a texture page,
+// or on f's first pages with level1_on_frame. A sprite sampling level 1 off the frame
+// goes to workers; one whose sampled level touches f, or one sampling
+// level 0 (k 0), draws serially.
+@(private = "file")
+mip_self :: proc(k: u64, level1_on_frame: bool) {
+	f := frame_page()
+	put(0x4c, f | 4 << 16)
+	put(0x4e, 144 | 1 << 32)
+	put(0x40, 255 << 16 | 127 << 48)
+	put(0x47, 0)
+	put(0x4a, 0)
+	put(0x18, 0)
+	// TBW 4, 256 x 128, decal, clamp.
+	put(0x06, f * 32 | 4 << 14 | 8 << 26 | 7 << 30 | 1 << 34 | 1 << 35)
+	put(0x08, 1 | 1 << 2)
+	put(0x14, 1 | 1 << 2 | 2 << 6 | k << 32)
+	tbp1 := level1_on_frame ? f * 32 : (240 + rndn(3) * 24) * 32
+	put(0x34, tbp1 | 2 << 14)
+	for s in u64(0) ..< 8 {
+		put(0x00, 6 | 1 << 4 | 1 << 8)
+		put(0x01, rnd() & 0xffffffff)
+		// Every strip samples the whole texture, so a level on f meets
+		// each strip's own pages.
+		put(0x03, 8 | 8 << 16)
+		put(0x05, 32 * s << 4)
+		put(0x03, 256 << 4 | 8 | (128 << 4 | 8) << 16)
+		put(0x05, (32 * s + 32) << 4 | 128 << 20)
+	}
+}
+
+// The stream in steps alone, from fresh local memory: 4 lazy, skewed bands
+// against 1, and the primitives the 4 drew serially and on workers.
+@(private = "file")
+solo_run :: proc(back, back1: ^[dynamic]u8) -> (serial, jobs: u64, same: bool) {
+	for &v in gs.vram {v = u32(rnd())}
+	for r, i in regions {copy(saved[i], r)}
+	saved_regs = gs.state.regs
+	run(1, back1)
+	ref = gs.vram
+	gs.band_lazy, gs.band_skew = true, 2000
+	before := gs.band_stats
+	run(4, back)
+	got = gs.vram
+	return gs.band_stats.serial - before.serial, gs.band_stats.jobs - before.jobs, got == ref
+}
+
+@(private = "file")
+solo_steps :: proc() {
+	for s in steps {delete(s.data)}
+	clear(&steps)
+	put(0x1a, 1)
+}
+
 @(private = "file")
 build :: proc() {
 	for s in steps {delete(s.data)}
@@ -463,23 +520,27 @@ main :: proc() {
 	// The in-place stream alone: on workers under FBMSK ff000000, serially
 	// (all 8 strips, 4 bands) under FBMSK 0; both bit equal to 1 band.
 	for mask in ([?]u64{0xff000000, 0}) {
-		for &v in gs.vram {v = u32(rnd())}
-		for r, i in regions {copy(saved[i], r)}
-		saved_regs = gs.state.regs
-		for s in steps {delete(s.data)}
-		clear(&steps)
-		put(0x1a, 1)
+		solo_steps()
 		in_place(mask)
-		run(1, &ref_back)
-		ref = gs.vram
-		gs.band_lazy, gs.band_skew = true, 2000
-		before := gs.band_stats
-		run(4, &got_back)
-		got = gs.vram
-		if got != ref {fail("in place, FBMSK %08x: 4 bands differ from 1", mask)}
-		serial, jobs := gs.band_stats.serial - before.serial, gs.band_stats.jobs - before.jobs
+		serial, jobs, same := solo_run(&got_back, &ref_back)
+		if !same {fail("in place, FBMSK %08x: 4 bands differ from 1", mask)}
 		want := mask == 0 ? u64(8) : 0
 		if serial != want || jobs != 8 - want {fail("in place, FBMSK %08x: %d serial, %d on workers, want %d serial", mask, serial, jobs, want)}
+	}
+	// The mipmapped self texture: level 1 off the frame on workers; level 1
+	// on the frame, and the mutant sampling level 0 (K 0), serially.
+	Mip :: struct {
+		k:        u64,
+		on_frame: bool,
+		serial:   bool,
+	}
+	for m in ([?]Mip{{16, false, false}, {16, true, true}, {0, false, true}}) {
+		solo_steps()
+		mip_self(m.k, m.on_frame)
+		serial, jobs, same := solo_run(&got_back, &ref_back)
+		if !same {fail("mip self %v: 4 bands differ from 1", m)}
+		want := m.serial ? u64(8) : 0
+		if serial != want || jobs != 8 - want {fail("mip self %v: %d serial, %d on workers, want %d serial", m, serial, jobs, want)}
 	}
 	region_spans()
 	st := gs.band_stats
