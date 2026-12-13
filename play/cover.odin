@@ -808,7 +808,7 @@ png_fit :: proc(data: []u8, box: int) -> (w, h: int, rgb: []u8, sw, sh: int, ok:
 	defer image.destroy(img, context.temp_allocator)
 	w, h = fit(img.width, img.height, box)
 	rgb = make([]u8, w * h * 3, context.temp_allocator)
-	shrink(img.pixels.buf[:], img.width, img.height, img.channels, rgb, w, h)
+	shrink(img.pixels[:], img.width, img.height, img.channels, rgb, w, h)
 	return w, h, rgb, img.width, img.height, true
 }
 

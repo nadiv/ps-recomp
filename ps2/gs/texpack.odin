@@ -552,7 +552,7 @@ tpack_decode :: proc(data: []u8) -> (px: []u32, w, h: u32, ok: bool) {
 	when intrinsics.type_is_dynamic_array(type_of(image.Image{}.pixels)) {
 		b := img.pixels[:]
 	} else {
-		b := img.pixels.buf[:]
+		b := img.pixels[:]
 	}
 	if len(b) != img.width * img.height * 4 {return}
 	px = make([]u32, img.width * img.height)
