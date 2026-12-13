@@ -425,7 +425,7 @@ covers_start :: proc(data: string, games: []Game, discs: []Library_Disc, global:
 		return
 	}
 	dir, _ := filepath.join({data, "covers"})
-	if err := os.make_directory_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
+	if err := core.make_dir_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
 		fmt.eprintln("play: cannot make", dir)
 		delete(dir)
 		free_strings(ids[:], systems[:], names[:], serials[:], paths[:])

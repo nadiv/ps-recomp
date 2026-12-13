@@ -53,10 +53,13 @@ ODIN_ANDROID_NDK=$ANDROID_NDK "$ODIN" build "$ROOT/play" -collection:ps="$ROOT" 
 	-define:COMMIT="$COMMIT" -out:"$LIB/libmain.so" \
 	-extra-linker-flags:"-L$LIB $PAGE"
 
-# 3. libplay.so: the child executable, entering libmain.so.
+# 3. libplay.so: the child executable, entering libmain.so. Its runpath
+# finds libmain.so, but a runpath is not inherited: libmain.so's own need
+# of libSDL2.so would search only the system, so libplay.so needs libSDL2.so
+# itself first, and the linker then finds it already loaded.
 CC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
 "$CC" --target=aarch64-linux-android$API -O2 -fPIE -pie "$ROOT/android/child.c" \
-	-L"$LIB" -lmain -Wl,-rpath,'$ORIGIN' "$PAGE" -o "$LIB/libplay.so"
+	-L"$LIB" -Wl,--no-as-needed -lSDL2 -lmain -Wl,-rpath,'$ORIGIN' "$PAGE" -o "$LIB/libplay.so"
 
 if [ "$STAGES" = native ]; then
 	exit 0

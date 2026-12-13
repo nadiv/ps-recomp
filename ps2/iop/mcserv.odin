@@ -235,7 +235,7 @@ mc_side_ready :: proc(port: u32) -> bool {
 	mc_side_made[port] = true
 	paths, _ := slice.map_keys(mc.card[port], context.temp_allocator)
 	coldsort.sort(paths)
-	mc_root_made[port] = os.make_directory_all(mc_card_path(port, "")) == nil
+	mc_root_made[port] = core.make_dir_all(mc_card_path(port, "")) == nil
 	for path in paths {mc_write_host(port, path)}
 	return true
 }
@@ -273,7 +273,7 @@ mc_write_host :: proc(port: u32, guest: string) {
 	path := mc_card_path(port, guest)
 	node, is_dir, ok := mc_node(port, guest)
 	if ok && !mc_root_made[port] {
-		mc_root_made[port] = os.make_directory_all(mc_card_path(port, "")) == nil
+		mc_root_made[port] = core.make_dir_all(mc_card_path(port, "")) == nil
 	}
 	if ok && os.exists(path) && os.is_dir(path) != is_dir {
 		if err := os.remove_all(path); err != nil {

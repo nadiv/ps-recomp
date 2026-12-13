@@ -415,7 +415,7 @@ launcher_export :: proc(l: ^Launcher, root: string) {
 		return
 	}
 	d := l.discs[l.sel]
-	if err := os.make_directory_all(root); err != nil && !(err == .Exist && os.is_dir(root)) {
+	if err := core.make_dir_all(root); err != nil && !(err == .Exist && os.is_dir(root)) {
 		fmt.eprintln("play: cannot make", root, err)
 		launcher_toast(l, "The export failed (see the terminal).")
 		return

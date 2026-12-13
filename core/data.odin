@@ -230,7 +230,7 @@ blob_key :: proc(commit, set: string) -> string {
 
 @(private = "file")
 make_dir :: proc(path: string) -> bool {
-	err := os.make_directory_all(path)
+	err := make_dir_all(path)
 	if err == nil || err == .Exist && os.is_dir(path) {
 		return true
 	}

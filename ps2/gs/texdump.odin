@@ -154,7 +154,7 @@ tex_dump_init :: proc(dir: string) -> bool {
 		fmt.eprintln("texture dump: the GPU GS only (not with SW=1)")
 		return false
 	}
-	if err := os.make_directory_all(dir); err != nil && !os.exists(dir) {
+	if err := core.make_dir_all(dir); err != nil && !os.exists(dir) {
 		fmt.eprintln("texture dump: cannot make", dir, err)
 		return false
 	}

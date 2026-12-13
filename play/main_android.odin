@@ -25,12 +25,19 @@ SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 	_ = android.redirect_stdio_to_logcat("ps-recomp")
 	// The app's own storage. Set before anything runs, so a child gets it
 	// from the environment and never asks SDL, which needs Java.
-	if core.env("DATA") == "" {
-		if p := sdl.AndroidGetInternalStoragePath(); p != nil {
-			_ = os.set_env(core.env_name("DATA"), string(p))
-		} else {
-			fmt.eprintln("android: no internal storage path:", sdl.GetError())
-		}
+	files := sdl.AndroidGetInternalStoragePath()
+	if files == nil {
+		fmt.eprintln("android: no internal storage path:", sdl.GetError())
+	}
+	if core.env("DATA") == "" && files != nil {
+		_ = os.set_env(core.env_name("DATA"), string(files))
+	}
+	// Android has no /tmp and gives an app no TMPDIR: temporary files (the
+	// mid-run compile's) go in the app's cache directory, beside files/.
+	// Set here, not by the activity: under a native bridge the translated
+	// libc has an environment of its own, which Java's Os.setenv misses.
+	if os.get_env("TMPDIR", context.temp_allocator) == "" && files != nil {
+		_ = os.set_env("TMPDIR", fmt.tprintf("%s/cache", os.dir(string(files))))
 	}
 	// Netplay is off (ps2/host/net.odin): its rollback is untested here, and
 	// tracks 4K pages, so a 16K-page kernel refuses it (core rb_start).

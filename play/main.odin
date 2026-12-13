@@ -542,7 +542,7 @@ play :: proc(image: string) -> int {
 		when core.NATIVE_ARCH == core.NATIVE_ARCH_WASM32 {if cnf.ps2 && learn_env == "" {cpus = {.Ee}}}
 		learn := core.disc_path(dir, .Learn)
 		opened := false
-		if err := os.make_directory_all(learn); err != nil && !(err == .Exist && os.is_dir(learn)) {
+		if err := core.make_dir_all(learn); err != nil && !(err == .Exist && os.is_dir(learn)) {
 			fmt.eprintln("play: cannot make", learn, err)
 		} else {
 			opened = core.learn_open_path(learn_records(dir, learned_files(learn_cpu).records), cpus)
@@ -567,7 +567,7 @@ play :: proc(image: string) -> int {
 	if tag := core.env("CARD_TAG"); tag != "" {
 		cards = strings.concatenate({cards, "-", tag})
 	}
-	if err := os.make_directory_all(cards); err != nil && !(err == .Exist && os.is_dir(cards)) {
+	if err := core.make_dir_all(cards); err != nil && !(err == .Exist && os.is_dir(cards)) {
 		fmt.eprintln("play: cannot make", cards, err)
 		return 1
 	}
