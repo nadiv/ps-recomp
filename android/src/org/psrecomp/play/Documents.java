@@ -2,6 +2,7 @@ package org.psrecomp.play;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
@@ -22,9 +23,11 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Discs picked through the system picker (ACTION_OPEN_DOCUMENT): documents,
@@ -60,33 +63,225 @@ final class Documents {
     private final File index;
     // The descriptor of each document opened in this process, by URI.
     private final Map<String, Integer> fds = new HashMap<>();
+    // The URIs add has written rows for that library.tsv may not name yet:
+    // the launcher adds each disc dropped on it after add returns, and a
+    // forget between two of those drops must not take the later disc's row.
+    // One leaves once library.tsv names it.
+    private final Set<String> pending = new HashSet<>();
 
     Documents(Context context) {
         this.context = context;
         this.index = new File(context.getFilesDir(), "documents.tsv");
     }
 
-    /** Open every disc again, as this process reads it, and rewrite the file. */
+    /**
+     * Open every disc again, as this process reads it, and rewrite the file.
+     * A row library.tsv no longer names (one left by a run that ended before
+     * forget) is dropped unopened and its grants let go; its copy stays, as
+     * the player may have kept it.
+     */
     synchronized void refresh() {
         List<Disc> discs = load();
+        List<Disc> gone = orphans(discs);
+        release(gone, discs);
         for (Disc d : discs) {
-            d.path = readPath(d);
+            try {
+                d.path = readPath(d);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "cannot open " + d.uri, e);
+                d.path = "";
+            }
         }
         save(discs);
     }
 
     /**
-     * Add discs (a row by URI replaced), each opened as refresh opens it.
-     * False when the file cannot be written.
+     * Add discs (a row by URI replaced), each opened as refresh opens it,
+     * and return the ones that opened; one that does not is left out, its
+     * grants let go, and named in failed. Throws when the file cannot be
+     * written. Slow (a provider may read the network): not on the UI thread.
      */
-    synchronized boolean add(List<Disc> fresh) {
+    synchronized List<Disc> add(List<Disc> fresh, List<String> failed) throws IOException {
         List<Disc> discs = load();
+        List<Disc> opened = new ArrayList<>();
+        List<Disc> shut = new ArrayList<>();
         for (Disc f : fresh) {
-            f.path = readPath(f);
+            try {
+                f.path = readPath(f);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "cannot open " + f.uri, e);
+                failed.add(f.name + ": " + e.getMessage());
+                shut.add(f);
+                continue;
+            }
             discs.removeIf(d -> d.uri.equals(f.uri));
             discs.add(f);
+            opened.add(f);
+            pending.add(f.uri);
         }
-        return save(discs);
+        release(shut, discs);
+        if (!save(discs)) {
+            throw new IOException("cannot write " + index);
+        }
+        return opened;
+    }
+
+    /**
+     * Drop the rows library.tsv no longer names (a disc removed, or one an
+     * add replaced): close their descriptors and let go of their grants.
+     * Returns the copies they leave, each a directory that exists; deleted
+     * here instead when removed is false (the copy went with the row it
+     * replaced), else the caller's to delete once the player says so.
+     */
+    synchronized List<File> forget(boolean removed) {
+        List<Disc> discs = load();
+        List<Disc> gone = orphans(discs);
+        if (gone.isEmpty()) {
+            return new ArrayList<>();
+        }
+        release(gone, discs);
+        save(discs);
+        List<File> copies = new ArrayList<>();
+        for (Disc d : gone) {
+            File dir = copyDir(d);
+            if (!dir.isDirectory()) {
+                continue;
+            }
+            if (removed) {
+                copies.add(dir);
+            } else {
+                Log.i(TAG, "copy of " + d.name + " deleted: its row was replaced");
+                deleteTree(dir);
+            }
+        }
+        return copies;
+    }
+
+    /**
+     * Let go of the grants of documents picked but not kept: each one no
+     * row reads and no add is waiting on (a disc picked again keeps its
+     * grant).
+     */
+    synchronized void release(List<String> uris) {
+        List<String> unkept = new ArrayList<>(uris);
+        unkept.removeAll(pending);
+        releaseUris(unkept, load());
+    }
+
+    // The rows of discs whose URI library.tsv does not name, taken out of
+    // discs. None when library.tsv cannot be read, so a failed read lets
+    // nothing go.
+    private List<Disc> orphans(List<Disc> discs) {
+        List<Disc> gone = new ArrayList<>();
+        Set<String> named = libraryPaths();
+        if (named == null) {
+            return gone;
+        }
+        pending.removeAll(named);
+        for (Disc d : discs) {
+            if (!named.contains(d.uri) && !pending.contains(d.uri)) {
+                gone.add(d);
+            }
+        }
+        discs.removeAll(gone);
+        return gone;
+    }
+
+    // The paths library.tsv names (its rows' first field), null when it
+    // cannot be read; none when there is no file.
+    private Set<String> libraryPaths() {
+        Set<String> paths = new HashSet<>();
+        File lib = new File(context.getFilesDir(), "library.tsv");
+        if (!lib.isFile()) {
+            return paths;
+        }
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                new FileInputStream(lib), StandardCharsets.UTF_8))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                int tab = line.indexOf('\t');
+                paths.add(tab < 0 ? line : line.substring(0, tab));
+            }
+        } catch (IOException e) {
+            Log.e(TAG, "cannot read " + lib, e);
+            return null;
+        }
+        return paths;
+    }
+
+    // Close the descriptors of the documents of gone (each disc's and its
+    // .bin files') and let go of their grants, except a document one of the
+    // kept rows reads too.
+    private void release(List<Disc> gone, List<Disc> kept) {
+        List<String> all = new ArrayList<>();
+        for (Disc d : gone) {
+            all.addAll(uris(d));
+        }
+        releaseUris(all, kept);
+    }
+
+    // release for documents by URI.
+    private void releaseUris(List<String> gone, List<Disc> kept) {
+        Set<String> used = new HashSet<>();
+        for (Disc d : kept) {
+            used.addAll(uris(d));
+        }
+        ContentResolver r = context.getContentResolver();
+        for (String u : gone) {
+            if (used.contains(u)) {
+                continue;
+            }
+            Integer fd = fds.remove(u);
+            if (fd != null) {
+                try {
+                    ParcelFileDescriptor.adoptFd(fd).close();
+                } catch (IOException e) {
+                    Log.w(TAG, "cannot close the descriptor of " + u, e);
+                }
+            }
+            try {
+                r.releasePersistableUriPermission(Uri.parse(u), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Log.i(TAG, "grant released: " + u);
+            } catch (SecurityException e) {
+                Log.w(TAG, "no grant to release for " + u);
+            }
+        }
+    }
+
+    /** The documents disc d reads: its own, then its .bin files'. */
+    static List<String> uris(Disc d) {
+        List<String> all = new ArrayList<>();
+        all.add(d.uri);
+        for (String[] e : d.bins) {
+            all.add(e[1]);
+        }
+        return all;
+    }
+
+    /** Delete a directory of files (a copy holds no directories). */
+    static void deleteTree(File dir) {
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (!f.delete()) {
+                    Log.w(TAG, "cannot delete " + f);
+                }
+            }
+        }
+        if (dir.exists() && !dir.delete()) {
+            Log.w(TAG, "cannot delete " + dir);
+        }
+    }
+
+    /** The bytes a directory's files hold (a copy holds no directories). */
+    static long treeSize(File dir) {
+        long sum = 0;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                sum += f.length();
+            }
+        }
+        return sum;
     }
 
     /** Where disc d's kept copy is, made or not. */
@@ -177,22 +372,17 @@ final class Documents {
     }
 
     // The path disc d is read by in this process: its copy, its descriptor,
-    // or a cue sheet over its .bin files' descriptors; "" when it cannot be
-    // opened.
-    private String readPath(Disc d) {
+    // or a cue sheet over its .bin files' descriptors. Throws when it cannot
+    // be opened. A provider may block on the network: never on the UI thread.
+    private String readPath(Disc d) throws IOException {
         File copy = new File(copyDir(d), d.name);
         if (copy.isFile()) {
             return copy.getPath();
         }
-        try {
-            if (d.bins.isEmpty()) {
-                return fdPath(d.uri);
-            }
-            return cueOverFds(d);
-        } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "cannot open " + d.uri, e);
-            return "";
+        if (d.bins.isEmpty()) {
+            return fdPath(d.uri);
         }
+        return cueOverFds(d);
     }
 
     private String fdPath(String uri) throws IOException {

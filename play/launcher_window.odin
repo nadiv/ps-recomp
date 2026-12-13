@@ -94,6 +94,14 @@ launcher :: proc(exe: string) -> int {
 		sdl.RenderCopy(w.renderer, w.tex, nil, nil)
 		sdl.RenderPresent(w.renderer)
 		cmd := launcher_step(&l, window_wait(&w, &l))
+		// The activity lets go of the documents library.tsv no longer
+		// names (android/src/org/psrecomp/play/Documents.java forget).
+		when ODIN_PLATFORM_SUBTARGET == .Android {
+			if l.forget != .None && sdl.AndroidSendMessage(ANDROID_FORGET, 1 if l.forget == .Removed else 0) != 0 {
+				fmt.eprintln("android: cannot ask to forget documents:", sdl.GetError())
+			}
+		}
+		l.forget = .None
 		switch cmd {
 		case .None:
 		case .Quit:
@@ -301,14 +309,7 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 		mx, my := mouse_x(w, e.button.x), mouse_y(w, e.button.y)
 		r := launcher_row_at(l, mx, my) if l.screen == .Settings else launcher_block_at(l, mx, my)
 		if r < 0 {
-			// Android: a tap on an empty library, or on the library's
-			// title above the list, adds a disc (launcher.odin EMPTY_TEXT).
-			when ODIN_PLATFORM_SUBTARGET == .Android {
-				if l.screen == .List && (len(l.discs) == 0 || my < l.layout.list_y) {
-					return .Add
-				}
-			}
-			return .None
+			return .Add if launcher_add_at(l, mx, my) else .None
 		}
 		if l.screen == .Settings {
 			again := r == l.row

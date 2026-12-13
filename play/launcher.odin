@@ -144,8 +144,19 @@ Drop_Tally :: struct {
 	first:                   int,
 }
 
+// Why the documents (document.odin) left out of library.tsv are to be let
+// go: the activity drops their documents.tsv rows and URI grants, and
+// their copies, asking first for a disc the player removed
+// (launcher_window.odin's ANDROID_FORGET).
+Forget :: enum {
+	None,
+	Superseded, // an add replaced a row, as a copy replaces its source
+	Removed, // the player removed a disc
+}
+
 Launcher :: struct {
 	discs:      [dynamic]Library_Disc,
+	forget:     Forget, // set by an add or a remove, until the window passes it on
 	games:      []Game, // the list's rows (games.odin), over discs
 	game:       int, // the selected row of games
 	sel:        int, // the selected game's chosen disc, its index in discs
@@ -358,10 +369,15 @@ launcher_step :: proc(l: ^Launcher, a: Action) -> Command {
 				l.screen, l.row, l.row_top, l.scope = .Settings, 0, 0, .Disc
 			}
 		case .Remove:
-			if !d.missing {
+			// A document (document.odin) is the player's to drop: its
+			// file is not the app's to delete, and nothing else lets it go.
+			document := strings.has_prefix(d.info[.Path], DOCUMENT_SCHEME)
+			if !d.missing && !document {
 				launcher_toast(l, "Only a missing disc can be removed.")
 			} else if !library_remove(d.info[.Path]) || !launcher_reload(l, "") {
 				launcher_toast(l, "Cannot write the library (see the terminal).")
+			} else if document {
+				l.forget = .Removed
 			}
 		case .Export:
 			if d.missing {
@@ -465,6 +481,10 @@ launcher_add :: proc(l: ^Launcher, path: string) {
 	t := &l.drop
 	before := len(l.discs)
 	added, skipped, ok := library_add(path)
+	// A document's add may have replaced another's row (library_add).
+	if ok && strings.has_prefix(path, DOCUMENT_SCHEME) && l.forget == .None {
+		l.forget = .Superseded
+	}
 	if !ok || !launcher_reload(l, path) {
 		t.failed = true
 	} else {
@@ -868,10 +888,43 @@ LIBRARY_W :: 18
 @(private = "file")
 GLOW :: 150
 
-// What an empty library says. On Android a tap there, or on the library's
-// title above the list, opens the system picker (launcher_window.odin).
+// What an empty library says. On Android a tap there, or on the add
+// button, opens the system picker (launcher_window.odin).
 @(private = "file")
 EMPTY_TEXT :: "The library is empty: tap to add a disc." when ODIN_PLATFORM_SUBTARGET == .Android else "The library is empty: drop a disc image here."
+
+// Android's add button: a phone has no window to drop a file on.
+@(private = "file")
+ADD_TEXT :: "+ Add a disc"
+
+// The add button's rectangle, left in the header under the library's 2
+// lines and above the grid.
+@(private = "file")
+add_rect :: proc(lo: Layout) -> (x, y, w, h: int) {
+	pad := 2 * lo.scale
+	return lo.margin, lo.margin + 2 * lo.line + pad, len(ADD_TEXT) * core.FONT_GLYPH * lo.scale + 2 * pad, lo.line + pad
+}
+
+// Whether a tap at (x, y) adds a disc: on Android's list screen, the add
+// button or anywhere on an empty library.
+launcher_add_at :: proc(l: ^Launcher, x, y: int) -> bool {
+	when ODIN_PLATFORM_SUBTARGET != .Android {
+		return false
+	}
+	if l.screen != .List {
+		return false
+	}
+	bx, by, bw, bh := add_rect(l.layout)
+	return len(l.discs) == 0 || (x >= bx && x < bx + bw && y >= by && y < by + bh)
+}
+
+@(private = "file")
+draw_add :: proc(px: []u32, lo: Layout) {
+	x, y, w, h := add_rect(lo)
+	pad := 2 * lo.scale
+	fill(px, lo.w, x, y, w, h, .Select)
+	label(px, lo, x + pad, y + pad / 2, ADD_TEXT, .White, len(ADD_TEXT), lo.scale)
+}
 
 // Draw the launcher into px, an XRGB picture l.layout.w by l.layout.h.
 launcher_draw :: proc(l: ^Launcher, px: []u32) {
@@ -889,6 +942,9 @@ launcher_draw :: proc(l: ^Launcher, px: []u32) {
 		case .List:
 			gradient(px, lo.w, lo.h)
 			draw_header(l, px, l.games[l.game], d)
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				draw_add(px, lo)
+			}
 			cell :: proc(lo: Layout, at: int) -> (x, y: int) {
 				return lo.grid_x + at % lo.cols * lo.pitch, lo.list_y + at / lo.cols * lo.row_pitch
 			}

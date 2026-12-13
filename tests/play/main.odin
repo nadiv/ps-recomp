@@ -1687,6 +1687,36 @@ test_documents :: proc() {
 	check(name, loaded && len(discs) == 1 && discs[0].info[.Path] == second && !discs[0].missing, fmt.tprint("discs:", discs))
 	games := play.library_games(discs[:], context.temp_allocator)
 	check(name, len(games) == 1 && games[0].title == "My Game", fmt.tprint("games:", games))
+
+	// Through the launcher: a document's add asks the activity to forget the
+	// row it replaced, silently; first takes second's place back.
+	l: play.Launcher
+	defer play.launcher_destroy(&l)
+	if !play.launcher_init(&l) {
+		check(name, false, "launcher_init")
+		return
+	}
+	play.launcher_resize(&l, 480, 360)
+	play.launcher_add(&l, first)
+	check(name, l.forget == .Superseded && len(l.discs) == 1 && l.discs[0].info[.Path] == first, fmt.tprint("supersede:", l.forget, l.discs))
+	// A document is removed though its file is there, and the activity is
+	// asked to forget it, asking about its copy; library.tsv keeps no row.
+	l.forget = .None
+	_ = play.launcher_step(&l, .Remove)
+	discs, loaded = play.library_load(context.temp_allocator)
+	check(name, l.forget == .Removed && len(l.discs) == 0 && loaded && len(discs) == 0, fmt.tprint("remove:", l.forget, l.toast, discs))
+	// A file that is there is not: its toast says so, and nothing is forgotten.
+	l.forget = .None
+	play.launcher_add(&l, path)
+	_ = play.launcher_step(&l, .Remove)
+	check(name, l.forget == .None && len(l.discs) == 1 && strings.contains(l.toast, "Only a missing disc"), fmt.tprint("file remove:", l.forget, l.toast))
+	// On Android only a tap on the add button, or on an empty library, adds.
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		lo := l.layout
+		check(name, play.launcher_add_at(&l, lo.margin + 1, lo.margin + 2 * lo.line + 3) && !play.launcher_add_at(&l, lo.margin + 1, lo.margin + 1), "add button")
+	} else {
+		check(name, !play.launcher_add_at(&l, l.layout.margin + 1, l.layout.margin + 2 * l.layout.line + 3), "add button off Android")
+	}
 }
 
 // The result of a run that reached FRAMES with progress and a fallen-back

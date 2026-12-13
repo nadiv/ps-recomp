@@ -4,12 +4,15 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.StatFs;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.WindowInsets;
 import android.widget.ProgressBar;
 
 import org.libsdl.app.SDLActivity;
@@ -35,12 +38,16 @@ import java.util.Locale;
  * play in place of the launcher, as `play <disc image>`. For example:
  * adb shell am start -n org.psrecomp.play/.PlayActivity --es disc /path --es PS_FRAMES 600
  * The extra "copy_size" (bytes) stands in for the size of a copy, to test the
- * free-space refusal. A release build ignores all three.
+ * free-space refusal, and "open_delay" (milliseconds) holds the worker that
+ * opens picked documents, to see the opening state. A release build ignores
+ * all four.
  */
 public class PlayActivity extends SDLActivity {
     private static final String TAG = "ps-recomp";
     // The launcher's message for the picker (play/main_android.odin ANDROID_PICK).
     static final int PICK = COMMAND_USER;
+    // The launcher's message to let go of documents (ANDROID_FORGET).
+    static final int FORGET = COMMAND_USER + 1;
     private static final int PICK_REQUEST = 1;
 
     private Documents documents;
@@ -73,6 +80,28 @@ public class PlayActivity extends SDLActivity {
             }
         }
         super.onCreate(state);
+        // targetSdk 35 draws the app edge to edge whatever its theme: the
+        // launcher's picture is kept clear of the status and navigation bars
+        // and a cutout, or its header is drawn under the status bar.
+        if (mLayout != null) {
+            mLayout.setOnApplyWindowInsetsListener((v, insets) -> {
+                int l, t, r, b;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    l = i.left;
+                    t = i.top;
+                    r = i.right;
+                    b = i.bottom;
+                } else {
+                    l = insets.getSystemWindowInsetLeft();
+                    t = insets.getSystemWindowInsetTop();
+                    r = insets.getSystemWindowInsetRight();
+                    b = insets.getSystemWindowInsetBottom();
+                }
+                v.setPadding(l, t, r, b);
+                return insets;
+            });
+        }
     }
 
     // On SDL's thread, before the game's code starts: the documents are
@@ -91,6 +120,10 @@ public class PlayActivity extends SDLActivity {
 
     @Override
     protected boolean onUnhandledMessage(int command, Object param) {
+        if (command == FORGET) {
+            forget(param instanceof Integer && (Integer) param != 0);
+            return true;
+        }
         if (command != PICK) {
             return super.onUnhandledMessage(command, param);
         }
@@ -108,8 +141,9 @@ public class PlayActivity extends SDLActivity {
         if (request != PICK_REQUEST || result != RESULT_OK || data == null) {
             return;
         }
-        List<String> uris = new ArrayList<>();
-        List<String> names = new ArrayList<>();
+        // The grants are taken now, while the picker's are good; reading the
+        // documents may block on the network, so that is done on a worker.
+        List<Uri> uris = new ArrayList<>();
         ClipData clip = data.getClipData();
         int n = clip != null ? clip.getItemCount() : (data.getData() != null ? 1 : 0);
         for (int i = 0; i < n; i++) {
@@ -119,45 +153,158 @@ public class PlayActivity extends SDLActivity {
             } catch (SecurityException e) {
                 Log.w(TAG, "no lasting grant for " + uri, e);
             }
-            uris.add(uri.toString());
-            names.add(documents.displayName(uri));
+            uris.add(uri);
         }
-        List<Documents.Disc> discs;
-        try {
-            discs = documents.group(uris, names);
-        } catch (IOException e) {
-            tell(e.getMessage());
+        if (uris.isEmpty()) {
             return;
         }
-        if (discs.isEmpty()) {
-            return;
+        AlertDialog dialog = opening(uris.size() + " file" + (uris.size() == 1 ? "" : "s"));
+        new Thread(() -> {
+            hold();
+            List<String> keys = new ArrayList<>();
+            List<String> names = new ArrayList<>();
+            for (Uri uri : uris) {
+                keys.add(uri.toString());
+                names.add(documents.displayName(uri));
+            }
+            List<Documents.Disc> discs = null;
+            String error = null;
+            long need = 0;
+            try {
+                discs = documents.group(keys, names);
+                need = need(discs);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "cannot open the picked files", e);
+                error = e.getMessage();
+            }
+            List<Documents.Disc> found = discs;
+            String failed = error;
+            long size = need;
+            runOnUiThread(() -> {
+                dialog.dismiss();
+                if (failed != null) {
+                    releaseUris(keys);
+                    tell("Cannot open the picked files: " + failed);
+                    return;
+                }
+                if (found.isEmpty()) {
+                    return;
+                }
+                Log.i(TAG, "picked " + found.size() + " disc(s)");
+                new AlertDialog.Builder(this)
+                        .setTitle("Keep a copy on this phone?")
+                        .setMessage("The disc can play from where it is, or from a copy on this phone ("
+                                + megabytes(size) + "), which plays without the storage it came from.")
+                        .setPositiveButton("Keep a copy", (d, w) -> copy(found, size))
+                        .setNegativeButton("Play from where it is", (d, w) -> add(found))
+                        .setOnCancelListener(d -> releaseUris(keys))
+                        .show();
+            });
+        }, "ps-recomp open").start();
+    }
+
+    // Keep the discs and drop each on the launcher: opened on a worker (a
+    // provider may read the network), the player told of each that fails.
+    private void add(List<Documents.Disc> discs) {
+        AlertDialog dialog = opening(discs.get(0).name + (discs.size() > 1 ? " and " + (discs.size() - 1) + " more" : ""));
+        new Thread(() -> {
+            hold();
+            List<String> failed = new ArrayList<>();
+            List<Documents.Disc> opened = new ArrayList<>();
+            String error = null;
+            try {
+                opened = documents.add(discs, failed);
+            } catch (IOException e) {
+                error = e.getMessage();
+            }
+            List<Documents.Disc> ok = opened;
+            String lost = error;
+            runOnUiThread(() -> {
+                dialog.dismiss();
+                if (lost != null) {
+                    tell("Cannot write the library's list of documents: " + lost);
+                    return;
+                }
+                for (Documents.Disc d : ok) {
+                    Log.i(TAG, "document " + d.name + " read by " + d.path);
+                    SDLActivity.onNativeDropFile(d.uri);
+                }
+                if (!failed.isEmpty()) {
+                    tell("Cannot open " + String.join("; ", failed));
+                }
+            });
+        }, "ps-recomp add").start();
+    }
+
+    // Let go of the documents library.tsv no longer names (Documents.forget),
+    // on a worker; a removed disc's copy is deleted only if the player says so.
+    private void forget(boolean removed) {
+        new Thread(() -> {
+            List<File> copies = documents.forget(removed);
+            runOnUiThread(() -> {
+                for (File dir : copies) {
+                    String[] names = dir.list();
+                    String name = names != null && names.length > 0 ? names[0] : dir.getName();
+                    new AlertDialog.Builder(this)
+                            .setTitle("Delete the copy?")
+                            .setMessage("This phone keeps a copy of " + name + " ("
+                                    + megabytes(Documents.treeSize(dir)) + "). Keep it to play the disc from the copy "
+                                    + "if it is picked again.")
+                            .setPositiveButton("Delete", (d, w) -> new Thread(() -> {
+                                Documents.deleteTree(dir);
+                                Log.i(TAG, "copy deleted: " + dir);
+                            }, "ps-recomp delete").start())
+                            .setNegativeButton("Keep", (d, w) -> Log.i(TAG, "copy kept: " + dir))
+                            .show();
+                }
+            });
+        }, "ps-recomp forget").start();
+    }
+
+    // Let go of the grants taken for discs that were not kept.
+    private void release(List<Documents.Disc> discs) {
+        List<String> uris = new ArrayList<>();
+        for (Documents.Disc d : discs) {
+            uris.addAll(Documents.uris(d));
         }
-        Log.i(TAG, "picked " + discs.size() + " disc(s)");
-        new AlertDialog.Builder(this)
-                .setTitle("Keep a copy on this phone?")
-                .setMessage("The disc can play from where it is, or from a copy on this phone ("
-                        + megabytes(need(discs)) + "), which plays without the storage it came from.")
-                .setPositiveButton("Keep a copy", (d, w) -> copy(discs))
-                .setNegativeButton("Play from where it is", (d, w) -> add(discs))
+        releaseUris(uris);
+    }
+
+    // Let go of grants taken for documents that were not kept.
+    private void releaseUris(List<String> uris) {
+        new Thread(() -> documents.release(uris), "ps-recomp release").start();
+    }
+
+    // A dialog with a spinner, shown while documents open on a worker.
+    private AlertDialog opening(String what) {
+        ProgressBar spin = new ProgressBar(this);
+        spin.setIndeterminate(true);
+        spin.setPadding(48, 24, 48, 24);
+        Log.i(TAG, "opening " + what);
+        return new AlertDialog.Builder(this)
+                .setTitle("Opening " + what + "…")
+                .setView(spin)
+                .setCancelable(false)
                 .show();
     }
 
-    // Keep the discs and drop each on the launcher.
-    private void add(List<Documents.Disc> discs) {
-        if (!documents.add(discs)) {
-            tell("Cannot write the library's list of documents.");
+    // A debuggable build's extra "open_delay" (milliseconds) holds a worker
+    // before it opens documents, so the opening state can be seen.
+    private void hold() {
+        String delay = debuggable() ? getIntent().getStringExtra("open_delay") : null;
+        if (delay == null) {
             return;
         }
-        for (Documents.Disc d : discs) {
-            Log.i(TAG, "document " + d.name + " read by " + d.path);
-            SDLActivity.onNativeDropFile(d.uri);
+        try {
+            Thread.sleep(Long.parseLong(delay));
+        } catch (NumberFormatException | InterruptedException e) {
+            Log.w(TAG, "open_delay " + delay + " ignored");
         }
     }
 
-    // Copy the discs to the app's storage, with a progress bar, then add
-    // them; refused before it starts when the copy does not fit.
-    private void copy(List<Documents.Disc> discs) {
-        long need = need(discs);
+    // Copy the discs (need bytes) to the app's storage, with a progress bar,
+    // then add them; refused before it starts when the copy does not fit.
+    private void copy(List<Documents.Disc> discs, long need) {
         String fake = debuggable() ? getIntent().getStringExtra("copy_size") : null;
         if (fake != null) {
             try {
@@ -175,7 +322,7 @@ public class PlayActivity extends SDLActivity {
                             : "The copy needs " + megabytes(need) + ", and this phone has "
                             + megabytes(free) + " free.")
                     .setPositiveButton("Play from where it is", (d, w) -> add(discs))
-                    .setNegativeButton("Cancel", null)
+                    .setNegativeButton("Cancel", (d, w) -> release(discs))
                     .show();
             return;
         }
@@ -210,6 +357,7 @@ public class PlayActivity extends SDLActivity {
             runOnUiThread(() -> {
                 dialog.dismiss();
                 if (failed != null) {
+                    release(discs);
                     tell("The copy failed: " + failed);
                 } else {
                     add(discs);
@@ -223,7 +371,7 @@ public class PlayActivity extends SDLActivity {
     private void copyDisc(Documents.Disc d, long[] done, Runnable progress) throws IOException {
         File dir = documents.copyDir(d);
         File part = new File(dir.getPath() + ".part");
-        deleteTree(part);
+        Documents.deleteTree(part);
         if (!part.mkdirs()) {
             throw new IOException("cannot make " + part);
         }
@@ -235,24 +383,9 @@ public class PlayActivity extends SDLActivity {
             }
             documents.copy(f[1], new File(part, f[0]), done, progress);
         }
-        deleteTree(dir);
+        Documents.deleteTree(dir);
         if (!part.renameTo(dir)) {
             throw new IOException("cannot rename " + part);
-        }
-    }
-
-    // Delete a directory of files (a copy holds no directories).
-    private static void deleteTree(File dir) {
-        File[] files = dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                if (!f.delete()) {
-                    Log.w(TAG, "cannot delete " + f);
-                }
-            }
-        }
-        if (dir.exists() && !dir.delete()) {
-            Log.w(TAG, "cannot delete " + dir);
         }
     }
 
@@ -260,12 +393,7 @@ public class PlayActivity extends SDLActivity {
     private long need(List<Documents.Disc> discs) {
         long sum = 0;
         for (Documents.Disc d : discs) {
-            List<String> uris = new ArrayList<>();
-            uris.add(d.uri);
-            for (String[] e : d.bins) {
-                uris.add(e[1]);
-            }
-            for (String u : uris) {
+            for (String u : Documents.uris(d)) {
                 long s = documents.size(u);
                 if (s < 0) {
                     return -1;

@@ -21,6 +21,12 @@ android_disc: string
 // system picker: SDLActivity's first user command, PlayActivity.PICK.
 ANDROID_PICK :: 0x8000
 
+// The message that has the activity drop the documents library.tsv no
+// longer names (PlayActivity.FORGET): param 1 after the player removed a
+// disc, so a copy is deleted only once the player says so; 0 after an add
+// replaced a row, its copy deleted at once.
+ANDROID_FORGET :: 0x8001
+
 @(export)
 SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 	context = runtime.default_context()
