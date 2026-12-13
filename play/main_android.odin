@@ -1,0 +1,62 @@
+#+build linux:android
+// The Android entry. The app is libmain.so, which SDL's Java activity
+// loads and calls SDL_main in, on its own thread: Odin calls no main in a
+// shared library. A child (convert, mid-load VU, learned) is libplay.so,
+// the same code built as an executable (core.child_exe), which enters at
+// main as on Linux.
+package play
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:sys/android"
+import "ps:core"
+import sdl "vendor:sdl2"
+
+// The disc the launcher picked, played once its window is gone
+// (launcher_window.odin); "" when it quit instead.
+android_disc: string
+
+@(export)
+SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
+	context = runtime.default_context()
+	// An app's stdout and stderr are /dev/null; a child's inherit these.
+	// A failure has nowhere to be printed.
+	_ = android.redirect_stdio_to_logcat("ps-recomp")
+	// The app's own storage. Set before anything runs, so a child gets it
+	// from the environment and never asks SDL, which needs Java.
+	if core.env("DATA") == "" {
+		if p := sdl.AndroidGetInternalStoragePath(); p != nil {
+			_ = os.set_env(core.env_name("DATA"), string(p))
+		} else {
+			fmt.eprintln("android: no internal storage path:", sdl.GetError())
+		}
+	}
+	// Netplay is off (ps2/host/net.odin): its rollback is untested here, and
+	// tracks 4K pages, so a 16K-page kernel refuses it (core rb_start).
+	fmt.eprintfln("android: netplay is off (untested on Android); rollback needs 4K pages, this kernel has %d", core.android_page_size())
+	args := make([]string, max(int(argc), 1))
+	args[0] = "libmain.so"
+	for i in 1 ..< int(argc) {
+		args[i] = string(argv[i])
+	}
+	status := run(args)
+	if status == 0 && android_disc != "" {
+		status = run({args[0], android_disc})
+	}
+	return i32(status)
+}
+
+// The child's entry: libplay.so (android/child.c) is an executable that
+// links this library and calls here with its argv, so a child runs the
+// same code as the app without Java (it is given PS_DATA, and no window).
+@(export)
+ps_child_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
+	context = runtime.default_context()
+	args := make([]string, max(int(argc), 1))
+	args[0] = core.ANDROID_CHILD_EXE
+	for i in 1 ..< int(argc) {
+		args[i] = string(argv[i])
+	}
+	return i32(run(args))
+}

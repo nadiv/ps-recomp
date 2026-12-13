@@ -70,8 +70,11 @@ import "ps:psx"
 import "ps:recomp/native"
 import "ps:recomp/r5900"
 
-main :: proc() {
-	os.exit(run(os.args))
+// Android has no main here: main_android.odin's entries call run.
+when ODIN_PLATFORM_SUBTARGET != .Android {
+	main :: proc() {
+		os.exit(run(os.args))
+	}
 }
 
 // Run play with the command line args (args[0] the executable). The exit

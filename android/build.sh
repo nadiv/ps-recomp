@@ -1,0 +1,98 @@
+#!/bin/bash
+# Build the Android app, arm64-v8a, into build/android/ps-recomp.apk, without
+# Gradle: SDL's Java activity and ours (android/src) compiled against the
+# platform's android.jar, the native libraries packed beside them.
+#
+#   lib/arm64-v8a/libSDL2.so   SDL 2 built from its source with ndk-build
+#   lib/arm64-v8a/libmain.so   play, a shared library; SDL calls SDL_main
+#   lib/arm64-v8a/libplay.so   android/child.c, the executable children run
+#
+# Every library is linked with 16 KiB page alignment, as Android 15 devices
+# with 16K pages need. A dev build (the default) is debuggable, which turns on
+# the intent extras PlayActivity reads; RELEASE=1 builds one that is not.
+#
+# Needs (paths through the variables below):
+#   ANDROID_NDK   an NDK (r27 or later)
+#   ANDROID_SDK   platforms/android-35 and build-tools/35.0.1
+#   SDL2_SRC      the SDL 2.32 source
+#   ODIN          an Odin with -subtarget:android (dev-2026-12 or later)
+#   a JDK (javac, keytool) on PATH
+# Stage selection: STAGES="native" stops after the native libraries.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+T=${TOOLCHAINS:-/mnt/based_backup/toolchains}
+ANDROID_NDK=${ANDROID_NDK:-$T/android-ndk-r30}
+ANDROID_SDK=${ANDROID_SDK:-$T/android-sdk}
+SDL2_SRC=${SDL2_SRC:-$T/SDL2-2.32.10}
+ODIN=${ODIN:-$T/odin-dev-2026-12/odin}
+OUT=${OUT:-$ROOT/build/android}
+STAGES=${STAGES:-all}
+API=29
+PLATFORM=35
+BUILD_TOOLS=35.0.1
+PAGE=-Wl,-z,max-page-size=16384
+
+LIB=$OUT/apk/lib/arm64-v8a
+mkdir -p "$LIB" "$OUT/sdl" "$OUT/tmp"
+# Odin's object files, hundreds of MB, go beside the output, not to /tmp.
+export TMPDIR=$OUT/tmp
+
+# 1. libSDL2.so, built once.
+if [ ! -f "$OUT/sdl/libs/arm64-v8a/libSDL2.so" ]; then
+	"$ANDROID_NDK/ndk-build" -j8 NDK_PROJECT_PATH="$OUT/sdl" APP_BUILD_SCRIPT="$SDL2_SRC/Android.mk" \
+		APP_ABI=arm64-v8a APP_PLATFORM=android-$API APP_LDFLAGS="$PAGE" \
+		NDK_OUT="$OUT/sdl/obj" NDK_LIBS_OUT="$OUT/sdl/libs"
+fi
+cp "$OUT/sdl/libs/arm64-v8a/libSDL2.so" "$LIB/"
+
+# 2. libmain.so: the whole of play.
+COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+ODIN_ANDROID_NDK=$ANDROID_NDK "$ODIN" build "$ROOT/play" -collection:ps="$ROOT" -o:speed \
+	-build-mode:shared -target:linux_arm64 -subtarget:android -minimum-os-version:$API \
+	-define:COMMIT="$COMMIT" -out:"$LIB/libmain.so" \
+	-extra-linker-flags:"-L$LIB $PAGE"
+
+# 3. libplay.so: the child executable, entering libmain.so.
+CC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+"$CC" --target=aarch64-linux-android$API -O2 -fPIE -pie "$ROOT/android/child.c" \
+	-L"$LIB" -lmain -Wl,-rpath,'$ORIGIN' "$PAGE" -o "$LIB/libplay.so"
+
+if [ "$STAGES" = native ]; then
+	exit 0
+fi
+
+# 4. The Java side and the APK.
+JAR=$ANDROID_SDK/platforms/android-$PLATFORM/android.jar
+BT=$ANDROID_SDK/build-tools/$BUILD_TOOLS
+for f in "$JAR" "$BT/d8" "$BT/aapt2" "$BT/zipalign" "$BT/apksigner"; do
+	if [ ! -e "$f" ]; then
+		echo "android/build.sh: missing $f (install platforms;android-$PLATFORM and build-tools;$BUILD_TOOLS)" >&2
+		exit 1
+	fi
+done
+rm -rf "$OUT/classes" "$OUT/dex"
+mkdir -p "$OUT/classes" "$OUT/dex"
+javac --release 17 -nowarn -cp "$JAR" -d "$OUT/classes" \
+	"$SDL2_SRC"/android-project/app/src/main/java/org/libsdl/app/*.java \
+	"$ROOT"/android/src/org/psrecomp/play/*.java
+"$BT/d8" --min-api $API --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+
+DEBUG=--debug-mode
+if [ "${RELEASE:-0}" = 1 ]; then
+	DEBUG=
+fi
+"$BT/aapt2" link $DEBUG -I "$JAR" --manifest "$ROOT/android/AndroidManifest.xml" \
+	--min-sdk-version $API --target-sdk-version $PLATFORM -o "$OUT/base.apk"
+cp "$OUT/dex/classes.dex" "$OUT/apk/"
+(cd "$OUT/apk" && zip -q -r "$OUT/base.apk" classes.dex lib)
+# -P 16: shared libraries on 16 KiB boundaries, as 16K-page devices load them.
+"$BT/zipalign" -f -P 16 4 "$OUT/base.apk" "$OUT/aligned.apk"
+
+KS=$OUT/debug.keystore
+if [ ! -f "$KS" ]; then
+	keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug \
+		-keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ps-recomp debug"
+fi
+"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --out "$OUT/ps-recomp.apk" "$OUT/aligned.apk"
+echo "android/build.sh: $OUT/ps-recomp.apk"

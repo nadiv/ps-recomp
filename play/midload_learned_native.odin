@@ -62,7 +62,7 @@ MIDLEARN_HOLD :: 200 * time.Millisecond
 // a message, when there is no executable to start.
 @(private)
 midlearn_host_init :: proc() -> bool {
-	self, err := os.get_executable_path(context.allocator)
+	self, err := core.child_exe(context.allocator)
 	if err != nil {
 		fmt.eprintln("play: mid-run learned loading off, cannot find this executable:", err)
 		return false

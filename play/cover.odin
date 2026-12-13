@@ -44,6 +44,7 @@
 // covers and icons already kept still show.
 package play
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:image"
 import "core:image/png"
@@ -808,7 +809,7 @@ png_fit :: proc(data: []u8, box: int) -> (w, h: int, rgb: []u8, sw, sh: int, ok:
 	defer image.destroy(img, context.temp_allocator)
 	w, h = fit(img.width, img.height, box)
 	rgb = make([]u8, w * h * 3, context.temp_allocator)
-	shrink(img.pixels.buf[:], img.width, img.height, img.channels, rgb, w, h)
+	shrink(image_bytes(img), img.width, img.height, img.channels, rgb, w, h)
 	return w, h, rgb, img.width, img.height, true
 }
 
@@ -894,4 +895,14 @@ curl_fetch :: proc(url, out: string) -> Cover_Got {
 		return .Missing
 	}
 	return .Failed
+}
+
+// The pixels of a loaded image: img.pixels is a [dynamic]u8 on Odin
+// dev-2026-12 (the Android build), a bytes.Buffer before.
+image_bytes :: proc(img: ^image.Image) -> []u8 {
+	when intrinsics.type_is_dynamic_array(type_of(image.Image{}.pixels)) {
+		return img.pixels[:]
+	} else {
+		return img.pixels.buf[:]
+	}
 }

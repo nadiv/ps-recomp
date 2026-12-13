@@ -102,6 +102,14 @@ launcher :: proc(exe: string) -> int {
 			path := strings.clone(l.discs[l.sel].info[.Path], context.temp_allocator)
 			id := strings.clone(l.discs[l.sel].id, context.temp_allocator)
 			set := strings.clone(cover_id(l.games[l.game], l.discs[:]), context.temp_allocator)
+			// Android: one window per activity and no exec of a child
+			// that could draw to it, so the disc plays in this process
+			// once the launcher's window is gone (main_android.odin).
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				_ = os.set_env(core.env_name("SET"), set)
+				android_disc = strings.clone(path)
+				return 0
+			}
 			sdl.HideWindow(w.win)
 			ok, last := run_disc(self, path, id, set)
 			sdl.FlushEvents(.FIRSTEVENT, .LASTEVENT)

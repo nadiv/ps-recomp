@@ -11,6 +11,7 @@ package play
 import "core:fmt"
 import "core:os"
 import "core:time"
+import "ps:core"
 
 // The prefix of the child's temporary blob (midload_tmp).
 @(private = "file")
@@ -27,7 +28,7 @@ mvn: struct {
 // a message, when there is no executable to start.
 @(private)
 midvu_host_init :: proc() -> bool {
-	self, err := os.get_executable_path(context.allocator)
+	self, err := core.child_exe(context.allocator)
 	if err != nil {
 		fmt.eprintln("play: mid-run VU load off, cannot find this executable:", err)
 		return false

@@ -512,7 +512,7 @@ mods_store :: proc(ee: bool, mods, dir, set: string, deadline: time.Duration) ->
 // output too: a hung one never closes the pipe the relay reads.
 @(private = "file")
 child_blob :: proc(args: []string, tmp, what, step: string, deadline: time.Duration) -> ([]u8, bool) {
-	self, err := os.get_executable_path(context.temp_allocator)
+	self, err := core.child_exe(context.temp_allocator)
 	if err != nil {
 		fmt.eprintln("play: cannot find this executable:", err)
 		return nil, false
