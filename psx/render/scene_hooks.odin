@@ -82,9 +82,16 @@ scene: Scene_Hooks
 // the wide target's margins, not VRAM or the shown target.
 packet_margin: bool
 
+// The packet being walked is kept to the console's columns: the game's
+// `packet` hook sets it, for 2D drawing the console cut at its edges and the
+// wide picture must not show past them (a menu's window parked off screen).
+// A shape stretched over the margins is not cut.
+packet_console: bool
+
 // The walk reaches the packet at address a.
 packet_at :: proc(a: u32) {
 	packet_margin = false
+	packet_console = false
 	if scene.packet != nil {
 		scene.packet(a)
 	}
@@ -94,6 +101,7 @@ packet_at :: proc(a: u32) {
 // End a walk.
 walk_end :: proc() {
 	packet_margin = false
+	packet_console = false
 	if scene.walk_end != nil {
 		scene.walk_end()
 	}
