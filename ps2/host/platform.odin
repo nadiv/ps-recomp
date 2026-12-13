@@ -542,6 +542,7 @@ print_stats :: proc() {
 				f64(st.haz_snap - haz0.haz_snap) * per, f64(st.haz_ordered - haz0.haz_ordered) * per)
 		}
 		if nw > 0 {print_band_idle(bidle[:nw + 1], bidle0[:nw + 1])}
+		gs.census_print()
 	}
 	bidle0 = bidle
 	haz0 = gs.band_stats

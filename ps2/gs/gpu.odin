@@ -547,6 +547,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	hw.decode = core.vk_compute_pipeline(#load("shaders/decode.comp.spv"), hw.comp_layout)
 	hw.fsr = core.vk_compute_pipeline(#load("shaders/fsr.comp.spv"), hw.comp_layout)
 	hw.fsr_on = core.env("UPSCALER") == "fsr1"
+	census_on = core.env("GS_CENSUS") == "1"
 	fsr_format := core.vkc.swap_fmt == .R8G8B8A8_UNORM || core.vkc.swap_fmt == .B8G8R8A8_UNORM
 	if hw.fsr_on && win != nil && !fsr_format {
 		fmt.eprintfln("gs: FSR 1 does not support swapchain format %v; using linear scaling", core.vkc.swap_fmt)
@@ -660,6 +661,7 @@ hw_begin_slot :: proc() {
 @(private)
 hw_end_render :: proc() {
 	if hw.rendering {
+		if census_on {census_pass()}
 		vk.CmdEndRendering(hw.slots[hw.cur].cmd)
 		hw.rendering = false
 	}
@@ -683,6 +685,7 @@ hw_flush_draws :: proc() {
 			layerCount = 1,
 		}
 		vk.CmdBeginRendering(s.cmd, &info)
+		if census_on {cz.v0 = hw.batch}
 		vk.CmdBindPipeline(s.cmd, .GRAPHICS, hw.prim)
 		if hw.descriptor_vram {
 			vk.CmdBindDescriptorSets(s.cmd, .GRAPHICS, hw.draw_layout, 0, 1, &hw.draw_set, 0, nil)
@@ -922,6 +925,7 @@ hw_flush_upload_run :: proc() {
 	}
 	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
 	pages_write(span)
+	if census_on {census_wb(.Upload, span)}
 	if tex_hook_on {tdump_flushed(span)}
 	// An upload no queued work touches runs now, ahead of the open pass's
 	// draws and CLUT loads (recorded at hw_close_pass), and the pass goes on.
@@ -979,6 +983,7 @@ hw_download :: proc() {
 hw_download_layer :: proc(layer: u32, out: []u8) {
 	size :: VRAM_WORDS * 4
 	assert(len(out) == size)
+	if census_on {census_wb(.Read, {0, PAGES})}
 	if hw.down.size == 0 {
 		hw.down = core.vk_buf_create(size, {.TRANSFER_DST}, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
 	}
@@ -1030,6 +1035,10 @@ hw_copy :: proc(sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h: u32) {
 	op: Op
 	pages_mark(&op.src, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
 	pages_mark(&op.dst, dst)
+	if census_on {
+		census_wb(.Copy, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
+		census_wb(.Copy, dst)
+	}
 	pages_write(dst)
 	hw_dispatch(hw.copy, &pc, (w + 7) / 8, (h + 7) / 8, &op)
 }
@@ -1091,6 +1100,7 @@ hw_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
 	// The load runs ahead of the open pass's draws (hw_close_pass): end the
 	// pass first if one of them drew into its source.
 	if n != 0 && pages_hit(&hw.dirty, src) {hw_split()}
+	if census_on && n != 0 {census_wb(.Clut, src)}
 	hw_clut_dispatch(cpsm, cbp, cbw, cou, cov, csm2, n, base, true)
 	if n != 0 {pages_mark(&hw.clut_src, src)} // after: an overflow in the dispatch opens a new run
 	hw.clut_key, hw.clut_seq = key, hw.seq
@@ -1759,6 +1769,7 @@ pages_mark :: proc(set: ^Page_Set, span: [2]u32) {
 @(private)
 pages_mark_owner :: proc(span: [2]u32, key: u32) {
 	pages_mark(&hw.dirty, span)
+	if census_on {pages_mark(&cz.dirty, span)}
 	for i in 0 ..< span[1] {hw.owner[(span[0] + i) % PAGES] = key}
 }
 
@@ -2260,6 +2271,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 		}
 		if hw.state_ok && st == hw.state {return hw.state_idx}
 	}
+	if census_on {census_state(&st, levels[:nl], fb, z)}
 	hw.state, hw.state_ok = st, true
 	// Taken here, not at entry: hw_clut above may overflow into the other slot.
 	s := &hw.slots[hw.cur]
@@ -2522,6 +2534,7 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
 	sc := int(hw.scale)
 	s.scan_w, s.scan_h = w * sc, h * sc
 	s.pres_on = false
+	if census_on {census_frame(psm, fbp, fbw, dby, w > 0 ? h : 0)}
 	if w > 0 && h > 0 {
 		blend: u32
 		if frame_fields && hw.pres.buf != 0 {
@@ -2704,6 +2717,7 @@ hw_snap_save :: proc(id: int) {
 		b = core.vk_buf_create(hw.vram.size + CLUT_SIZE, {.TRANSFER_SRC, .TRANSFER_DST}, {.DEVICE_LOCAL})
 		hw_snaps[id] = b
 	}
+	if census_on {census_wb(.Save, {0, PAGES})}
 	hw_snap_copy(b, true)
 }
 
@@ -2755,6 +2769,7 @@ hw_state_staging :: proc() -> core.Vk_Buf {
 // A state file's save (core/state_file.odin): append local memory's first
 // sample layer and the CLUT, read back at this point of the command stream.
 hw_state_put :: proc(d: ^[dynamic]u8) {
+	if census_on {census_wb(.Save, {0, PAGES})}
 	b := hw_state_staging()
 	hw_flush_upload()
 	// As a snapshot save: clut_cur with the hits in it.
