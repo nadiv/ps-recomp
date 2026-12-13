@@ -78,7 +78,13 @@
 //   neither a button nor a direction is a bad entry.
 // - launcher: the launcher's steps, settings, picture, dropped files and
 //   runs (test_launcher), a value cut to its width on a rune boundary
-//   (test_launcher_fit), and play.log's plain lines (test_log_strip).
+//   (test_launcher_fit), and play.log's plain lines (test_log_strip). The
+//   block grid's moves, disc switch, hit test, PS1 icon frames, badge and
+//   wrapped titles (test_launcher_grid); save icons decoded from a PS1 card
+//   and PS2 icons the test builds, broken ones passed over, and never a
+//   save state's thumbnail (test_save_icon). Cover art (test_covers): names
+//   and URLs, a fake fetcher's kept covers, symlinks, misses and failures,
+//   the setting off, and a save icon before the cover.
 // - vu_captures: a PS2 disc's VU capture files name the native blob's key
 //   (play.native_captures): none, or one with no entry, keeps the key of a
 //   blob without captures; a capture with an entry needs a new blob, which
@@ -112,10 +118,8 @@ import "ps:tests/discimg"
 @(private = "file")
 FRAMES :: 5
 
-@(private = "file")
 failed: int
 
-@(private = "file")
 check :: proc(name: string, ok: bool, what: string, loc := #caller_location) {
 	if !ok {
 		fmt.eprintfln("FAIL play %s: %s (line %d)", name, what, loc.line)
@@ -123,7 +127,6 @@ check :: proc(name: string, ok: bool, what: string, loc := #caller_location) {
 	}
 }
 
-@(private = "file")
 tmp: string
 
 // Set, a disc run (play <image>) is fake_child in that mode instead.
@@ -206,6 +209,8 @@ main :: proc() {
 		fmt.eprintln("FAIL play: build with -define:COMMIT=test")
 		os.exit(1)
 	}
+	// No network: covers come from the test's own files.
+	play.cover_fetch = fake_fetch
 	err: os.Error
 	tmp, err = os.make_directory_temp("", "ps_play_test_*", context.allocator)
 	if err != nil {
@@ -213,6 +218,11 @@ main :: proc() {
 		os.exit(1)
 	}
 	data, _ := filepath.join({tmp, "data"}, context.allocator)
+	play.cover_base = strings.concatenate({"file://", tmp, "/covers_repo"})
+	play.cover_dat_base = strings.concatenate({"file://", tmp, "/covers_dat"})
+	play.cover_list_base = strings.concatenate({"file://", tmp, "/covers_list"})
+	play.icon_db_base = strings.concatenate({"file://", tmp, "/iodb"})
+	play.icon_db_list = strings.concatenate({"file://", tmp, "/iodb_tree.json"})
 	os.set_env(core.env_name("DATA"), data)
 	os.set_env(core.env_name("HEADLESS"), "1")
 	os.set_env(core.env_name("FRAMES"), fmt.tprint(FRAMES))
@@ -240,8 +250,13 @@ main :: proc() {
 	test_press_watch()
 	test_ramdiff()
 	test_log_strip()
+	test_icon_db()
+	test_covers()
 	test_launcher_fit()
+	test_launcher_games()
 	test_launcher()
+	test_save_icon()
+	test_launcher_grid()
 	if os.remove_all(tmp) != nil {
 		check("", false, fmt.tprintf("cannot remove %s", tmp))
 	}
@@ -1123,6 +1138,74 @@ test_midlearn :: proc() {
 		check(c.name, clean, "a temporary file is left")
 	}
 	test_midlearn_age()
+	test_midlearn_late()
+}
+
+// The vblanks MIDLEARN_LATE holds test_midlearn_late's compile back.
+@(private = "file")
+MIDLEARN_LATE :: 30
+
+// The ms test_midlearn_late's background child waits once it dies with the
+// run: past the end of the thread that made its compile ready, which
+// MIDLEARN_LATE keeps 200 ms (MIDLEARN_HOLD).
+@(private = "file")
+MIDLEARN_CHILD_SLEEP :: 600
+
+// A native build's compile is made ready on a thread of its own and taken
+// at a later vblank's poll: one taken in the background MIDLEARN_LATE
+// vblanks after it started (MIDLEARN_LATE) loads the same records as one
+// waited for at the vblank that started it, its blob the one this process
+// compiles from them (MIDLEARN_CHECK), and leaves no temporary file. Its
+// child outlives that thread (MIDLOAD_CHILD_SLEEP) and is not killed when
+// it ends: the play thread started it, and the child's death signal comes
+// only with the thread that started it.
+@(private = "file")
+test_midlearn_late :: proc() {
+	when core.NATIVE_ARCH == core.NATIVE_ARCH_WASM32 {return}
+	Case :: struct {
+		name:  string,
+		label: string,
+		disc:  proc() -> []u8,
+		what:  string,
+		load:  string,
+		quit:  string,
+	}
+	cases := [?]Case {
+		{"midlearn_late", "MIDLEARN LATE", load_exec_disc, "learned", "play: mid-run learned load: 1 records", "play: mid-run learned loads: 1 (1 records), 0 stale, 0 failed"},
+		{"midlearn_late_ee", "MIDLEARN LATE EE", ps2_execps2_disc, "learned EE", "play: mid-run learned load: 1 records", "play: mid-run learned EE loads: 1 (1 records), 0 stale, 0 failed"},
+	}
+	// The vblank of the "done" line in errs, -1 none.
+	done_at :: proc(errs, what: string) -> int {
+		mark := fmt.tprintf("play: mid-run %s compile done at vblank ", what)
+		at := strings.index(errs, mark)
+		if at < 0 {return -1}
+		rest := errs[at + len(mark):]
+		end := strings.index_byte(rest, '\n')
+		return strconv.parse_int(rest[:end] if end >= 0 else rest) or_else -1
+	}
+	for c in cases {
+		os.set_env(core.env_name("MIDLEARN_CHECK"), "1")
+		path := write(c.name, labeled(c.disc(), c.label))
+		once, clean_once := run_midload(c.name, path)
+		// The same code on a disc of its own, with no records the first
+		// run left.
+		late_name := fmt.tprintf("%s_bg", c.name)
+		late_path := write(late_name, labeled(c.disc(), fmt.tprintf("%s BG", c.label)))
+		os.set_env(core.env_name("MIDLEARN_LATE"), fmt.tprint(MIDLEARN_LATE))
+		os.set_env(core.env_name("MIDLOAD_CHILD_SLEEP"), fmt.tprint(MIDLEARN_CHILD_SLEEP))
+		late, clean_late := run_midload(late_name, late_path, false, false, MIDLOAD_ASYNC_RUN, c.load)
+		os.unset_env(core.env_name("MIDLOAD_CHILD_SLEEP"))
+		os.unset_env(core.env_name("MIDLEARN_LATE"))
+		os.unset_env(core.env_name("MIDLEARN_CHECK"))
+		same :: "play: mid-run learned check: worker blob same"
+		for errs, k in ([2]string{once, late}) {
+			how := "waited for" if k == 0 else "in the background"
+			check(c.name, strings.contains(errs, c.load) && strings.contains(errs, c.quit) && strings.contains(errs, same), fmt.tprintf("%s: no %q, %q or %q:\n%s", how, c.load, c.quit, same, errs))
+		}
+		v_once, v_late := done_at(once, c.what), done_at(late, c.what)
+		check(c.name, v_once > 0 && v_late >= v_once + MIDLEARN_LATE, fmt.tprintf("done at vblank %d waited for, %d in the background (%d later at the least)", v_once, v_late, MIDLEARN_LATE))
+		check(c.name, clean_once && clean_late, "a temporary file is left")
+	}
 }
 
 // With records that grow every vblank (MIDLOAD_GROW=1), never quiet for
@@ -2341,9 +2424,9 @@ test_launcher :: proc() {
 	step :: proc(l: ^play.Launcher, a: play.Action) -> play.Command {return play.launcher_step(l, a)}
 	_ = step(&l, .Down)
 	_ = step(&l, .Page_Down)
-	check(name, l.sel == 1, fmt.tprint("down past the end:", l.sel))
+	check(name, l.game == 1 && l.sel == 1, fmt.tprint("down past the end:", l.game, l.sel))
 	_ = step(&l, .Page_Up)
-	check(name, l.sel == 0, fmt.tprint("page up:", l.sel))
+	check(name, l.game == 0 && l.sel == 0, fmt.tprint("page up:", l.game, l.sel))
 	check(name, step(&l, .Ok) == .Launch && step(&l, .Quit) == .Quit, "ok, quit")
 
 	// PS1 settings: GPU vk, sw, unset; the file holds only what is set.
@@ -2389,7 +2472,7 @@ test_launcher :: proc() {
 	// global file; clearing a row a file lacks writes nothing.
 	g_set, _ := core.settings_global_path(context.temp_allocator)
 	_ = step(&l, .Menu)
-	check(name, l.screen == .Settings && l.scope == .Global && l.row == 0 && len(play.launcher_choices(&l)) == 5, "all discs screen")
+	check(name, l.screen == .Settings && l.scope == .Global && l.row == 0 && len(play.launcher_choices(&l)) == len(play.GLOBAL_CHOICES), "all discs screen")
 	_ = step(&l, .Down)
 	_ = step(&l, .Down)
 	_ = step(&l, .Right)
@@ -2431,33 +2514,65 @@ test_launcher :: proc() {
 	_ = step(&l, .Back)
 	check(name, l.screen == .List, "Esc/B back to the list")
 
-	// The picture: the bar on the selected row, the thumbnail, rows by point.
+	// The picture: the selected item glowing, its cover in it and nowhere
+	// else, a game never played its title; blocks by point. A save state's
+	// thumbnail is not a game's picture.
 	red := make([]u32, 320 * 240, context.temp_allocator)
 	slice.fill(red, 0xff0000)
 	core.thumb_path = core.disc_path(b_dir, .Thumb, context.temp_allocator)
 	core.thumb_save(red, 320, 320, 240, .Xrgb)
 	core.thumb_path = ""
-	check(name, play.launcher_reload(&l, b) && l.sel == 1 && l.thumb != nil, "reload keeps b with its thumbnail")
+	check(name, play.launcher_reload(&l, b) && l.sel == 1 && l.icons[1].kind == .Case && !l.icons[1].cover, "a thumbnail is no picture")
+	play.covers_wait()
+	covers, _ := filepath.join({data, "covers"}, context.temp_allocator)
+	cover_ppm, _ := filepath.join({covers, fmt.tprintf("%s%s", play.cover_id(l.games[1], l.discs[:]), play.COVER_EXT)}, context.temp_allocator)
+	red_rgb := make([]u8, play.COVER_BOX * play.COVER_BOX * 3, context.temp_allocator)
+	for i in 0 ..< play.COVER_BOX * play.COVER_BOX {
+		red_rgb[3 * i] = 0xff
+	}
+	_ = os.make_directory_all(covers)
+	if os.write_entire_file(cover_ppm, core.ppm_encode(play.COVER_BOX, play.COVER_BOX, red_rgb)) != nil {
+		check(name, false, "cannot write the cover")
+	}
+	check(name, play.launcher_reload(&l, b) && l.sel == 1 && l.icons[1].kind == .Case && l.icons[1].cover, "reload keeps b with its cover")
 	px := make([]u32, W * H, context.temp_allocator)
 	play.launcher_draw(&l, px)
 	lo = l.layout
-	bar_y := lo.list_y + lo.line
-	check(name, px[bar_y * W + lo.margin] == 0x2c4c70 && px[lo.list_y * W + lo.margin] != 0x2c4c70, "selection bar")
-	check(name, px[lo.list_y * W + lo.panel_x] == 0xff0000 && px[(lo.list_y + core.THUMB_H - 1) * W + lo.panel_x + core.THUMB_W - 1] == 0xff0000, "thumbnail")
-	check(name, play.launcher_row_at(&l, lo.margin, bar_y) == 1 && play.launcher_row_at(&l, lo.margin, lo.list_y + 2 * lo.line) == -1 && play.launcher_row_at(&l, 0, bar_y) == -1, "row at a point")
+	b1 := lo.grid_x + lo.pitch
+	check(name, l.icons[1].cover && !l.icons[0].cover, fmt.tprint("covers:", l.icons[0].cover, l.icons[1].cover))
+	// The selected item glows: above it, lighter than above the one left of
+	// it, though the background darkens to the right; no box round it.
+	above, beside := px[(lo.list_y - 2) * W + b1 + lo.block / 2], px[(lo.list_y - 2) * W + lo.grid_x + lo.block / 2]
+	check(name, above & 0xff > beside & 0xff + 10 && !has_color(px, W, 0, lo.list_y, W, H - lo.list_y, 0x2c4c70), fmt.tprintf("selected item: %6x over %6x", above, beside))
+	check(name, px[(lo.list_y + lo.block / 2) * W + b1 + lo.block / 2] == 0xff0000, "the item's cover")
+	check(name, has_color(px, W, lo.grid_x, lo.list_y, lo.block, lo.block, 0xffffff), "a game never played: its title")
+	// The cover shows only in its item, nowhere larger.
+	reds := 0
+	for c in px {
+		reds += 1 if c == 0xff0000 else 0
+	}
+	check(name, reds > 0 && reds <= lo.block * lo.block, fmt.tprintf("the cover's %d pixels, a %d item", reds, lo.block))
+	check(name, play.launcher_block_at(&l, b1, lo.list_y) == 1 && play.launcher_block_at(&l, lo.grid_x + lo.block, lo.list_y) == -1 && play.launcher_block_at(&l, b1 + lo.pitch, lo.list_y) == -1 && play.launcher_block_at(&l, 0, lo.list_y) == -1 && play.launcher_row_at(&l, lo.margin, lo.list_y) == -1, "block at a point")
 
 	// A title with runes outside ASCII: each such rune one blank cell, the
-	// ASCII after it at its rune's cell, in the list row and the panel's
-	// title line, and the cell past the last rune blank. Both fit the title.
+	// ASCII after it at its rune's cell, in the header's title line at the
+	// top right, and the cell past the last rune blank.
 	TITLE :: "é中Z-x"
-	l.discs[1].info[.Title] = TITLE
+	l.games[l.game].title = TITLE
 	play.launcher_draw(&l, px)
 	runes := utf8.rune_count_in_string(TITLE)
-	check(name, lo.list_w / (core.FONT_GLYPH * lo.scale) - 1 > runes && core.THUMB_W / core.FONT_GLYPH > runes, "the title fits both lines")
-	bad := glyph_cells(px, W, lo.margin + lo.scale, bar_y, lo.scale, TITLE)
-	check(name, bad == "", fmt.tprint("list title:", bad))
-	bad = glyph_cells(px, W, lo.panel_x, lo.list_y + core.THUMB_H * lo.scale + lo.line, lo.scale, TITLE)
-	check(name, bad == "", fmt.tprint("panel title:", bad))
+	cell := core.FONT_GLYPH * lo.scale
+	bad := glyph_cells(px, W, W - lo.margin - runes * cell, lo.margin, lo.scale, TITLE)
+	check(name, bad == "", fmt.tprint("header title:", bad))
+	// A long title: 2 lines cut at a space, a word too long for its line cut
+	// where the line ends, a space just past the line ending a full one.
+	for c in ([?]struct {
+			title, first, rest: string,
+			cols:               int,
+		}{{"Baldur's Gate Dark Alliance 2", "Baldur's Gate", "Dark Alliance 2", 14}, {"ABCDEFGH", "ABCD", "EFGH", 4}, {"abcd efg", "abcd", "efg", 4}, {" Short ", "Short", "", 9}}) {
+		first, rest := play.title_lines(c.title, c.cols)
+		check(name, first == c.first && rest == c.rest, fmt.tprintf("title lines of %q: %q %q", c.title, first, rest))
+	}
 
 	// Export: Y exports on the list and clears on the settings screen; the
 	// disc goes to <root>/<title as a file name>, then to "<name> 2".
@@ -2535,7 +2650,7 @@ test_launcher :: proc() {
 	check(name, l.toast == "Already in the library.", fmt.tprintf("a drop after the end: %q", l.toast))
 
 	// At the smallest window each value a choice can take, from wherever it
-	// comes, fits the settings' value column whole, across the panel's
+	// comes, fits the settings' value column whole, across the window's
 	// width; a value from the environment that is no choice ends in "..."
 	// where it is cut.
 	vc := play.launcher_value_chars(&l)
@@ -2586,21 +2701,20 @@ test_launcher :: proc() {
 	check(name, play.launcher_reload(&l, "") && step(&l, .Menu) == .None, "back to the disc's settings")
 	play.launcher_draw(&l, px)
 	lo = l.layout
-	check(name, px[lo.list_y * W + lo.margin + lo.wide_w - 1] == 0x2c4c70 && px[lo.list_y * W + lo.panel_x] == 0x2c4c70, "the settings rows take the panel's width")
+	check(name, px[lo.list_y * W + lo.margin] == 0x2c4c70 && px[lo.list_y * W + lo.margin + lo.wide_w - 1] == 0x2c4c70 && px[0] == 0x14181e, "the settings rows take the window's width, on the dark background")
 	_ = step(&l, .Back)
 
-	// A window too short for every row: the list and the settings scroll to
-	// keep the selected row in view, and a point maps through the scroll.
+	// A window too short for every row: the grid scrolls by its rows and the
+	// settings by theirs to keep the selected one in view, and a point maps
+	// through the scroll.
 	play.launcher_resize(&l, W, lo.list_y + 4 * lo.line + lo.margin)
 	lo = l.layout
-	check(name, lo.rows == 2 && len(l.discs) >= 6, fmt.tprintf("a short window: %d rows, %d discs", lo.rows, len(l.discs)))
+	check(name, lo.rows == 2 && lo.grid_rows == 1 && len(l.games) == 6, fmt.tprintf("a short window: %d rows, %d grid rows, %d games", lo.rows, lo.grid_rows, len(l.games)))
 	play.launcher_select_row(&l, 0)
 	_ = step(&l, .Down)
-	_ = step(&l, .Down)
-	_ = step(&l, .Down)
-	check(name, l.sel == 3 && l.top == 2 && play.launcher_row_at(&l, lo.margin, lo.list_y) == 2 && play.launcher_row_at(&l, lo.margin, lo.list_y + lo.line) == 3 && play.launcher_row_at(&l, lo.margin, lo.list_y + 2 * lo.line) == -1, fmt.tprintf("list scrolled: sel %d top %d", l.sel, l.top))
+	check(name, l.game == 5 && l.top == 1 && play.launcher_block_at(&l, lo.grid_x, lo.list_y) == 5 && play.launcher_block_at(&l, lo.grid_x + lo.pitch, lo.list_y) == -1, fmt.tprintf("grid scrolled: game %d top %d", l.game, l.top))
 	_ = step(&l, .Page_Up)
-	check(name, l.sel == 1 && l.top == 1, fmt.tprintf("list page up: sel %d top %d", l.sel, l.top))
+	check(name, l.game == 0 && l.top == 0, fmt.tprintf("grid page up: game %d top %d", l.game, l.top))
 	_ = step(&l, .Menu)
 	_ = step(&l, .Menu)
 	_ = step(&l, .Down)
@@ -2610,30 +2724,30 @@ test_launcher :: proc() {
 	for _ in 0 ..< 4 {
 		_ = step(&l, .Up)
 	}
-	check(name, l.row == 4 && l.row_top == 3, fmt.tprintf("settings up past the top: row %d top %d", l.row, l.row_top))
+	check(name, l.row == 5 && l.row_top == 4, fmt.tprintf("settings up past the top: row %d top %d", l.row, l.row_top))
 	_ = step(&l, .Page_Up)
-	check(name, l.row == 2 && l.row_top == 2, fmt.tprintf("settings page up: row %d top %d", l.row, l.row_top))
+	check(name, l.row == 3 && l.row_top == 3, fmt.tprintf("settings page up: row %d top %d", l.row, l.row_top))
 	_ = step(&l, .Back)
 	play.launcher_resize(&l, W, H)
 
 	// A run: to FRAMES, its stderr in play.log; a failed one's last line.
 	self, _ := os.get_executable_path(context.temp_allocator)
-	ok, last := play.run_disc(self, a, id_of(a))
+	ok, last := play.run_disc(self, a, id_of(a), id_of(a))
 	log := saved(core.disc_path(a_dir, .Play_Log, context.temp_allocator))
 	check(name, ok && strings.contains(log, fmt.tprintf("frames: %d reached", FRAMES)), fmt.tprintf("run: %v %q, play.log %q", ok, last, log))
 	not_disc, _ := filepath.join({dir, "c.iso"}, context.temp_allocator)
 	_ = os.write_entire_file(not_disc, transmute([]u8)string("not a disc"))
-	ok, last = play.run_disc(self, not_disc, l.discs[0].id)
+	ok, last = play.run_disc(self, not_disc, l.discs[0].id, l.discs[0].id)
 	check(name, !ok && strings.contains(last, "is not a disc image"), fmt.tprintf("failed run: %v %q", ok, last))
 }
 
-LAUNCHER_TEXT :: 0xd8d8d8 // the launcher's text color
+LAUNCHER_TEXT :: 0xf0d048 // the launcher's selected title color
 GLYPH_CELL :: core.FONT_GLYPH * core.FONT_GLYPH
 
 // Check the launcher text str drawn at (x, y) of a picture stride pixels
 // wide, cell by cell against the font: a rune outside ASCII and the cell
-// past the last rune blank. A pixel is lit when it is the launcher's text
-// color. Returns "" or the first cell that differs.
+// past the last rune blank. A pixel is lit when it is the launcher's
+// selected title color. Returns "" or the first cell that differs.
 glyph_cells :: proc(px: []u32, stride, x, y, scale: int, str: string) -> string {
 	k := 0
 	for r in str {
@@ -2687,6 +2801,101 @@ test_launcher_fit :: proc() {
 			}
 			check(name, ok, fmt.tprintf("%q cut to %d: %q", str, n, cut))
 		}
+	}
+}
+
+// The launcher's list from a fixed library (library_games): the player's
+// Final Fantasy VII, a .cue and a .bin per disc but the last, is one game of
+// three discs, disc 1 chosen, its .cue kept; a set whose discs differ in
+// tags (Star Ocean) is one game too; one title in three regions is three
+// games, each with its region; a name that is all tags shows the serial,
+// and with no serial the id; a release named as another game with a
+// subtitle (the Japanese Breath of Fire IV) shows its region alone; a
+// title the player gave wins over the file
+// name; the rows sort by title with case ignored, PS1 before PS2 on a tie.
+@(private = "file")
+test_launcher_games :: proc() {
+	name :: "launcher_games"
+	Fixed :: struct {
+		path, id, serial, system, title, label: string,
+	}
+	fixed := [?]Fixed {
+		{"/g/PS1/Final Fantasy VII/Final Fantasy VII (Disc 1).bin", "SCUS-94163.a", "SCUS-94163", "ps1", "FINALFANTASY7", "FINALFANTASY7"},
+		{"/g/PS1/Final Fantasy VII/Final Fantasy VII (Disc 1).cue", "SCUS-94163.a", "SCUS-94163", "ps1", "FINALFANTASY7", "FINALFANTASY7"},
+		{"/g/PS1/Final Fantasy VII/Final Fantasy VII (Disc 2).bin", "SCUS-94164.b", "SCUS-94164", "ps1", "FINALFANTASY7", "FINALFANTASY7"},
+		{"/g/PS1/Final Fantasy VII/Final Fantasy VII (Disc 2).cue", "SCUS-94164.b", "SCUS-94164", "ps1", "FINALFANTASY7", "FINALFANTASY7"},
+		{"/g/PS1/Final Fantasy VII/Final Fantasy VII (Disc 3).cue", "SCUS-94165.c", "SCUS-94165", "ps1", "FINALFANTASY7", "FINALFANTASY7"},
+		{"/g/PS1/SO2/Star Ocean - The Second Story (Disc 2).cue", "SCUS-94422.d", "SCUS-94422", "ps1", "STAROCEAN2ND2", "STAROCEAN2ND2"},
+		{"/g/PS1/SO2/Star Ocean - The Second Story (USA) (Disc 1).cue", "SCUS-94421.e", "SCUS-94421", "ps1", "STAROCEAN2ND1", "STAROCEAN2ND1"},
+		{"/g/PS2/God Hand/God Hand (Europe) (En,Fr,De,Es,It).iso", "SLES-54490.f", "SLES-54490", "ps2", "GODHAND", "GODHAND"},
+		{"/g/PS2/God Hand/God Hand (Japan).iso", "SLPM-66550.g", "SLPM-66550", "ps2", "GODHAND", "GODHAND"},
+		{"/g/PS2/God Hand/God Hand.iso", "SLUS-21503.h", "SLUS-21503", "ps2", "GODHAND", "GODHAND"},
+		{"/g/PS2/[SLUS-20312].iso", "SLUS-20312.i", "SLUS-20312", "ps2", "", ""},
+		{"/g/PS2/(Proto).iso", "noserial.j", "", "ps2", "", ""},
+		{"/g/PS2/Jak and Daxter - The Precursor Legacy .iso", "SCUS-97124.k", "SCUS-97124", "ps2", "", ""},
+		{"/g/PS2/ico (USA).cue", "SCUS-97113.l", "SCUS-97113", "ps2", "", ""},
+		{"/g/PS1/Mine.cue", "SLUS-00001.m", "SLUS-00001", "ps1", "Kept Title", "LABEL"},
+		{"/g/PS1/Final Fantasy VII.iso", "SLUS-00002.n", "SLUS-00002", "ps1", "", ""},
+		{"/g/PS1/Breath of Fire IV (USA).cue", "SLUS-01324.o", "SLUS-01324", "ps1", "", ""},
+		{"/g/PS1/Breath of Fire IV - Utsurowazaru Mono (Japan).cue", "SLPS-02728.p", "SLPS-02728", "ps1", "", ""},
+	}
+	discs := make([]play.Library_Disc, len(fixed), context.temp_allocator)
+	for f, i in fixed {
+		discs[i].id = f.id
+		discs[i].info[.Path], discs[i].info[.Serial], discs[i].info[.System] = f.path, f.serial, f.system
+		discs[i].info[.Title], discs[i].info[.Label] = f.title, f.label
+	}
+	games := play.library_games(discs, context.temp_allocator)
+	// Each row: its title, system, and n library indices in disc order. The
+	// two Final Fantasy VII games share a region too, so each gets its
+	// serial.
+	expect := [?]struct {
+		title, system: string,
+		discs:         [3]int,
+		n:             int,
+	} {
+		{"Breath of Fire IV", "ps1", {16, 0, 0}, 1},
+		{"Breath of Fire IV - Utsurowazaru Mono (Japan)", "ps1", {17, 0, 0}, 1},
+		{"Final Fantasy VII (SCUS-94163)", "ps1", {1, 3, 4}, 3},
+		{"Final Fantasy VII (SLUS-00002)", "ps1", {15, 0, 0}, 1},
+		{"God Hand (Europe)", "ps2", {7, 0, 0}, 1},
+		{"God Hand (Japan)", "ps2", {8, 0, 0}, 1},
+		{"God Hand (USA)", "ps2", {9, 0, 0}, 1},
+		{"ico", "ps2", {13, 0, 0}, 1},
+		{"Jak and Daxter - The Precursor Legacy", "ps2", {12, 0, 0}, 1},
+		{"Kept Title", "ps1", {14, 0, 0}, 1},
+		{"noserial.j", "ps2", {11, 0, 0}, 1},
+		{"SLUS-20312", "ps2", {10, 0, 0}, 1},
+		{"Star Ocean - The Second Story", "ps1", {6, 5, 0}, 2},
+	}
+	check(name, len(games) == len(expect), fmt.tprintf("%d games", len(games)))
+	for e, i in expect {
+		if i >= len(games) {
+			break
+		}
+		g := games[i]
+		ok := g.title == e.title && g.system == e.system && g.disc == 0 && len(g.discs) == e.n
+		for k in 0 ..< min(e.n, len(g.discs)) {
+			ok &&= g.discs[k] == e.discs[k]
+		}
+		check(name, ok, fmt.tprintf("row %d: %q %s %v disc %d", i, g.title, g.system, g.discs, g.disc))
+	}
+	// The file name alone: title cut at the first tag, the disc number.
+	names := [?]struct {
+		path, title: string,
+		disc:        int,
+	} {
+		{"/x/Final Fantasy VII (Disc 3).cue", "Final Fantasy VII", 3},
+		{"Legend of Dragoon, The (USA) (Disc 4).cue", "Legend of Dragoon, The", 4},
+		{"Breath of Fire IV (Europe) (Track 1).bin", "Breath of Fire IV", 0},
+		{"Gran Turismo 4 [SCUS-97328].iso", "Gran Turismo 4", 0},
+		{"Game (disc 12 of 12).iso", "Game", 12},
+		{"(Disc 1).iso", "", 1},
+		{"noext", "noext", 0},
+	}
+	for n in names {
+		title, disc := play.disc_name(n.path)
+		check(name, title == n.title && disc == n.disc, fmt.tprintf("%q: %q disc %d", n.path, title, disc))
 	}
 }
 

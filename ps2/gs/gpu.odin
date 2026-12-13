@@ -1040,6 +1040,14 @@ Clut_Key :: struct {
 	csm2:                              bool,
 }
 
+// hw_clut, and whether the copy it names changed (a hit or a dispatch moves
+// clut_off): clut_load moves ctx_gen on it.
+hw_clut_moved :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) -> bool {
+	off, ok, exact := hw.clut_off, hw.clut_ok, hw.clut_exact
+	hw_clut(cpsm, cbp, cbw, cou, cov, csm2, n, base)
+	return hw.clut_off != off || hw.clut_ok != ok || hw.clut_exact != exact
+}
+
 // CLUT load: entries base..base+n from local memory, as `clut_load` reads
 // them, then the whole CLUT into the slot's ring for the primitives after.
 // n = 0 only brings the CLUT into a new slot.
@@ -1066,6 +1074,7 @@ Clut_Key :: struct {
 // most: a hit past that dispatches), so clut_cur ends as if every load ran:
 // each entry from the last load over it. hw_submit dispatches the ones left
 // at a slot's end, a save brings them in first and a restore drops them.
+// clut_load calls it through hw_clut_moved.
 @(private)
 hw_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
 	hw_flush_upload()
@@ -1253,25 +1262,30 @@ probe_hw_tex_span :: proc(psm, bp, bw, x1, y1: u32) -> [2]u32 {
 // Test hook for tests/gs_hw: the current state reads its texture from the
 // copy hw_snap made, and the pages copied so far.
 probe_hw_snapped :: proc() -> (snapped: bool, pages: u64) {
+	gst_join(.Probe)
 	return hw.state_ok && hw.state.flags & (1 << u32(Hw_Flag.SNAP)) != 0, hw.snap_pages
 }
 
 // Test hook for tests/gs_hw: the current state's texture lookup stands, so
 // the next primitive at the same context takes hw_state's fast path.
 probe_hw_dec_fresh :: proc() -> bool {
+	gst_join(.Probe)
 	return hw.dec_seq == hw.seq
 }
 
 // Test hooks for tests/gs_hw: primitives on their frame read in place
 // (own_pixel) and from hw.snap so far; off sends every one to hw.snap.
 probe_hw_own :: proc() -> (own, snap: u64) {
+	gst_join(.Probe)
 	return hw.own_draws, hw.snap_draws
 }
 // Test hook for tests/gs_hw: primitives drawn with ZPRE so far.
 probe_hw_zpre :: proc() -> u64 {
+	gst_join(.Probe)
 	return hw.zpre_draws
 }
 probe_hw_own_off :: proc(off: bool) {
+	gst_join(.Probe)
 	own_off = off
 }
 
@@ -1279,25 +1293,35 @@ probe_hw_own_off :: proc(off: bool) {
 // of hw.snap (snap_direct) so far, and the passes split for a later write
 // to blocks read that way; the mutant of snap_direct to run (direct_mut).
 probe_hw_direct :: proc() -> (draws, splits: u64) {
+	gst_join(.Probe)
 	return hw.direct_draws, hw.direct_splits
 }
 probe_hw_direct_mut :: proc(m: int) -> (was: int) {
+	gst_join(.Probe)
 	was, direct_mut = direct_mut, m
 	return
 }
-probe_hw_direct_forget :: proc() {hw.dsince, hw.snap_only = {}, {}}
+probe_hw_direct_forget :: proc() {
+	gst_join(.Probe)
+	hw.dsince, hw.snap_only = {}, {}
+}
 
 // Test hooks for tests/gs_hw: copies hw_snap hoisted ahead of the open pass
 // and memory barriers recorded so far, and the mutant of the hoist to run
 // (snap_mut).
-probe_hw_snap_hoists :: proc() -> (hoists, barriers: u64) {return hw.snap_hoists, hw.barriers}
+probe_hw_snap_hoists :: proc() -> (hoists, barriers: u64) {
+	gst_join(.Probe)
+	return hw.snap_hoists, hw.barriers
+}
 probe_hw_snap_mut :: proc(m: int) -> (was: int) {
+	gst_join(.Probe)
 	was, snap_mut = snap_mut, m
 	return
 }
 
 // Test hook for tests/gs_hw: sample layer `layer` of local memory.
 probe_hw_layer :: proc(layer: u32, out: []u32) {
+	gst_join(.Probe)
 	hw_download_layer(layer, mem.slice_to_bytes(out))
 }
 
@@ -1412,8 +1436,8 @@ tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: b
 	lo, hi = lo / f32(u32(1) << lv), hi / f32(u32(1) << lv)
 	BIG :: f32(1 << 20)
 	if !(lo.x > -BIG && lo.y > -BIG && hi.x < BIG && hi.y < BIG) {return}
-	xs, nx := box_axis(i32(math.floor(lo.x)) - 1, i32(math.floor(hi.x)) + 1, t.wms, w, minu, maxu)
-	ys, ny := box_axis(i32(math.floor(lo.y)) - 1, i32(math.floor(hi.y)) + 1, t.wmt, h, minv, maxv)
+	xs, nx := box_axis(i32(floor_f32(lo.x)) - 1, i32(floor_f32(hi.x)) + 1, t.wms, w, minu, maxu)
+	ys, ny := box_axis(i32(floor_f32(lo.y)) - 1, i32(floor_f32(hi.y)) + 1, t.wmt, h, minv, maxv)
 	pw, ph := page_dims(t.psm)
 	per_row := bw
 	if t.psm == PSMT8 || t.psm == PSMT4 {per_row >>= 1}
@@ -1646,10 +1670,10 @@ write_key :: #force_inline proc(c: ^Ctx, zw: bool) -> [6]u32 {
 @(private)
 clip_box :: #force_inline proc(c: ^Ctx, lo, hi: [2]f32, far: f32) -> ([4]u32, bool) {
 	x0, y0, x1, y1 := f32(c.sx0), f32(c.sy0), f32(c.sx1), f32(c.sy1)
-	if lo.x - 1 > x0 {x0 = math.floor(lo.x - 1)}
-	if lo.y - 1 > y0 {y0 = math.floor(lo.y - 1)}
-	if hi.x + far < x1 {x1 = math.ceil(hi.x + far)}
-	if hi.y + far < y1 {y1 = math.ceil(hi.y + far)}
+	if lo.x - 1 > x0 {x0 = floor_f32(lo.x - 1)}
+	if lo.y - 1 > y0 {y0 = floor_f32(lo.y - 1)}
+	if hi.x + far < x1 {x1 = ceil_f32(hi.x + far)}
+	if hi.y + far < y1 {y1 = ceil_f32(hi.y + far)}
 	if x0 > x1 || y0 > y1 {return {}, false}
 	return {u32(x0), u32(y0), u32(x1), u32(y1)}, true
 }
@@ -2080,8 +2104,8 @@ own_pixel :: proc(c: ^Ctx, kind: u64) -> bool {
 		if !(abs(du) < 0.5 && abs(dv) < 0.5) {return false}
 		lo, hi = linalg.min(lo, [2]f32{v.x, v.y}), linalg.max(hi, [2]f32{v.x, v.y})
 	}
-	x0, y0 := max(i32(math.floor(lo.x)), c.sx0), max(i32(math.floor(lo.y)), c.sy0)
-	x1, y1 := min(i32(math.ceil(hi.x)) - 1, c.sx1), min(i32(math.ceil(hi.y)) - 1, c.sy1)
+	x0, y0 := max(i32(floor_f32(lo.x)), c.sx0), max(i32(floor_f32(lo.y)), c.sy0)
+	x1, y1 := min(i32(ceil_f32(hi.x)) - 1, c.sx1), min(i32(ceil_f32(hi.y)) - 1, c.sy1)
 	if x0 < 0 || y0 < 0 || x1 >= i32(t.w) || y1 >= i32(t.h) {return false}
 	if t.wms == 2 && !(x0 >= i32(t.minu) && x1 <= i32(t.maxu)) {return false}
 	if t.wmt == 2 && !(y0 >= i32(t.minv) && y1 <= i32(t.maxv)) {return false}
@@ -2340,7 +2364,7 @@ sprite_snap :: proc(vs: []Hw_Vert, point: bool, fst: bool, tw, th: u32) {
 	if dx == 0 || dy == 0 {return}
 	ds, dt := (vs[1].s - vs[0].s) / dx, (vs[2].t - vs[0].t) / dy
 	for &v in vs {
-		x, y := math.ceil(v.x), math.ceil(v.y)
+		x, y := ceil_f32(v.x), ceil_f32(v.y)
 		v.s += (x - v.x) * ds
 		v.t += (y - v.y) * dt
 		v.x, v.y = x, y
@@ -2458,7 +2482,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		n = 6
 	case 0: // point: the pixel it falls in
 		p := hw_vert(&queue[0], c.fst, st | CONST_Z)
-		p.x, p.y = math.floor(p.x), math.floor(p.y)
+		p.x, p.y = floor_f32(p.x), floor_f32(p.y)
 		r, d, rd := p, p, p
 		r.x += 1
 		d.y += 1

@@ -12,10 +12,92 @@ Run `play-bin` with no disc to open it:
   window. Drag a folder to add every image in it.
 - The launcher remembers where each image is. It never copies or moves
   the file.
+- **The list looks like the PS2 memory card browser:** one item per game
+  on a grey gradient, five to a row, sorted by title. The selected item
+  glows. The title is the image's file name without its tags, such as
+  `(USA)` or `(Disc 1)`. A name that is all tags shows the serial.
+- **Each item** is a 3D object that moves while it is selected: the icon
+  of the game's first save on its memory cards, else an [icon from the
+  game's memory](#cover-art), else a PS2 game's [downloaded
+  icon](#cover-art), else an [icon from the game's disc](#cover-art),
+  else the game's case.
+  A PS2 icon is lit by its save's own lights. A PS1 icon is a flat card
+  that animates at the console's pace. A case has the game's cover art on
+  its front, or its title when there is no cover: upright with a blue
+  spine for PS2, square with a grey spine for PS1. An icon turns a full
+  turn every 6 s; a case swings 60 degrees each way, so its blank back
+  never shows.
+  A save state's picture is never a game's picture.
+- **Discs of a set** are one item, with the disc count in its corner:
+  files whose names differ only in their tags, one with `(Disc N)`. Disc 1
+  starts; `[` / `]` picks another.
+  A `.cue` and its `.bin` are one disc.
+- **One title in several regions** gets the region added, such as
+  `God Hand (Japan)`.
 - **A moved or deleted image** shows as missing, in red. You can take it
   off the list; its saves are kept.
-- **The selected disc** shows its picture from the last time you quit it,
-  and its result from [the compatibility check](compat.md).
+- **The selected game's title** is at the top right, with its disc's
+  serial and its result from [the compatibility check](compat.md) under it.
+  The top left shows how many games the library has.
+
+## Cover art
+
+The launcher downloads each game's box front from
+[libretro-thumbnails](https://github.com/libretro-thumbnails), once, in
+the background, six games at a time, the selected game first. It never
+waits for the download.
+
+- **This sends your game titles to GitHub.** Each request asks
+  `raw.githubusercontent.com` for a file named after the disc image's
+  file name, without its `(Disc N)` tag. Turn it off with the
+  **Download covers** setting on the all discs screen, or `PS_COVERS=0`.
+- The repository uses [Redump](http://redump.org) names, such as
+  `Gran Turismo 4 (USA) (v2.00)`. The launcher asks for these names in
+  turn and stops at the first that has a cover:
+  1. the file name;
+  2. the file name with the region of the disc's serial after it, so
+     `Breath of Fire IV.cue` from a USA disc finds `Breath of Fire IV (USA)`;
+  3. the Redump name for the disc's serial, from the system's dat in
+     [libretro-database](https://github.com/libretro/libretro-database);
+  4. the first two with `(Disc 1)` after them;
+  5. the closest name in the repository's list of covers: the same title,
+     the same region when there is one. The log says which name it took.
+- The dat and the cover list are downloaded only when a game needs them,
+  and kept in `covers/`. They are downloaded again, once a start, only
+  when the kept copy lacks a game.
+- Covers are kept in `covers/` in the data folder, as
+  `<disc id>.512.ppm`, at most 512 pixels on a side. Covers kept by
+  older versions as `<disc id>.ppm` are smaller; each is downloaded
+  again, and the old file can be deleted.
+  A game the repository has no cover for under any of these names leaves
+  `<disc id>.miss`, and is not asked for again. Delete that file to ask
+  again. A failed download is tried again at the next start.
+- **PS2 save icons** come from [ps2iodb](https://github.com/issung/ps2iodb),
+  for a game with no save of its own yet. **This sends your game titles
+  to a second host**: the launcher downloads ps2iodb's folder list from
+  `api.github.com` once, then asks `raw.githubusercontent.com` for the
+  folder named after the title, such as `jak2` for `Jak II`. The same
+  **Download covers** setting turns it off.
+- **Icons from the disc:** a game with no other icon is read for one
+  once, even with **Download covers** off: nothing is sent. On a PS2 disc,
+  a loose `.ICO` or `.ICN` file, such as Jak and Daxter's
+  `DRIVERS/SAVEGAME.ICO`; it is lit with the default lights. On a PS1
+  disc, a save's title block and icon frames inside a file, as the game
+  writes them to the card, smallest file first. A PS1 disc is read
+  whole at worst, which takes seconds.
+- **Icons from the game's memory:** while a game plays with no save of
+  its own on the disc's cards, and no icon found this way before, its
+  console RAM is read a little each frame for a save icon the game has
+  loaded: a PS2 `.ico`, or a PS1 save's title block and icon frames.
+  The first one found is the game's own icon: it is kept in place of a
+  downloaded or disc icon, and the launcher shows it from then on. The
+  web build reads RAM too, and keeps the icon in its stored data.
+- An icon is kept in `icons/<disc id>/` in the data folder, as a memory
+  card keeps a save's icon. A game ps2iodb has no icon for leaves
+  `covers/<disc id>.icon.miss`, and a disc with none leaves
+  `covers/<disc id>.disc.miss`. Delete that file to ask again.
+- The download runs `curl`. Without it there are no covers or icons
+  from the network. The web build has none.
 
 ## Playing
 
@@ -57,10 +139,12 @@ same into a folder you name. The folder must be missing or empty.
 
 | Action | Keyboard | Controller | Mouse |
 |---|---|---|---|
-| Move up or down | Up / Down | D-pad or left stick | Wheel |
-| Move a page | Page Up / Page Down | L1 / R1 (LB / RB) | |
-| Play the disc (list) | Return | A | Double-click |
+| Move between games (list) | Arrows | D-pad or left stick | Wheel (a row at a time) |
+| Move up or down (settings) | Up / Down | D-pad or left stick | Wheel |
+| Move a page | Page Up / Page Down | L2 / R2 (LT / RT) | |
+| Play the disc (list) | Return | A | Double-click the block |
 | Play the disc (either screen) | | Start | |
+| Pick another disc of a set (list) | [ / ] | L1 / R1 (LB / RB) | |
 | Open the settings (list) | Tab | X | |
 | Switch this disc / all discs (settings) | Tab | X | |
 | Change a setting | Left / Right, or Return for the next choice | D-pad or left stick left / right, or A | Double-click the row |

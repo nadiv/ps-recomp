@@ -377,6 +377,11 @@ export class Sdl {
 				this.logical = w > 0 && h > 0 ? { w, h } : null;
 				return 0;
 			},
+			RenderGetLogicalSize: (_r, w, h) => {
+				const dv = this.dv();
+				if (w) dv.setInt32(w, this.logical ? this.logical.w : 0, true);
+				if (h) dv.setInt32(h, this.logical ? this.logical.h : 0, true);
+			},
 			RenderSetIntegerScale: (_r, on) => {
 				this.integer = on ? 1 : 0;
 				return 0;
@@ -445,8 +450,18 @@ export class Sdl {
 					...this.rect(src, [0, 0, tex.w, tex.h]), ...this.rect(dst, [0, 0, out.w, out.h])]);
 				return 0;
 			},
+			// The PS1 touch UI's side strips (psx/host/side_fill.odin), which
+			// only a phone or TOUCH_UI turns on: here they draw as plain
+			// copies, without the colour mod's dimming or the mirror.
+			SetTextureColorMod: (t, r, g, b) => this.texSet(t, "color", [r & 255, g & 255, b & 255]),
+			RenderCopyEx: (r, t, src, dst) => imports.RenderCopy(r, t, src, dst),
 
 			// Events and keyboard.
+			// The touch pad's filter (psx/host/touch.odin) is kept but never
+			// called: touches reach the page as mouse events.
+			SetEventFilter: (filter, data) => {
+				this.filter = { filter, data };
+			},
 			PollEvent: (ev) => {
 				if (this.queue.length === 0) this.pump();
 				if (this.queue.length === 0) return 0;
@@ -454,6 +469,16 @@ export class Sdl {
 				const dv = this.dv();
 				new Uint8Array(dv.buffer, ev, EVENT_SIZE).fill(0);
 				this.queue.shift()(dv, ev);
+				return 1;
+			},
+			// The KEYS presses (ps2/host/state_keys.odin): a copy of the
+			// event, stamped when PollEvent hands it back.
+			PushEvent: (ev) => {
+				const bytes = new Uint8Array(this.dv().buffer, ev, EVENT_SIZE).slice();
+				this.queue.push((dv, p) => {
+					new Uint8Array(dv.buffer, p, EVENT_SIZE).set(bytes);
+					dv.setUint32(p + 4, this.ticks(), true);
+				});
 				return 1;
 			},
 			GetKeyboardState: (numkeys) => {
