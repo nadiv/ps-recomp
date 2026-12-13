@@ -6,7 +6,8 @@
 //   convert; the blob and its key land in the disc's directory, the
 //   temporary file a crash left there is overwritten and gone, the memory
 //   cards directory is made, and the game runs to FRAMES with status 0. A
-//   second run uses the stored blob with no conversion;
+//   second run uses the stored blob with no conversion; a third, with
+//   CARD_TAG=t, makes and plays on cards-t;
 // - bad_blob: a stored blob with a whole header but cut short will not
 //   load; play says so, removes its key and exits with status 1;
 // - interpreted: a converter that cannot write its output (a directory in
@@ -624,6 +625,12 @@ test_native :: proc(name: string, img: []u8) -> (path, dir: string) {
 	check(name, os.is_dir(core.disc_path(dir, .Cards, context.temp_allocator)), "no cards directory")
 	errs = run(name, path) or_else ""
 	check(name, !strings.contains(errs, "converting") && !strings.contains(errs, "no native code"), "stored blob not used")
+	// CARD_TAG=t: the run's cards are cards-t.
+	tagged := strings.concatenate({core.disc_path(dir, .Cards, context.temp_allocator), "-t"}, context.temp_allocator)
+	os.set_env(core.env_name("CARD_TAG"), "t")
+	errs = run(name, path) or_else ""
+	os.unset_env(core.env_name("CARD_TAG"))
+	check(name, os.is_dir(tagged), fmt.tprintf("no %s: %s", tagged, errs))
 	return
 }
 

@@ -558,6 +558,12 @@ play :: proc(image: string) -> int {
 	// A compat child plays on the cards its parent emptied, unless
 	// COMPAT_CARDS=keep (compat_disc).
 	cards := core.disc_path(dir, .Compat_Cards if compat_child() && core.env("COMPAT_CARDS") != "keep" else .Cards)
+	// CARD_TAG=t: the run plays on cards-t (compat-cards-t) instead, so a
+	// warm test run (its converted and learned code kept) starts on cards
+	// no earlier run saved to, as its cold run did.
+	if tag := core.env("CARD_TAG"); tag != "" {
+		cards = strings.concatenate({cards, "-", tag})
+	}
 	if err := os.make_directory_all(cards); err != nil && !(err == .Exist && os.is_dir(cards)) {
 		fmt.eprintln("play: cannot make", cards, err)
 		return 1

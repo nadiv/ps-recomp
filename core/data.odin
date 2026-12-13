@@ -12,6 +12,7 @@
 //     learned-ee.<arch>.bin   the same for a PS2 game's EE (learn/ps2.bin)
 //     learned-ee.<arch>.key
 //     cards/  saves/  settings.tsv  compat.log  learn/
+//     cards-<tag>/         the cards of a run with CARD_TAG=<tag> (play)
 //     thumb.ppm            the picture a run last showed (thumb.odin)
 //     play.log             what the last run the launcher started printed
 //     press.txt            a PRESS script for compatibility runs
