@@ -64,6 +64,7 @@ Midload_Poll :: enum {
 	More, // Done, and it left part of what it loads from for another job, which starts at the next vblank
 	Failed, // ended without code to load (said)
 	Lost, // cannot be waited for (said)
+	Idle, // ended with nothing to do, or a failure it said, as a start's .Not: a later vblank may start
 }
 
 // A job: what it is called in the messages ("VU" and its "conversion"), and
@@ -236,6 +237,9 @@ midload_poll :: proc(ml: ^Midload, timeout: time.Duration) {
 		ml.running = false
 		ml.fails += 1
 		return
+	case .Idle:
+		ml.running = false
+		return
 	case .Lost:
 	}
 	midload_end(ml, false)
@@ -305,7 +309,9 @@ midload_ended :: proc(state: os.Process_State) -> string {
 
 // The start of a job's child (mode, such as "--convert-vu"), given its
 // run's pid: on Linux it dies with the run, and false when the run has
-// already ended. With COMMIT=test, MIDLOAD_FAIL=1 makes it fail (tests/play).
+// already ended. With COMMIT=test, MIDLOAD_FAIL=1 makes it fail, and
+// MIDLOAD_CHILD_SLEEP=ms makes it wait that long once it dies with the run
+// (tests/play).
 midload_child :: proc(mode, parent: string) -> bool {
 	when core.COMMIT == "test" {
 		if core.env("MIDLOAD_FAIL") == "1" {
@@ -321,6 +327,9 @@ midload_child :: proc(mode, parent: string) -> bool {
 	if !midload_die_with(pid) {
 		fmt.eprintfln("play: %s: its run has ended", mode)
 		return false
+	}
+	when core.COMMIT == "test" {
+		if ms, set := strconv.parse_int(core.env("MIDLOAD_CHILD_SLEEP")); set {time.sleep(time.Duration(ms) * time.Millisecond)}
 	}
 	return true
 }

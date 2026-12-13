@@ -4,6 +4,7 @@ From the repository root:
 
 ```sh
 odin run tests/core -collection:ps=.
+odin run tests/coldsort -collection:ps=.
 odin run tests/native -collection:ps=.
 odin run tests/blob_arch -collection:ps=.
 odin run tests/ee_native -collection:ps=.
@@ -28,6 +29,7 @@ odin run tests/gs_decode -collection:ps=.
 odin run tests/gs_scanout -collection:ps=.
 odin run tests/gs_upload -collection:ps=.
 odin run tests/gs_hw -collection:ps=.
+odin run tests/gs_texpack -collection:ps=.
 odin run tests/vu_macro -collection:ps=.
 odin run tests/vu_micro -collection:ps=.
 odin run tests/vu_native -collection:ps=. -o:speed
@@ -47,6 +49,7 @@ odin run tests/psx_unaligned -collection:ps=.
 odin run tests/psx_gte -collection:ps=.
 odin run tests/psx_cover -collection:ps=.
 odin run tests/psx_timer -collection:ps=.
+odin run tests/psx_cdrom -collection:ps=.
 odin run tests/psx_pass_irq -collection:ps=.
 odin run tests/psx_access_cycles -collection:ps=.
 odin run tests/psx_access_cycles -collection:ps=. -define:PS_FLAT=true
@@ -178,6 +181,7 @@ from the jobs beside it.
 | `names` | `recomp --names`' pieces: the difflib port's ratio, matching blocks and opcodes equal Python difflib's, a body's relocated fields masked and its calls kept, canonical names, SDK versions from PsIIlib strings |
 | `gs_hw` | The Vulkan GS against the software GS, bit for bit, at scales 1 to 3, run twice each: sprites that sample the buffers they draw: the frame as CT32 (decoded, and too big to decode at scale 3), as PSMT8 through a CLUT, in region repeat, on the top pages wrapping to page 0, sampled past its buffer's width, and the depth buffer as a texture; and a decoded texture sampled again after PSMT8 rows uploaded over it at an odd width, and after one page of it uploaded again; and two sprites on one state, the second sampling what the first drew. Without a Vulkan device it prints `gs_hw: skip, no Vulkan device` and exits 0, which is a skip, not a pass |
 | `gs_band` | Banded software drawing on 1, 2, 4 and 8 workers against drawing in order, bit for bit, on random streams that reach each hazard that makes a join |
+| `gs_texpack` | The texture pack's checks: every PS2 alpha from 0 to 0x80 survives a dump and a pack load; only file names in the pack's form (a texture format, a power-of-2 size up to 1024, a patch inside its texture) are read, any other is refused |
 | `vu` | VU0 microprograms from the EE, macro flags |
 | `vu_macro` | The EE recompiler's VU0 macro code against the interpreter |
 | `ee_emit` | The EE recompiler's inline MMI, multiply-add and FPU code against the interpreter |
@@ -211,6 +215,7 @@ from the jobs beside it.
 | `psx_unaligned` | Fused PS1 unaligned words |
 | `psx_gte` | GTE register moves as native code |
 | `psx_timer` | Root counter timing |
+| `psx_cdrom` | CD-ROM second response timing: each command's comes its full measured delay after the first is acknowledged (GetID, Stop, Pause from psx-spx; Init, ReadTOC, Standby, seeks from PCSX-Redux, seeks growing with distance); Pause's comes at once when the drive is paused, late while it reads, and later at single speed than at double |
 | `psx_pass_irq` | An interrupt pending as a frozen-time pass begins waits until the pass is over |
 | `psx_access_cycles` | The cycles a PS1 load or store off RAM, an mtc0 to SR and a syscall see, interpreted and learned alike, in the coroutine model, under FLAT and built for `wasi_wasm32` (`run.mjs`, Node 24 or newer, the learned function as wasm32 code): every instruction before it and its own, right after a label the block before falls into, in a delay slot, and as a load and the instruction after it |
 | `ee_count` | A write to EE COP0 Count is what `mfc0` and GetCop0 read from then on, plus the cycles since, across a thread switch, the wrap, an interrupt handler, one nested in it and a thread's exit, in the coroutine model and under FLAT |
@@ -240,7 +245,7 @@ from the jobs beside it.
 | `mod_api` | The PS1 mod API (`recomp --mod-api`) against committed `mod_api.h` and `mod.ld`, in any row order: names, aliases and left-out rows, error rows and a short overlay, the region constants and `mod_call_original`'s address; with clang, ld.lld, llvm-nm and sh, `mods/build.sh` builds a mod whose hooks read back with the right keys and a replacement that calls `mod_call_original` at its address, with no `jal` or `j` out of the image except in controls built without `long_call`, and refuses overlapping images by name; a mod's `MOD_SETTING`s read back in order from `.mod_settings`, each loaded at its default, and `core.mod_values_write` puts values in their records in the region; `game/game.odin` against its committed copy and, with odin and llc too, an Odin mod (`odin/hook.odin`) whose before, after and replace hooks read back with the right keys, call the game through `jalr` and `mod_call_original`, with its settings read back, and a global set by Odin's startup code (`odin/late.odin`) failing the build by name; builds fail for a mod defining a game function's name or `mod_call_original`, an unplaced section, an image past the region, a setting whose default is outside its range, and a bad `--origin`. The EE's on a hand-made ELF against committed `ee/mod_api.h` and `ee/mod.ld`: the functions recomp finds, plain calls, keyed by the id the kernel gives the same ELF, unchanged by a `words` patch, a native blob built with `mod_hooks` naming its hooked set by import slot, and the region constants; with llvm-objdump too, `build.sh` builds an EE mod whose hooks read back with those keys and whose calls into the game and `mod_call_original` are plain `jal`, and fails a mod with a 64-bit multiply, a double or `(int)f`; with llvm-mc, `build.sh`'s float operations are exactly the decoder's |
 | `compat` | Each host's compat line, and stubbed calls, under COMPAT; the mod set in the build column |
 | `gamedata` | The game data file a run writes follows its schema |
-| `play` | `play` on small synthetic PS1 discs, converted and interpreted, and its compat mode on PS1 and PS2 discs, a second executable loaded and a PS2 program switch included; the launcher, its picture checked by point and a non-ASCII title cell by cell against the font |
+| `play` | `play` on small synthetic PS1 discs, converted and interpreted, and its compat mode on PS1 and PS2 discs, a second executable loaded and a PS2 program switch included; the launcher, its picture checked by point and a non-ASCII title cell by cell against the font; its list grouped, named and sorted from a fixed set of file names |
 | `discimg` | The small disc images `disc` and `play` use |
 
 ## Compatibility runs
@@ -707,9 +712,12 @@ odin check psx -no-entry-point -collection:ps=. -vet -strict-style
 odin check recomp -collection:ps=. -vet -strict-style
 odin check recomp -collection:ps=. -target:wasi_wasm32 -vet -strict-style
 odin check tests/core -collection:ps=. -vet -strict-style
+odin check play -collection:ps=. -vet -strict-style
+odin check play -collection:ps=. -target:wasi_wasm32 -vet -strict-style
+odin check play -collection:ps=. -target:darwin_arm64 -vet -strict-style
 ```
 
-The runtime packages (`core`, `core/disc`, `core/learnfile`, `psx`, `ps2`,
+The runtime packages (`core`, `core/coldsort`, `core/disc`, `core/learnfile`, `psx`, `ps2`,
 `ps2/host`) and `tests/discimg` take `-no-entry-point`; `recomp`, `play`
 and the tests do not. Add `-target:` to check another platform, as the workflow does
 for `linux_arm64`, `darwin_amd64` and `darwin_arm64`. recomp is also

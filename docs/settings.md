@@ -29,6 +29,7 @@ variable always wins over both.
 | `PS_NATIVE` **L** | Both | `0` runs the game through the interpreter instead of as native code. Slower; for checking a bug. |
 | `PS_IRX` **L** | PS2 | A game's own sound and I/O modules run on an emulated copy of the console's I/O processor. `0` turns that off: each module is answered as loaded, without running. |
 | `PS_LEARN` | Both | See [Learned code](#learned-code). |
+| `PS_COVERS` **L** | Both | Launcher only. `0` stops downloading [cover art](launcher.md#cover-art), which sends game titles to GitHub. Covers already downloaded still show. |
 | `PS_VU_CAPTURE` | PS2 | See [Learned code](#learned-code). |
 
 ## Learned code
@@ -91,10 +92,14 @@ Set `PS_DATA` to use a different folder.
 | `discs/<disc id>/` | One folder per disc: saves, memory cards, converted and learned code. |
 | `discs/<disc id>/settings.tsv` | The disc's own launcher settings. |
 | `discs/<disc id>/thumb.ppm` | The disc's picture from the last time you quit. |
+| `covers/<disc id>.512.ppm` | A game's [cover art](launcher.md#cover-art); `.miss` when there is none. |
+| `icons/<disc id>/` | A game's [downloaded icon, or icon from its disc or from its memory](launcher.md#cover-art); `covers/<disc id>.icon.miss` or `.disc.miss` when there is none. |
 | `discs/<disc id>/play.log` | What the disc's last launcher run printed. |
 
 ## Other settings
 
 More settings exist, mostly for debugging. Each is described in the code
 where it is read; see [how it works](how-it-works.md#settings-in-the-code).
-`PS_TTY` is not a setting: the launcher sets it for the games it starts.
+`PS_TTY` and `PS_SET` (the id of the set's first disc, which a game's icons
+are kept under) are not settings: the launcher sets them for the games it
+starts.

@@ -44,14 +44,21 @@ midlearn_host_init :: proc() -> bool {
 	return true
 }
 
+// Make the compile ready on this thread, from the records file as it is
+// now, and start it (midlearn_prep).
+@(private)
+midlearn_host_begin :: proc() -> Midload_Start {
+	return midlearn_prep(-1)
+}
+
 // Start the host compiling mlrn's stream; .Off for a host with no worker.
 @(private)
-midlearn_host_start :: proc() -> Midload_Start {
+midlearn_host_ready :: proc() -> Midload_Start {
 	bytes := learned_interp_bytes(mlrn.interp)
 	mlw.gen = learn_host_start(raw_data(mlrn.stream), i32(len(mlrn.stream)), raw_data(bytes), i32(len(bytes)), 0 if mlrn.cpu == .Psx else 1)
 	if mlw.gen <= 0 {
 		fmt.eprintln("play: mid-run learned loading off: this host has no worker to compile in")
-		midlearn_cleanup()
+		midlearn_clear()
 		return .Off
 	}
 	return .Started
@@ -99,7 +106,11 @@ midlearn_host_stop :: proc(quit: bool) -> bool {
 	return false
 }
 
+// Nothing runs on a thread of this build's own (midlearn_host_begin).
 @(private)
-midlearn_host_cleanup :: proc() {
+midlearn_host_join :: proc() {}
+
+@(private)
+midlearn_host_clear :: proc() {
 	mlw.gen = 0
 }
