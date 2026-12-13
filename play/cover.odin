@@ -414,7 +414,7 @@ covers_start :: proc(data: string, games: []Game, discs: []Library_Disc, global:
 		d := discs[g.discs[0]]
 		append(&ids, strings.clone(id))
 		append(&systems, strings.clone(d.info[.System]))
-		append(&names, cover_name(d.info[.Path]))
+		append(&names, cover_name(image_name(d.info[.Path])))
 		append(&serials, strings.clone(d.info[.Serial]))
 		append(&paths, strings.clone(d.info[.Path]))
 		append(&wants, want)

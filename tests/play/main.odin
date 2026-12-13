@@ -68,6 +68,8 @@
 //   ORPHAN_WITHIN (test_orphan).
 // - library: play.library_add, library_load and library_remove
 //   (test_library).
+// - documents: discs by URI through a documents.tsv written as Android's
+//   activity writes it (test_documents).
 // - export: play --export of a PS1 disc with saved settings, a PRESS script,
 //   a thumb.ppm and a compat.tsv row, and of a PS2 disc with none, under a
 //   DATA of their own (test_export).
@@ -241,6 +243,7 @@ main :: proc() {
 	if core.THREADS {test_orphan()}
 	test_line_row()
 	test_library()
+	test_documents()
 	test_export()
 	test_vu_captures()
 	test_midload()
@@ -1645,6 +1648,45 @@ test_library :: proc() {
 	check(name, play.library_remove(a), "remove failed")
 	discs, _ = play.library_load(context.temp_allocator)
 	check(name, len(discs) == 1 && discs[0].id == b_id, fmt.tprint("after remove:", discs))
+}
+
+// Documents (play/document.odin) by a documents.tsv written here as
+// Android's activity writes it: a URI is read by its row's path and titled
+// by its display name, a URI without a row is not added, and a second URI
+// of the same disc (the picker names one file more than one way) takes the
+// first one's place in library.tsv.
+@(private = "file")
+test_documents :: proc() {
+	name := "documents"
+	data, _ := filepath.join({tmp, "documents_data"}, context.temp_allocator)
+	old_data := core.env("DATA")
+	os.set_env(core.env_name("DATA"), data)
+	defer os.set_env(core.env_name("DATA"), old_data)
+	if os.make_directory_all(data) != nil {
+		check(name, false, "cannot make DATA")
+		return
+	}
+	path := write(name, labeled(cnf_disc(), "DOC DISC"))
+	first, second, none := "content://test/document/1", "content://test/document/2", "content://test/document/none"
+	tsv := fmt.tprintf("%s\t%s\tMy Game (USA).iso\n%s\t%s\tMy Game (USA).iso\tmore\n", first, path, second, path)
+	index, _ := filepath.join({data, "documents.tsv"}, context.temp_allocator)
+	if os.write_entire_file(index, transmute([]u8)tsv) != nil {
+		check(name, false, "cannot write documents.tsv")
+		return
+	}
+	check(name, play.image_path(first) == path && play.image_path(none) == "" && play.image_path(path) == path, "image_path")
+	check(name, play.image_name(second) == "My Game (USA).iso" && play.image_name(none) == "" && play.image_name(path) == path, "image_name")
+
+	added, _, ok := play.library_add(first)
+	check(name, ok && added == 1, fmt.tprintf("first: added %d, %v", added, ok))
+	added, _, ok = play.library_add(none)
+	check(name, !ok && added == 0, fmt.tprintf("no row: added %d, %v", added, ok))
+	added, _, ok = play.library_add(second)
+	check(name, ok && added == 1, fmt.tprintf("second: added %d, %v", added, ok))
+	discs, loaded := play.library_load(context.temp_allocator)
+	check(name, loaded && len(discs) == 1 && discs[0].info[.Path] == second && !discs[0].missing, fmt.tprint("discs:", discs))
+	games := play.library_games(discs[:], context.temp_allocator)
+	check(name, len(games) == 1 && games[0].title == "My Game", fmt.tprint("games:", games))
 }
 
 // The result of a run that reached FRAMES with progress and a fallen-back

@@ -48,6 +48,7 @@ Action :: enum {
 	Page_Down,
 	Ok, // list: run the disc; settings: the next choice
 	Launch, // run the disc from either screen
+	Add, // Android: add a disc through the system picker
 	Back,
 	Menu, // list: the disc's settings; settings: the other scope
 	Remove, // list: take a missing disc out of the library; settings: clear
@@ -61,6 +62,7 @@ Action :: enum {
 Command :: enum {
 	None,
 	Launch, // run the selected disc
+	Add, // Android: open the system picker (launcher_window.odin)
 	Export, // export the selected disc (launcher_export)
 	Quit,
 }
@@ -310,6 +312,9 @@ launcher_step :: proc(l: ^Launcher, a: Action) -> Command {
 	l.toast = ""
 	if a == .Quit {
 		return .Quit
+	}
+	if a == .Add {
+		return .Add
 	}
 	if len(l.discs) == 0 {
 		return .None
@@ -863,6 +868,11 @@ LIBRARY_W :: 18
 @(private = "file")
 GLOW :: 150
 
+// What an empty library says. On Android a tap there, or on the library's
+// title above the list, opens the system picker (launcher_window.odin).
+@(private = "file")
+EMPTY_TEXT :: "The library is empty: tap to add a disc." when ODIN_PLATFORM_SUBTARGET == .Android else "The library is empty: drop a disc image here."
+
 // Draw the launcher into px, an XRGB picture l.layout.w by l.layout.h.
 launcher_draw :: proc(l: ^Launcher, px: []u32) {
 	lo := l.layout
@@ -872,7 +882,7 @@ launcher_draw :: proc(l: ^Launcher, px: []u32) {
 	m, s, line := lo.margin, lo.scale, lo.line
 	if len(l.discs) == 0 {
 		gradient(px, lo.w, lo.h)
-		label(px, lo, m, lo.list_y, "The library is empty: drop a disc image here.", .White, lo.wide_w / (core.FONT_GLYPH * s), s)
+		label(px, lo, m, lo.list_y, EMPTY_TEXT, .White, lo.wide_w / (core.FONT_GLYPH * s), s)
 	} else {
 		d := l.discs[l.sel]
 		switch l.screen {

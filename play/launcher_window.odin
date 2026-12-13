@@ -122,6 +122,14 @@ launcher :: proc(exe: string) -> int {
 			if !ok {
 				launcher_toast(&l, fmt.tprintf("The run failed: %s", last if last != "" else "(it printed nothing)"))
 			}
+		case .Add:
+			// The activity opens the picker and drops each disc picked
+			// (android/src/org/psrecomp/play/PlayActivity.java).
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				if sdl.AndroidSendMessage(ANDROID_PICK, 0) != 0 {
+					fmt.eprintln("android: cannot ask for the picker:", sdl.GetError())
+				}
+			}
 		case .Export:
 			if home, err := os.user_home_dir(context.temp_allocator); err != nil {
 				fmt.eprintln("play: no home directory to export to:", err)
@@ -214,6 +222,10 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 			return .Remove
 		case .X:
 			return .Export
+		case .INSERT:
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				return .Add
+			}
 		}
 	case .CONTROLLERBUTTONDOWN:
 		#partial switch sdl.GameControllerButton(e.cbutton.button) {
@@ -289,6 +301,13 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 		mx, my := mouse_x(w, e.button.x), mouse_y(w, e.button.y)
 		r := launcher_row_at(l, mx, my) if l.screen == .Settings else launcher_block_at(l, mx, my)
 		if r < 0 {
+			// Android: a tap on an empty library, or on the library's
+			// title above the list, adds a disc (launcher.odin EMPTY_TEXT).
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				if l.screen == .List && (len(l.discs) == 0 || my < l.layout.list_y) {
+					return .Add
+				}
+			}
 			return .None
 		}
 		if l.screen == .Settings {

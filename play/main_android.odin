@@ -17,6 +17,10 @@ import sdl "vendor:sdl2"
 // (launcher_window.odin); "" when it quit instead.
 android_disc: string
 
+// The message (SDL_AndroidSendMessage) that has the activity open the
+// system picker: SDLActivity's first user command, PlayActivity.PICK.
+ANDROID_PICK :: 0x8000
+
 @(export)
 SDL_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 	context = runtime.default_context()

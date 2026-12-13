@@ -109,7 +109,8 @@ run :: proc(args: []string) -> int {
 		if compat_child() {
 			parent_watch()
 		}
-		return play(args[1])
+		// A document (document.odin) plays by the path it is read by.
+		return play(image_path(args[1]))
 	}
 	fmt.eprintln("usage: play")
 	fmt.eprintln("       play <disc image>")
