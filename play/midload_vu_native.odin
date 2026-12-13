@@ -47,7 +47,7 @@ midvu_host_start :: proc() -> Midload_Start {
 	caps := midload_vu_captures()
 	ppid := fmt.tprint(os.get_pid())
 	err: os.Error
-	mvn.child, err = os.process_start({command = {mvn.self, "--convert-vu", mv.image, mvn.tmp, caps[0], caps[1], ppid}, stdout = os.stderr, stderr = os.stderr})
+	mvn.child, err = child_start({mvn.self, "--convert-vu", mv.image, mvn.tmp, caps[0], caps[1], ppid}, os.stderr)
 	if err != nil {
 		fmt.eprintln("play: mid-run VU conversion: cannot start the child:", err)
 		midvu_host_cleanup()
@@ -59,7 +59,7 @@ midvu_host_start :: proc() -> Midload_Start {
 // Wait up to timeout for the child, taking its blob when it has ended.
 @(private)
 midvu_host_poll :: proc(timeout: time.Duration) -> Midload_Poll {
-	state, err := os.process_wait(mvn.child, timeout)
+	state, err := child_wait(mvn.child, timeout)
 	switch {
 	case err == nil:
 		return midvu_native_take(state)

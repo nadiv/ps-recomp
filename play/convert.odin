@@ -531,7 +531,7 @@ child_blob :: proc(args: []string, tmp, what, step: string, deadline: time.Durat
 	p: os.Process
 	{
 		defer os.close(w)
-		p, err = os.process_start({command = command, stdout = w, stderr = w})
+		p, err = child_start(command, w)
 	}
 	if err != nil {
 		fmt.eprintfln("play: cannot start the %s: %v", step, err)
@@ -590,7 +590,7 @@ Child_Wait :: struct {
 // Wait for w.p to end, killing it once w.deadline has passed (expired).
 @(private = "file")
 child_watch :: proc(w: ^Child_Wait) {
-	w.state, w.err = os.process_wait(w.p, w.deadline)
+	w.state, w.err = child_wait(w.p, w.deadline)
 	if w.err == os.General_Error.Timeout {
 		w.expired = true
 		_ = os.process_kill(w.p)

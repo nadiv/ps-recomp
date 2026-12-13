@@ -157,7 +157,7 @@ midlearn_host_spawn :: proc() -> Midload_Start {
 	command := []string{mln.self, "--learned-midload", learned_files(mlrn.cpu).name, mln.records, mln.out, ppid}
 	err: os.Error
 	when ODIN_OS == .Linux {
-		mln.child, err = midload_spawn(command)
+		mln.child, err = child_spawn(command, os.stderr)
 	} else {
 		mln.child, err = os.process_start({command = command, stdout = os.stderr, stderr = os.stderr})
 	}
@@ -192,7 +192,7 @@ midlearn_host_poll :: proc(timeout: time.Duration) -> Midload_Poll {
 		if midlearn_host_spawn() != .Started {return .Idle}
 	}
 	if !mln.spawned {return .Idle}
-	state, err := os.process_wait(mln.child, timeout)
+	state, err := child_wait(mln.child, timeout)
 	switch {
 	case err == os.General_Error.Timeout:
 		return .Running

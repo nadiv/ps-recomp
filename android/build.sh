@@ -3,9 +3,13 @@
 # Gradle: SDL's Java activity and ours (android/src) compiled against the
 # platform's android.jar, the native libraries packed beside them.
 #
-#   lib/arm64-v8a/libSDL2.so   SDL 2 built from its source with ndk-build
-#   lib/arm64-v8a/libmain.so   play, a shared library; SDL calls SDL_main
-#   lib/arm64-v8a/libplay.so   android/child.c, the executable children run
+#   lib/<abi>/libSDL2.so   SDL 2 built from its source with ndk-build
+#   lib/<abi>/libmain.so   play, a shared library; SDL calls SDL_main
+#   lib/<abi>/libplay.so   android/child.c, the executable children run
+#
+# ABI=x86_64 builds an x86_64 APK instead, for an x86_64 emulator only: there
+# an arm64 APK runs through a native bridge (libndk_translation), which
+# lacks syscalls play uses and keeps a libc environment of its own.
 #
 # Every library is linked with 16 KiB page alignment, as Android 15 devices
 # with 16K pages need. A dev build (the default) is debuggable, which turns on
@@ -32,24 +36,35 @@ API=29
 PLATFORM=35
 BUILD_TOOLS=35.0.1
 PAGE=-Wl,-z,max-page-size=16384
+ABI=${ABI:-arm64-v8a}
+case $ABI in
+arm64-v8a) OTARGET=linux_arm64 CTARGET=aarch64-linux-android ;;
+x86_64) OTARGET=linux_amd64 CTARGET=x86_64-linux-android ;;
+*)
+	echo "android/build.sh: ABI is arm64-v8a or x86_64, not $ABI" >&2
+	exit 1
+	;;
+esac
 
-LIB=$OUT/apk/lib/arm64-v8a
+# One ABI to an APK: another's libraries from an earlier build go.
+rm -rf "${OUT:?}/apk/lib"
+LIB=$OUT/apk/lib/$ABI
 mkdir -p "$LIB" "$OUT/sdl" "$OUT/tmp"
 # Odin's object files, hundreds of MB, go beside the output, not to /tmp.
 export TMPDIR=$OUT/tmp
 
 # 1. libSDL2.so, built once.
-if [ ! -f "$OUT/sdl/libs/arm64-v8a/libSDL2.so" ]; then
+if [ ! -f "$OUT/sdl/libs/$ABI/libSDL2.so" ]; then
 	"$ANDROID_NDK/ndk-build" -j8 NDK_PROJECT_PATH="$OUT/sdl" APP_BUILD_SCRIPT="$SDL2_SRC/Android.mk" \
-		APP_ABI=arm64-v8a APP_PLATFORM=android-$API APP_LDFLAGS="$PAGE" \
+		APP_ABI=$ABI APP_PLATFORM=android-$API APP_LDFLAGS="$PAGE" \
 		NDK_OUT="$OUT/sdl/obj" NDK_LIBS_OUT="$OUT/sdl/libs"
 fi
-cp "$OUT/sdl/libs/arm64-v8a/libSDL2.so" "$LIB/"
+cp "$OUT/sdl/libs/$ABI/libSDL2.so" "$LIB/"
 
 # 2. libmain.so: the whole of play.
 COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 ODIN_ANDROID_NDK=$ANDROID_NDK "$ODIN" build "$ROOT/play" -collection:ps="$ROOT" -o:speed \
-	-build-mode:shared -target:linux_arm64 -subtarget:android -minimum-os-version:$API \
+	-build-mode:shared -target:$OTARGET -subtarget:android -minimum-os-version:$API \
 	-define:COMMIT="$COMMIT" -out:"$LIB/libmain.so" \
 	-extra-linker-flags:"-L$LIB $PAGE"
 
@@ -58,7 +73,7 @@ ODIN_ANDROID_NDK=$ANDROID_NDK "$ODIN" build "$ROOT/play" -collection:ps="$ROOT" 
 # of libSDL2.so would search only the system, so libplay.so needs libSDL2.so
 # itself first, and the linker then finds it already loaded.
 CC=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
-"$CC" --target=aarch64-linux-android$API -O2 -fPIE -pie "$ROOT/android/child.c" \
+"$CC" --target=$CTARGET$API -O2 -fPIE -pie "$ROOT/android/child.c" \
 	-L"$LIB" -Wl,--no-as-needed -lSDL2 -lmain -Wl,-rpath,'$ORIGIN' "$PAGE" -o "$LIB/libplay.so"
 
 if [ "$STAGES" = native ]; then
