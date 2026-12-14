@@ -28,8 +28,31 @@ write_file :: proc(path: string, data: []u8) {
 }
 
 make_dirs :: proc(path: string) {
-	if err := os.make_directory_all(path); err != nil && err != .Exist {
+	if err := make_dir_all(path); err != nil && err != .Exist {
 		fail("%s: %v", path, err)
+	}
+}
+
+// make_dir_all makes path and every missing parent, as os.make_directory_all.
+// Android: os.make_directory_all opens each ancestor as a directory, and an
+// app may search /data and /data/data but not open them (drwxrwx--x
+// system), so it fails Permission_Denied on the app's own files directory.
+// There each prefix is made with a plain mkdir instead; an ancestor's error
+// (it exists, or it may only be searched) is left to the next mkdir, and the
+// leaf's error is the result, .Exist when it was already there, as
+// os.make_directory_all gives. A copy of core.make_dir_all (core/mkdir.odin):
+// recomp does not import core.
+@(private = "file")
+make_dir_all :: proc(path: string) -> os.Error {
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		for i in 1 ..< len(path) {
+			if path[i] == '/' && path[i - 1] != '/' {
+				_ = os.make_directory(path[:i])
+			}
+		}
+		return os.make_directory(path)
+	} else {
+		return os.make_directory_all(path)
 	}
 }
 

@@ -339,6 +339,7 @@ void main() {
 #endif
 		fl = S.flags;
 		alive = px >= S.sx0 && px <= S.sx1 && py >= S.sy0 && py <= S.sy1;
+		if ((fl & F_SCAN) != 0u && (py & 1u) == ((fl & F_SCAN_ODD) != 0u ? 1u : 0u)) alive = false;
 		// ZPRE (../gpu.odin hw_draw): the depth word can only have gone up
 		// since any write this read can miss, so a GEQUAL or GREATER test
 		// failing here fails inside the interlock too, ahead of the texel

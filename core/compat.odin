@@ -945,7 +945,7 @@ fatal :: proc(format: string, args: ..any) -> ! {
 	if fatal_hook != nil {fatal_hook(msg)}
 	fmt.eprintln(msg)
 	compat_report(msg)
-	os.exit(1)
+	exit(1, msg)
 }
 
 // Under COMPAT, print the compat line once; fatal is the fatal error's

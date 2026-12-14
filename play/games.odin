@@ -79,7 +79,13 @@ library_games :: proc(discs: []Library_Disc, allocator := context.allocator) -> 
 		if !keep[i] {
 			continue
 		}
-		title, n := disc_name(d.info[.Path])
+		// A document's title comes from its display name (temp memory), so
+		// it is copied to last as long as the games.
+		name := image_name(d.info[.Path])
+		title, n := disc_name(name)
+		if name != d.info[.Path] {
+			title = strings.clone(title, allocator)
+		}
 		if d.info[.Title] != "" && d.info[.Title] != d.info[.Label] {
 			title = d.info[.Title]
 		}

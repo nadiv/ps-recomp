@@ -8,6 +8,8 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
+import "ps:core"
+
 // The name a kept icon's .ico has in its icon_dir.
 ICON_KEPT :: "list.ico"
 
@@ -71,7 +73,7 @@ icon_keep_ps1 :: proc(data, id: string, title: []u8, ram := false) -> bool {
 @(private)
 icon_dir_make :: proc(data, id: string) -> (dir: string, ok: bool) {
 	dir = icon_dir(data, id)
-	if err := os.make_directory_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
+	if err := core.make_dir_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
 		fmt.eprintln("play: cannot make", dir)
 		return dir, false
 	}

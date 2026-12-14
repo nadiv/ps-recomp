@@ -265,7 +265,7 @@ learned :: proc(l: Local, kind: core.Blob_Kind, blob, key: core.Disc_File) -> st
 // after a message when it cannot be made.
 cards :: proc(l: Local) -> string {
 	dir := core.disc_path(l.data, .Cards)
-	if err := os.make_directory_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
+	if err := core.make_dir_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
 		fmt.eprintln("cannot make", dir, err)
 		os.exit(1)
 	}
@@ -737,7 +737,7 @@ export_path :: proc(root: string, f: Export_File) -> string {
 @(private = "file")
 export_dir :: proc(root: string, f: Export_File) -> bool {
 	dir := filepath.dir(export_path(root, f))
-	if err := os.make_directory_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
+	if err := core.make_dir_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
 		fmt.eprintln("play: cannot make", dir, err)
 		return false
 	}

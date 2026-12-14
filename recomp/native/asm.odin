@@ -239,6 +239,7 @@ Asm :: struct {
 	faults:    [dynamic]Fault_Site,
 	slow:      [dynamic]Slow,
 	shared:    [dynamic]Shared, // x86-64 SysV: call_shared's routines
+	routines:  int, // where finish starts the slow routines, before x64_relax
 	// x86-64: the entries into the shared routines that pass a charge
 	// (Slow_Entry), one per routine and charge, and their labels by the
 	// routine's index in slow and the charge.
@@ -2390,6 +2391,7 @@ search :: proc(a: ^Asm, pcs: []u32, labels: map[u32]Label, miss: Label) {
 // moves (x64_relax): offsets taken while emitting go through code_offset.
 finish :: proc(a: ^Asm) -> (code: []u8, imports_at: int) {
 	if a.arch == .Wasm32 {return wasm_finish(a), 0}
+	a.routines = len(a.code)
 	for s, i in a.slow {
 		if a.arch == .Arm64 {
 			emit_slow(a, s)

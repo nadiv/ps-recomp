@@ -274,7 +274,7 @@ icon_db_ico :: proc(obj, pic: []u8, allocator := context.allocator) -> (ico: []u
 	put32(ico, at + 4, 1)
 	put32(ico, at + 8, transmute(u32)f32(1))
 	tex := ico[at + 20:]
-	src := img.pixels[:]
+	src := image_bytes(img)
 	for y in 0 ..< ICO_TEX {
 		row := src[(ICO_TEX - 1 - y) * ICO_TEX * 3:]
 		for x in 0 ..< ICO_TEX {

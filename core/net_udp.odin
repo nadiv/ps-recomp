@@ -66,7 +66,12 @@ link_recv :: proc(buf: []u8) -> int {
 
 @(private)
 build_id :: proc() -> u64 {
-	path := "/proc/self/exe" when ODIN_OS == .Linux else os.args[0]
+	// Android: /proc/self/exe is app_process64; the game is libmain.so.
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		path := self_image(context.temp_allocator)
+	} else {
+		path := "/proc/self/exe" when ODIN_OS == .Linux else os.args[0]
+	}
 	f, err := os.open(path)
 	if err != nil {return 0}
 	defer os.close(f)

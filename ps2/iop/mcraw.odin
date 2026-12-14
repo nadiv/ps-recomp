@@ -254,7 +254,7 @@ mcraw_write_host :: proc(port: int, blocks: []u32) -> string {
 		img := make([]u8, MCRAW_SIZE, core.host_allocator)
 		defer delete(img, core.host_allocator)
 		for b in 0 ..< u32(MCRAW_BLOCKS) {bytes(c, b, img[b * MCRAW_BLOCK:][:MCRAW_BLOCK])}
-		if err := os.make_directory_all(mc_host_root()); err != nil && err != .Exist {
+		if err := core.make_dir_all(mc_host_root()); err != nil && err != .Exist {
 			return fmt.tprintf("mc2: cannot make %s: %v", mc_host_root(), err)
 		}
 		if err := core.write_file_atomic(path, img); err != nil {

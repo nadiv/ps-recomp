@@ -6,7 +6,8 @@
 //   convert; the blob and its key land in the disc's directory, the
 //   temporary file a crash left there is overwritten and gone, the memory
 //   cards directory is made, and the game runs to FRAMES with status 0. A
-//   second run uses the stored blob with no conversion;
+//   second run uses the stored blob with no conversion; a third, with
+//   CARD_TAG=t, makes and plays on cards-t;
 // - bad_blob: a stored blob with a whole header but cut short will not
 //   load; play says so, removes its key and exits with status 1;
 // - interpreted: a converter that cannot write its output (a directory in
@@ -67,6 +68,8 @@
 //   ORPHAN_WITHIN (test_orphan).
 // - library: play.library_add, library_load and library_remove
 //   (test_library).
+// - documents: discs by URI through a documents.tsv written as Android's
+//   activity writes it (test_documents).
 // - export: play --export of a PS1 disc with saved settings, a PRESS script,
 //   a thumb.ppm and a compat.tsv row, and of a PS2 disc with none, under a
 //   DATA of their own (test_export).
@@ -240,6 +243,7 @@ main :: proc() {
 	if core.THREADS {test_orphan()}
 	test_line_row()
 	test_library()
+	test_documents()
 	test_export()
 	test_vu_captures()
 	test_midload()
@@ -624,6 +628,12 @@ test_native :: proc(name: string, img: []u8) -> (path, dir: string) {
 	check(name, os.is_dir(core.disc_path(dir, .Cards, context.temp_allocator)), "no cards directory")
 	errs = run(name, path) or_else ""
 	check(name, !strings.contains(errs, "converting") && !strings.contains(errs, "no native code"), "stored blob not used")
+	// CARD_TAG=t: the run's cards are cards-t.
+	tagged := strings.concatenate({core.disc_path(dir, .Cards, context.temp_allocator), "-t"}, context.temp_allocator)
+	os.set_env(core.env_name("CARD_TAG"), "t")
+	errs = run(name, path) or_else ""
+	os.unset_env(core.env_name("CARD_TAG"))
+	check(name, os.is_dir(tagged), fmt.tprintf("no %s: %s", tagged, errs))
 	return
 }
 
@@ -1640,6 +1650,84 @@ test_library :: proc() {
 	check(name, len(discs) == 1 && discs[0].id == b_id, fmt.tprint("after remove:", discs))
 }
 
+// Documents (play/document.odin) by a documents.tsv written here as
+// Android's activity writes it: a URI is read by its row's path and titled
+// by its display name, a URI without a row is not added, and a second URI
+// of the same disc (the picker names one file more than one way) takes the
+// first one's place in library.tsv.
+@(private = "file")
+test_documents :: proc() {
+	name := "documents"
+	data, _ := filepath.join({tmp, "documents_data"}, context.temp_allocator)
+	old_data := core.env("DATA")
+	os.set_env(core.env_name("DATA"), data)
+	defer os.set_env(core.env_name("DATA"), old_data)
+	if os.make_directory_all(data) != nil {
+		check(name, false, "cannot make DATA")
+		return
+	}
+	path := write(name, labeled(cnf_disc(), "DOC DISC"))
+	first, second, none := "content://test/document/1", "content://test/document/2", "content://test/document/none"
+	tsv := fmt.tprintf("%s\t%s\tMy Game (USA).iso\n%s\t%s\tMy Game (USA).iso\tmore\n", first, path, second, path)
+	index, _ := filepath.join({data, "documents.tsv"}, context.temp_allocator)
+	if os.write_entire_file(index, transmute([]u8)tsv) != nil {
+		check(name, false, "cannot write documents.tsv")
+		return
+	}
+	check(name, play.image_path(first) == path && play.image_path(none) == "" && play.image_path(path) == path, "image_path")
+	check(name, play.image_name(second) == "My Game (USA).iso" && play.image_name(none) == "" && play.image_name(path) == path, "image_name")
+
+	added, _, ok := play.library_add(first)
+	check(name, ok && added == 1, fmt.tprintf("first: added %d, %v", added, ok))
+	added, _, ok = play.library_add(none)
+	check(name, !ok && added == 0, fmt.tprintf("no row: added %d, %v", added, ok))
+	added, _, ok = play.library_add(second)
+	check(name, ok && added == 1, fmt.tprintf("second: added %d, %v", added, ok))
+	discs, loaded := play.library_load(context.temp_allocator)
+	check(name, loaded && len(discs) == 1 && discs[0].info[.Path] == second && !discs[0].missing, fmt.tprint("discs:", discs))
+	games := play.library_games(discs[:], context.temp_allocator)
+	check(name, len(games) == 1 && games[0].title == "My Game", fmt.tprint("games:", games))
+
+	// Through the launcher: a document's add asks the activity to forget the
+	// row it replaced, silently; first takes second's place back.
+	l: play.Launcher
+	defer play.launcher_destroy(&l)
+	if !play.launcher_init(&l) {
+		check(name, false, "launcher_init")
+		return
+	}
+	play.launcher_resize(&l, 480, 360)
+	play.launcher_add(&l, first)
+	check(name, l.forget == .Superseded && len(l.discs) == 1 && l.discs[0].info[.Path] == first, fmt.tprint("supersede:", l.forget, l.discs))
+	// A document is removed though its file is there, and the activity is
+	// asked to forget it, asking about its copy; library.tsv keeps no row.
+	// Through the action list: Remove, then Remove where it asks.
+	l.forget = .None
+	_ = play.launcher_step(&l, .Actions)
+	for a in ([]play.Action{.Up, .Ok, .Down, .Ok}) {
+		_ = play.launcher_step(&l, a)
+	}
+	discs, loaded = play.library_load(context.temp_allocator)
+	check(name, l.forget == .Removed && len(l.discs) == 0 && loaded && len(discs) == 0, fmt.tprint("remove:", l.forget, l.toast, discs))
+	// A file that is there is not: its toast says so, and nothing is forgotten.
+	l.forget = .None
+	play.launcher_add(&l, path)
+	_ = play.launcher_step(&l, .Remove)
+	check(name, l.forget == .None && len(l.discs) == 1 && strings.contains(l.toast, "Only a missing disc"), fmt.tprint("file remove:", l.forget, l.toast))
+	// The action list's Remove asks nothing then: the same toast at once.
+	_ = play.launcher_step(&l, .Actions)
+	_ = play.launcher_step(&l, .Up)
+	_ = play.launcher_step(&l, .Ok)
+	check(name, l.popup == .None && len(l.discs) == 1 && strings.contains(l.toast, "Only a missing disc"), fmt.tprint("action list file remove:", l.popup, l.toast))
+	// On Android only a tap on the add button, or on an empty library, adds.
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		lo := l.layout
+		check(name, play.launcher_add_at(&l, lo.margin + 1, lo.margin + 2 * lo.line + 3) && !play.launcher_add_at(&l, lo.margin + 1, lo.margin + 1), "add button")
+	} else {
+		check(name, !play.launcher_add_at(&l, l.layout.margin + 1, l.layout.margin + 2 * l.layout.line + 3), "add button off Android")
+	}
+}
+
 // The result of a run that reached FRAMES with progress and a fallen-back
 // IOP module: fallback, unless it stalled, which comes first.
 @(private = "file")
@@ -2419,6 +2507,21 @@ test_launcher :: proc() {
 	check(name, lo.scale == 1 && lo.rows > 2, fmt.tprint("layout:", lo))
 	play.launcher_resize(&l, 2 * W + 7, 3 * H)
 	check(name, l.layout.scale == 2, fmt.tprint("scale at 967 x 1080:", l.layout.scale))
+	// A phone (Pixel 8 Pro, 360 dpi): a glyph about 2.5 mm high (at least
+	// 1.8 once whole scales and the value column have their say), the grid
+	// in fewer columns in portrait, every item inside the picture.
+	for c in ([?][3]int{{1008, 2244, 360}, {2244, 1008, 360}, {720, 1280, 320}}) {
+		play.launcher_resize(&l, c[0], c[1], f32(c[2]))
+		p := l.layout
+		right := p.grid_x + (p.cols - 1) * p.pitch + p.block
+		bottom := p.list_y + (p.grid_rows - 1) * p.row_pitch + p.block
+		ok := p.scale * 8 * 254 >= c[2] * 18 && right <= c[0] - p.margin && bottom <= p.footer_y && play.launcher_value_chars(&l) >= 8
+		check(name, ok, fmt.tprint("phone layout at", c, p, play.launcher_value_chars(&l)))
+	}
+	check(name, play.launcher_scale(1008, 2244, 360) == 4 && play.launcher_scale(1008, 2244, 0) == 2, "phone scale")
+	// A narrow footer drops whole hints, never half of one.
+	hk := "Enter/A play  Tab/X settings  X/Y export"
+	check(name, play.hints_fit(hk, 40) == hk && play.hints_fit(hk, 30) == "Enter/A play  Tab/X settings" && play.hints_fit(hk, 13) == "Enter/A play" && play.hints_fit(hk, 5) == hk, "footer hints fit")
 	play.launcher_resize(&l, W, H)
 
 	step :: proc(l: ^play.Launcher, a: play.Action) -> play.Command {return play.launcher_step(l, a)}
@@ -2577,6 +2680,30 @@ test_launcher :: proc() {
 	// Export: Y exports on the list and clears on the settings screen; the
 	// disc goes to <root>/<title as a file name>, then to "<name> 2".
 	check(name, play.launcher_y(&l) == .Export && step(&l, .Export) == .Export, "export a disc")
+
+	// The action list a long press opens does what the keys do: all discs
+	// settings from the list; there, the other scope, then the list again.
+	_ = step(&l, .Actions)
+	check(name, l.popup == .Actions && len(play.launcher_popup_items(&l)) == len(play.POPUP_LIST), "list action list")
+	_ = step(&l, .Down)
+	_ = step(&l, .Ok)
+	check(name, l.popup == .None && l.screen == .Settings && l.scope == .Global, fmt.tprint("action list: all discs:", l.popup, l.screen, l.scope))
+	_ = step(&l, .Actions)
+	check(name, len(play.launcher_popup_items(&l)) == len(play.POPUP_SETTINGS), "settings action list")
+	_ = step(&l, .Down)
+	_ = step(&l, .Ok)
+	check(name, l.screen == .Settings && l.scope == .Disc, "action list: this disc")
+	_ = step(&l, .Actions)
+	_ = step(&l, .Up)
+	_ = step(&l, .Ok)
+	check(name, l.popup == .None && l.screen == .List, "action list: the library")
+	_ = step(&l, .Actions)
+	_ = step(&l, .Down)
+	_ = step(&l, .Down)
+	check(name, step(&l, .Ok) == .Export && l.popup == .None, "action list: export")
+	_ = step(&l, .Actions)
+	_ = step(&l, .Back)
+	check(name, l.popup == .None && l.screen == .List, "Back closes the action list")
 	_ = step(&l, .Menu)
 	check(name, play.launcher_y(&l) == .Remove, "Y clears in the settings")
 	_ = step(&l, .Back)
@@ -2594,6 +2721,17 @@ test_launcher :: proc() {
 	check(name, play.launcher_reload(&l, a) && l.sel == 0 && l.discs[0].missing, "a missing")
 	check(name, step(&l, .Launch) == .None && l.toast != "" && step(&l, .Menu) == .None && l.screen == .List, "a missing runs")
 	check(name, play.launcher_y(&l) == .Remove && step(&l, .Export) == .None && l.toast != "", "a missing exports")
+	// The action list's Remove asks first; Back, or Keep, keeps it.
+	for answer in ([]play.Action{.Back, .Ok}) {
+		_ = step(&l, .Actions)
+		for _ in 0 ..< 3 {
+			_ = step(&l, .Down)
+		}
+		_ = step(&l, .Ok)
+		check(name, l.popup == .Confirm && l.popup_row == 0, fmt.tprint("remove asks:", l.popup, l.popup_row))
+		_ = step(&l, answer)
+		check(name, l.popup == .None && len(l.discs) == 2, fmt.tprint("kept on", answer, len(l.discs)))
+	}
 	_ = step(&l, .Remove)
 	check(name, len(l.discs) == 1 && l.discs[0].info[.Path] == b_real, fmt.tprint("removed:", len(l.discs)))
 	_ = os.rename(fmt.tprint(a, ".gone"), a)

@@ -70,8 +70,11 @@ import "ps:psx"
 import "ps:recomp/native"
 import "ps:recomp/r5900"
 
-main :: proc() {
-	os.exit(run(os.args))
+// Android has no main here: main_android.odin's entries call run.
+when ODIN_PLATFORM_SUBTARGET != .Android {
+	main :: proc() {
+		os.exit(run(os.args))
+	}
 }
 
 // Run play with the command line args (args[0] the executable). The exit
@@ -106,7 +109,8 @@ run :: proc(args: []string) -> int {
 		if compat_child() {
 			parent_watch()
 		}
-		return play(args[1])
+		// A document (document.odin) plays by the path it is read by.
+		return play(image_path(args[1]))
 	}
 	fmt.eprintln("usage: play")
 	fmt.eprintln("       play <disc image>")
@@ -539,7 +543,7 @@ play :: proc(image: string) -> int {
 		when core.NATIVE_ARCH == core.NATIVE_ARCH_WASM32 {if cnf.ps2 && learn_env == "" {cpus = {.Ee}}}
 		learn := core.disc_path(dir, .Learn)
 		opened := false
-		if err := os.make_directory_all(learn); err != nil && !(err == .Exist && os.is_dir(learn)) {
+		if err := core.make_dir_all(learn); err != nil && !(err == .Exist && os.is_dir(learn)) {
 			fmt.eprintln("play: cannot make", learn, err)
 		} else {
 			opened = core.learn_open_path(learn_records(dir, learned_files(learn_cpu).records), cpus)
@@ -558,11 +562,18 @@ play :: proc(image: string) -> int {
 	// A compat child plays on the cards its parent emptied, unless
 	// COMPAT_CARDS=keep (compat_disc).
 	cards := core.disc_path(dir, .Compat_Cards if compat_child() && core.env("COMPAT_CARDS") != "keep" else .Cards)
-	if err := os.make_directory_all(cards); err != nil && !(err == .Exist && os.is_dir(cards)) {
+	// CARD_TAG=t: the run plays on cards-t (compat-cards-t) instead, so a
+	// warm test run (its converted and learned code kept) starts on cards
+	// no earlier run saved to, as its cold run did.
+	if tag := core.env("CARD_TAG"); tag != "" {
+		cards = strings.concatenate({cards, "-", tag})
+	}
+	if err := core.make_dir_all(cards); err != nil && !(err == .Exist && os.is_dir(cards)) {
 		fmt.eprintln("play: cannot make", cards, err)
 		return 1
 	}
 	title := strings.clone_to_cstring(cnf.serial if cnf.serial != "" else id)
+	core.back_ready()
 	if cnf.ps2 {
 		b := ps2.Boot {
 			disc              = image,

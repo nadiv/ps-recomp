@@ -29,7 +29,8 @@ tex: ^sdl.Texture
 tex_stale: bool // the screen was filled since the texture's last upload
 // VBLOG=lo-hi: one line per vblank while the presented frame count is in
 // lo..hi: vblank, frame, scanout fresh, size and the EE cycle count (with
-// VBLOG_HASH=1 also an EE RAM hash), so two runs can be diffed per vblank.
+// VBLOG_HASH=1 also an EE RAM hash), then player 1's pad buttons and axis
+// bytes (rx, ry, lx, ly), so two runs can be diffed per vblank.
 @(private)
 vblog: [2]int
 @(private)
@@ -81,6 +82,41 @@ shown: [2]int
 // entry stops platform_init, a condition that times out the run (status 1).
 @(private)
 PRESS_FRAMES :: 6
+
+// Make the game's window, hidden in a headless run, and for Vulkan when
+// vulkan is set (the GPU GS presents to it); nil, after saying why, when
+// SDL cannot.
+@(private)
+window_make :: proc(title: cstring, vulkan: bool) -> ^sdl.Window {
+	flags := sdl.WindowFlags{.RESIZABLE}
+	if vulkan && !core.headless {flags += {.VULKAN}}
+	if core.headless {flags += {.HIDDEN}}
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		// The whole screen, without the status and navigation bars.
+		flags += {.FULLSCREEN}
+	}
+	size := [2]i32{gs.DISP_W * 2, 480 * 2}
+	// TOUCH_UI: a phone's screen, to see its controls on.
+	if core.touch_window != {} {size = core.touch_window}
+	w := sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, size.x, size.y, flags)
+	if w == nil {fmt.eprintln("SDL_CreateWindow:", sdl.GetError())}
+	return w
+}
+
+// Where the picture goes on the renderer's surface: the largest 4:3 box,
+// centred, bars on the long sides. A PS2 frame is 4:3 on its TV whatever
+// its width in pixels (512, 640); ps2 does not know when a game draws
+// anamorphic 16:9. The whole surface when the window is 4:3 already.
+@(private)
+picture_rect :: proc(ren: ^sdl.Renderer) -> sdl.Rect {
+	ow, oh: i32
+	if sdl.GetRendererOutputSize(ren, &ow, &oh) != 0 || ow <= 0 || oh <= 0 {
+		return {0, 0, gs.DISP_W * 2, 480 * 2}
+	}
+	w, h := ow, oh
+	if i64(ow) * 3 > i64(oh) * 4 {w = i32(i64(oh) * 4 / 3)} else {h = i32(i64(ow) * 3 / 4)}
+	return {(ow - w) / 2, (oh - h) / 2, w, h}
+}
 
 // Open the window (titled title) or set up a headless run, and take over the
 // vblank. Returns false, after saying why, when the host cannot run.
@@ -149,14 +185,9 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	// SW=1, and every wasm build (which has no GPU GS): the software GS and
 	// SDL's renderer; otherwise the Vulkan GS at SCALE times the native
-	// resolution (default 1 headless, 3 in a window).
+	// resolution (default 1 headless, 3 in a window). With no device the
+	// Vulkan GS can use, the software GS too.
 	hw = gs.HW && core.env("SW") != "1"
-	// BANDS=n: the software GS draws with n worker threads (default 1: on
-	// the GS write path).
-	if v, ok := strconv.parse_int(core.env("BANDS")); ok && !hw {gs.band_set(v)}
-	// HAZ=1: the software GS counts where a GPU consumer of its primitive
-	// stream would need barriers (gs/haz.odin), in the stats lines.
-	if !hw && core.env("HAZ") == "1" {gs.haz_set(true)}
 	if v := core.env("VBLOG"); v != "" {
 		lo, _, hi := strings.partition(v, "-")
 		vblog = {strconv.parse_int(lo) or_else 0, strconv.parse_int(hi) or_else 0}
@@ -164,18 +195,35 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	scale := core.headless ? 1 : 3
 	if v, ok := strconv.parse_int(core.env("SCALE")); ok && v >= 1 && v <= 8 {scale = v}
-	flags := sdl.WindowFlags{.RESIZABLE}
-	if hw && !core.headless {flags += {.VULKAN}}
-	if core.headless {flags += {.HIDDEN}}
-	win = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
-		gs.DISP_W * 2, 480 * 2, flags)
-	if win == nil {
-		fmt.eprintln("SDL_CreateWindow:", sdl.GetError())
-		return false
+	// TOUCH_UI and FINGER (core touch.odin), before the window takes its size.
+	core.touch_env()
+	win = window_make(title, hw)
+	if win == nil {return false}
+	if hw && !gs.hw_init(core.headless ? nil : win, u32(scale)) {
+		// vk_device has said what each device lacks. The window, made for
+		// Vulkan, is made again for SDL's renderer.
+		fmt.eprintln("ps2: no Vulkan device the GPU GS can use: the software GS draws")
+		hw = false
+		if !core.headless {
+			sdl.DestroyWindow(win)
+			win = window_make(title, false)
+			if win == nil {return false}
+		}
 	}
-	if hw {
-		if !gs.hw_init(core.headless ? nil : win, u32(scale)) {return false}
-	} else {
+	// BANDS=n: the software GS draws with n worker threads (default 1: on
+	// the GS write path; on Android, the big cores', core.android_band_workers).
+	bands, bands_set := strconv.parse_int(core.env("BANDS"))
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if !bands_set {bands, bands_set = core.android_band_workers(), true}
+	}
+	if bands_set && !hw {
+		gs.band_set(bands)
+		when ODIN_PLATFORM_SUBTARGET == .Android {fmt.eprintfln("ps2: the software GS draws with %d band workers", bands)}
+	}
+	// HAZ=1: the software GS counts where a GPU consumer of its primitive
+	// stream would need barriers (gs/haz.odin), in the stats lines.
+	if !hw && core.env("HAZ") == "1" {gs.haz_set(true)}
+	if !hw {
 		// No flags when windowed: SDL takes an accelerated renderer first and
 		// falls back to software where none is (as psx/host's window does).
 		ren = sdl.CreateRenderer(win, -1, core.headless ? {.SOFTWARE} : {})
@@ -188,6 +236,14 @@ platform_init :: proc(title: cstring) -> bool {
 			fmt.eprintln("SDL_CreateTexture:", sdl.GetError())
 			return false
 		}
+	}
+	// The touch pad, the DualShock 2's: drawn with SDL's renderer, so only
+	// over the software GS's picture for now; the GPU GS shows none and so
+	// takes no touches.
+	if hw {core.touch_ui = false}
+	if core.touch_ui {
+		core.touch_sticks = true
+		core.touch_init()
 	}
 	gs.snap_regions(core.snap_add_bytes)
 	core.state_scale = hw ? scale : 1
@@ -258,8 +314,9 @@ quit_hook: proc()
 // Exit, after writing the memory card's pending blocks and printing the
 // fallback counters when built with them, the VU1 program counters when
 // VU1_STATS is set, and the unmapped access counts when some went unlogged.
+// reason is a failure's error, for core.exit (printed before, not here).
 @(private)
-quit :: proc(code: int) -> ! {
+quit :: proc(code: int, reason := "") -> ! {
 	iop.mcraw_flush_all() // the card's last changes, before anything else can fail
 	when ODIN_ARCH != .wasm32 {
 		gs.gst_join(.Quit)
@@ -276,11 +333,21 @@ quit :: proc(code: int) -> ! {
 	cpu.flat_print()
 	core.learn_report()
 	core.compat_report()
-	os.exit(code)
+	core.exit(code, reason)
 }
 
+// Called at every emulated vblank, from whichever console thread is running.
+// All of it on the thread's own stack (core.on_host_stack): SDL calls into
+// Java from under the events and the controllers (its joystick scan, every 3
+// s), which on Android aborts the app from a coroutine's stack. The kernel
+// does any snapshot operation before this hook, never under it.
 @(private)
 vblank_frame :: proc() {
+	core.on_host_stack(proc(_: rawptr) {vblank_work()})
+}
+
+@(private = "file")
+vblank_work :: proc() {
 	// Nothing outlives a frame in the temp arena; without this it grows
 	// with every DMA transfer gathered into it.
 	free_all(context.temp_allocator)
@@ -293,9 +360,24 @@ vblank_frame :: proc() {
 	ev: sdl.Event
 	for sdl.PollEvent(&ev) {
 		if ev.type == .QUIT {quit(0)}
+		// Android's Back: held until the player answers. Pacing starts
+		// again from now on its own ("far behind" below).
+		switch core.back_hold(ev) {
+		case .None:
+		case .Resumed: continue
+		case .Quit: quit(0)
+		}
 		// Hotplug; also fires at startup for pads already plugged in.
 		core.input_event(ev)
 		if ev.type == .KEYDOWN {state_key(ev.key)}
+		// A finger lifted while the app is away is never reported.
+		if ev.type == .WINDOWEVENT && ev.window.event == .FOCUS_LOST && core.touch_ui {core.touch_release()}
+	}
+	if core.touch_ui {
+		pw, ph: i32
+		sdl.GetRendererOutputSize(ren, &pw, &ph)
+		core.run_finger_script(u64(frame))
+		core.touch_pump(pw, ph, u64(frame))
 	}
 	// A compat probe's branch: emulated, and nothing else (probe.odin).
 	if probe_running() {
@@ -328,7 +410,9 @@ vblank_frame :: proc() {
 		tex_stale = false
 		src := sdl.Rect{0, 0, i32(w), i32(h)}
 		sdl.RenderClear(ren)
-		sdl.RenderCopy(ren, tex, &src, nil)
+		dst := picture_rect(ren)
+		sdl.RenderCopy(ren, tex, &src, &dst)
+		if core.touch_ui {touch_draw()}
 		sdl.RenderPresent(ren)
 	} else if gs.scan_fresh {
 		tex_stale = true
@@ -392,7 +476,7 @@ vblank_frame :: proc() {
 		probe_maybe()
 	}
 	if core.frames_done(u64(vblank)) {quit(0)}
-	if core.input_watch_failed() != "" {quit(1)}
+	if core.input_watch_failed() != "" {quit(1, core.input_watch_failed())}
 	if pace == 0 || rerun {return}
 	// Netplay time sync stretches the frame while this host is ahead.
 	// NTSC's vblank: pace * 1000 / 1001 Hz, as the guest's clock runs.
@@ -542,6 +626,7 @@ print_stats :: proc() {
 				f64(st.haz_snap - haz0.haz_snap) * per, f64(st.haz_ordered - haz0.haz_ordered) * per)
 		}
 		if nw > 0 {print_band_idle(bidle[:nw + 1], bidle0[:nw + 1])}
+		gs.census_print()
 	}
 	bidle0 = bidle
 	haz0 = gs.band_stats
@@ -720,5 +805,7 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
 vblog_line :: proc(w, h: int) {
 	hash: u64
 	if vblog_hash {hash = xxhash.XXH3_64_default(mem.ram)}
-	fmt.printf("vbl %d f %d fresh %d %dx%d cyc %d h %16x\n", vblank, frame, int(gs.scan_fresh), w, h, cpu.state.cycles, hash)
+	p := iop.pads[0]
+	fmt.printf("vbl %d f %d fresh %d %dx%d cyc %d h %16x pad %04x %02x %02x %02x %02x\n", vblank, frame, int(gs.scan_fresh), w, h,
+		cpu.state.cycles, hash, transmute(u16)p.buttons, p.axes[0], p.axes[1], p.axes[2], p.axes[3])
 }

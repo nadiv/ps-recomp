@@ -18,6 +18,10 @@
 // same memory after both. Each class counts its pixels by LOD, those the
 // fold took, and its LCM, FST, primitive kinds and texture formats, with
 // floors.
+//
+// Then SCANMSK: points, a line, a triangle and a sprite drawn under
+// SCANMSK 2 and 3, each pixel of the rows masked as before the draw and of
+// the other rows as drawn under SCANMSK 0.
 package main
 
 import "core:c/libc"
@@ -379,6 +383,82 @@ upload_start :: proc(bp, bw, w, h: u64) {
 @(private = "file")
 TILE_FBP :: 100 // the tile trials' frame page
 
+@(private = "file")
+SCAN_FBP :: 110 // the SCANMSK trials' frame page
+
+// Primitive kind (PRIM 0 points, 1 line, 3 triangle, 6 sprite) over the
+// 64x64 frame at SCAN_FBP, flat and untextured: points on the diagonal.
+@(private = "file")
+scan_draw :: proc(kind: u64) {
+	gs.gs_write(0x00, kind) // PRIM
+	gs.gs_write(0x01, 0x80000000 | (kind + 1) * 0x203040) // RGBAQ
+	xy :: proc(x, y: u64) {gs.gs_write(0x05, x << 4 | (y << 4) << 16)} // XYZ2
+	switch kind {
+	case 0:
+		for i in u64(0) ..< 64 {xy(i, i)}
+	case 1:
+		xy(0, 0)
+		xy(60, 63)
+	case 3:
+		xy(0, 0)
+		xy(64, 8)
+		xy(8, 64)
+	case 6:
+		xy(0, 0)
+		xy(64, 64)
+	}
+}
+
+// The 64x64 frame at SCAN_FBP as it stands in gs.vram.
+@(private = "file")
+scan_grid :: proc(g: ^[64 * 64]u32) {
+	for y in u32(0) ..< 64 {
+		for x in u32(0) ..< 64 {g[y * 64 + x] = gs.read_raw(0, SCAN_FBP * 32, 1, x, y)}
+	}
+}
+
+// Each kind of scan_draw under SCANMSK 0, then from the same memory under
+// 2 and 3: a masked row (even under 2, odd under 3) is as before the draw,
+// the others as under 0. The draw under 0 must change rows of both parities.
+@(private = "file")
+scan_trials :: proc() {
+	for h in core.snap_hooks {h.load(0)}
+	gs.gs_write(0x4c, SCAN_FBP | 1 << 16) // FRAME: width 64, CT32
+	gs.gs_write(0x4e, 1 << 32) // ZBUF: masked
+	gs.gs_write(0x40, 63 << 16 | 63 << 48) // SCISSOR 0..63
+	gs.gs_write(0x47, 1 << 16 | 1 << 17) // TEST: Z ALWAYS
+	gs.gs_write(0x49, 0) // PABE off
+	gs.gs_write(0x4a, 0) // FBA_1 off
+	gs.gs_write(0x18, 0) // XYOFFSET
+	gs.gs_write(0x1a, 1) // PRMODECONT: PRIM's attributes
+	pre, full, got: [64 * 64]u32
+	for kind in ([?]u64{0, 1, 3, 6}) {
+		for &v in gs.vram[SCAN_FBP * 2048:][:2 * 2048] {v = u32(rnd())} // two pages
+		before = gs.vram
+		scan_grid(&pre)
+		gs.gs_write(0x22, 0) // SCANMSK
+		scan_draw(kind)
+		scan_grid(&full)
+		parity: [2]int
+		for v, i in full {if v != pre[i] {parity[i / 64 & 1] += 1}}
+		if parity[0] == 0 || parity[1] == 0 {fail("scan kind %d: rows changed by parity %v", kind, parity)}
+		for m in u32(2) ..= 3 {
+			gs.vram = before
+			gs.gs_write(0x22, u64(m))
+			scan_draw(kind)
+			scan_grid(&got)
+			for v, i in got {
+				want := u32(i / 64) & 1 == m - 2 ? pre[i] : full[i]
+				if v != want {
+					fail("scan kind %d SCANMSK %d: pixel (%d, %d) %08x, want %08x", kind, m, i % 64, i / 64, v, want)
+					break
+				}
+			}
+		}
+	}
+	gs.gs_write(0x22, 0)
+}
+
 // A 64x8 DECAL sprite over a CT32 frame of the bound 64x64 PSMCT32
 // texture, nearest, repeat: pixel (x, y) reads texel ((u0 + x) mod 64,
 // v0 + y), its spans crossing a tile every 16 pixels. PRIM and vertices
@@ -499,6 +579,7 @@ main :: proc() {
 	gs.probe_generic(false)
 	tile_trials()
 	fold_trials()
+	scan_trials()
 
 	total := 0
 	for k in 0 ..= FAST {

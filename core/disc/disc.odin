@@ -78,9 +78,20 @@ close :: proc(d: ^Disc) {
 	d^ = {}
 }
 
+// Open a host file of a disc image for reading: on Android, a document by
+// its descriptor's name (fd_android.odin); otherwise by path.
+open_file :: proc(path: string) -> (^os.File, os.Error) {
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if f, is_fd, err := fd_open(path); is_fd {
+			return f, err
+		}
+	}
+	return os.open(path)
+}
+
 @(private = "file")
 open_single :: proc(d: ^Disc, path: string) -> bool {
-	f, err := os.open(path)
+	f, err := open_file(path)
 	if err != nil {
 		fmt.eprintln("disc: cannot open", path)
 		return false
@@ -148,8 +159,13 @@ open_cue :: proc(d: ^Disc, cue_path: string) -> bool {
 			q1 := strings.index_byte(rest, '"')
 			q2 := strings.last_index_byte(rest, '"')
 			name := q1 >= 0 && q2 > q1 ? rest[q1 + 1:q2] : rest[:max(strings.last_index_byte(rest, ' '), 0)]
-			path, _ := filepath.join({dir, name}, context.temp_allocator)
-			f, ferr := os.open(path)
+			// An absolute name is taken as it is: the Android app's cue
+			// sheet over picked documents names each by its descriptor.
+			path := name
+			if !filepath.is_abs(name) {
+				path, _ = filepath.join({dir, name}, context.temp_allocator)
+			}
+			f, ferr := open_file(path)
 			if ferr != nil {
 				fmt.eprintln("disc: cannot open", path)
 				return false

@@ -391,14 +391,16 @@ classify :: proc(lw, uw: u32) -> Pair {
 // (the newest into old[0]); the newest passes through unless the pair sets
 // that flag whole, and a stall before the pair shifts it more (stall).
 // Leaving for the interpreter needs every depth, which it
-// shifts and reads itself; an E bit only the newest, which the EE can read
+// shifts and reads itself; a B or BAL's delay slot only its target's
+// demand, unless a run can enter the slot another way (target) or the B
+// sits in another branch's slot; an E bit only the newest, which the EE can read
 // and the next program starts from, and so does a park (wait_loops), after
 // which the runtime takes every older value from the newest. Status counts only with status set
 // (reads_status): unless only its low bits are kept (analyze), no upper op
 // sets it whole, as its sticky bits keep every earlier write, so a demand
 // on it reaches every upper op before.
 @(private)
-demand_flags :: proc(pairs: []Pair, ext: []bool, mask: u32, status: bool) {
+demand_flags :: proc(pairs: []Pair, ext: []bool, target: []bool, mask: u32, status: bool) {
 	n := len(pairs)
 	din := make([][Flag]u8, n, context.temp_allocator)
 	ALL :: [Flag]u8{.Mac = DEPTH_ALL, .Status = DEPTH_ALL, .Clip = DEPTH_ALL}
@@ -416,7 +418,13 @@ demand_flags :: proc(pairs: []Pair, ext: []bool, mask: u32, status: bool) {
 				switch prev.branch {
 				case .None:
 				case .Reg: out = ALL
-				case .Uncond, .Cond: out |= at(din, ext, int(branch_target(prev.lw, u32(i - 1) * 8, mask)))
+				case .Uncond, .Cond:
+					to := at(din, ext, int(branch_target(prev.lw, u32(i - 1) * 8, mask)))
+					// After a B or BAL the slot falls through only when a
+					// run enters it at other than the branch (target), or
+					// the B or BAL is itself another branch's delay slot.
+					in_slot := i > 1 && !pairs[i - 2].ibit && pairs[i - 2].branch != .None
+					if prev.branch == .Uncond && !prev.ebit && !in_slot && !target[i] {out = to} else {out |= to}
 				}
 			}
 			if i > 0 && (pairs[i - 1].ebit || pairs[i - 1].lap == .Back) { // the E bit's delay slot, or a park's
@@ -973,12 +981,13 @@ analyze :: proc(words: []u32, ext: []bool, entries: []u32, unit: Unit, status: u
 	}
 	if unit == .VU0 {wait_loops(pairs, ext, mask)} // only VU0 parks
 	demand_waits(pairs, ext, mask)
-	demand_flags(pairs, ext, mask, status != 0)
+	target = dispatch_targets(pairs, mask, entries)
+	demand_flags(pairs, ext, target, mask, status != 0)
 	// Status where it is demanded, without the sticky bits when only
 	// STATUS_LOW is kept.
 	for &p in pairs {
 		p.flags = status == STATUS_LOW ? .Mac_Status_Low : .Mac_Status
 		if p.out[.Status] & DEPTH_NOW == 0 {p.flags = p.out[.Mac] & DEPTH_NOW != 0 ? .Mac : .None}
 	}
-	return pairs, dispatch_targets(pairs, mask, entries)
+	return pairs, target
 }

@@ -99,6 +99,11 @@ Native_Code :: struct {
 	faults:  []Native_Fault,
 	outside: u32,
 	room:    int,
+	// Where the functions end and the compiler's slow routines start, and
+	// the offset of each x86-64 shared routine after them (recomp/native
+	// call_shared), rising: for perf_map alone. routines is 0 on wasm32.
+	routines: u32,
+	shared:   []u32,
 }
 
 NATIVE_MAGIC :: 0x4e525350 // "PSRN"
@@ -120,9 +125,11 @@ NATIVE_MAGIC :: 0x4e525350 // "PSRN"
 // test; an x86-64 SysV blob made on Linux is arch 5 (fastmem.odin).
 // 17: VU code lands Q and P at their cycles (ps2/vu Vu.pend, q_at, p_at),
 // not by a countdown each pair.
-NATIVE_VERSION :: 17
+// 18: the header ends with where the slow routines start and the count of
+// shared routines, whose offsets follow the fault table.
+NATIVE_VERSION :: 18
 // Bytes of the header: magic, version, arch, then the counts and sizes.
-NATIVE_HEADER :: 56
+NATIVE_HEADER :: 64
 
 // The blob arch of a wasm build (recomp/native Arch .Wasm32): its code is
 // a module whose functions the host puts in the runtime's function table
@@ -193,10 +200,10 @@ native_slots :: proc(blob: []u8) -> (h: [NATIVE_HEADER / 4]u32, slots: []string,
 // where a product or the sum would wrap.
 @(private = "file")
 native_tables_fit :: proc(h: [NATIVE_HEADER / 4]u32, at, n: int) -> bool {
-	for k in ([?]int{4, 5, 6, 7, 8, 9, 10, 12}) {
+	for k in ([?]int{4, 5, 6, 7, 8, 9, 10, 12, 15}) {
 		if u64(h[k]) > u64(n) {return false}
 	}
-	sum := 8 * u64(h[4]) + 32 * u64(h[5]) + 12 * u64(h[6]) + 20 * u64(h[7]) + 12 * u64(h[8]) + 4 * u64(h[9]) + 12 * u64(h[12]) + u64(h[10])
+	sum := 8 * u64(h[4]) + 32 * u64(h[5]) + 12 * u64(h[6]) + 20 * u64(h[7]) + 12 * u64(h[8]) + 4 * u64(h[9]) + 12 * u64(h[12]) + 4 * u64(h[15]) + u64(h[10])
 	return sum == u64(n - at)
 }
 
@@ -274,6 +281,7 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 		delete(code.ranges)
 		delete(code.pool)
 		delete(code.faults)
+		delete(code.shared)
 		code = {}
 	}
 	code.funcs = make([]Native_Func, n_funcs)
@@ -325,6 +333,15 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 		if done > 255 || f.site >= limit || f.slow >= limit || u64(f.site) + u64(done) > u64(limit) {return code, "fault site outside the code"}
 		if k > 0 && f.site <= code.faults[k - 1].site {return code, "fault sites out of order"}
 		f.done = u8(done)
+	}
+	// The routines after the functions (perf_map), each shared one in
+	// order past the last.
+	code.routines = h[14]
+	if code.routines > limit {return code, "routines outside the code"}
+	code.shared = make([]u32, h[15])
+	for &s, k in code.shared {
+		s, _ = word(blob, &at)
+		if s < code.routines || s >= limit || (k > 0 && s <= code.shared[k - 1]) {return code, "bad shared routine"}
 	}
 	// No code (a learned blob of no functions): nothing to map, and no
 	// function can point into it (its offsets are below limit, 0).
@@ -385,14 +402,17 @@ native_load :: proc(blob: []u8, imports: map[string]u64, warm := Native_Warm.Non
 perf_map_started: bool
 
 // /tmp/perf-<pid>.map, which Linux perf reads to name the functions in
-// mapped code: one line per function, up to the next one. The shared slow
-// routines after the last function count as part of it.
+// mapped code: one line per function, up to the next one. The slow routines
+// after the last function end it: "routines" up to the first shared one, then
+// one shared_<k> line each (the k-th call_shared routine in the blob).
 @(private = "file")
 perf_map :: proc(code: Native_Code, end: int) {
-	offs := make([dynamic]int, 0, len(code.funcs) + len(code.ovls) + len(code.spans) + 1, context.temp_allocator)
+	offs := make([dynamic]int, 0, len(code.funcs) + len(code.ovls) + len(code.spans) + len(code.shared) + 2, context.temp_allocator)
 	for f in code.funcs {append(&offs, int(f.off))}
 	for o in code.ovls {append(&offs, int(o.off))}
 	for s in code.spans {append(&offs, int(s.off))}
+	if code.routines != 0 {append(&offs, int(code.routines))}
+	for s in code.shared {append(&offs, int(s))}
 	coldsort.sort(offs[:])
 	append(&offs, end)
 	sb := strings.builder_make(context.temp_allocator)
@@ -410,6 +430,18 @@ perf_map :: proc(code: Native_Code, end: int) {
 		next, _ := slice.binary_search(offs[:], int(s.off))
 		for offs[next] == int(s.off) {next += 1}
 		fmt.sbprintfln(&sb, "%x %x %v_%d_%08x", code.base + uintptr(s.off), offs[next] - int(s.off), s.kind, k, s.entry)
+	}
+	if code.routines != 0 {
+		next, _ := slice.binary_search(offs[:], int(code.routines))
+		for offs[next] == int(code.routines) {next += 1}
+		if offs[next] > int(code.routines) {
+			fmt.sbprintfln(&sb, "%x %x routines", code.base + uintptr(code.routines), offs[next] - int(code.routines))
+		}
+	}
+	for s, k in code.shared {
+		next, _ := slice.binary_search(offs[:], int(s))
+		for offs[next] == int(s) {next += 1}
+		fmt.sbprintfln(&sb, "%x %x shared_%d", code.base + uintptr(s), offs[next] - int(s), k)
 	}
 	path := fmt.tprintf("/tmp/perf-%d.map", os.get_pid())
 	flags := perf_map_started ? os.File_Flags{.Write, .Create, .Append} : os.File_Flags{.Write, .Create, .Trunc}
@@ -442,5 +474,6 @@ native_free :: proc(code: ^Native_Code) {
 	delete(code.ranges)
 	delete(code.pool)
 	delete(code.faults)
+	delete(code.shared)
 	code^ = {}
 }

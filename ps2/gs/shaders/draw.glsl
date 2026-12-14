@@ -56,6 +56,10 @@ struct State {
 // The frame and depth buffers share a page while depth is written
 // (../gpu.odin Hw_Flag.ZFB).
 #define F_ZFB (1u << 20)
+// SCANMSK masks the even rows, or with F_SCAN_ODD the odd rows
+// (../gpu.odin Hw_Flag.SCAN).
+#define F_SCAN (1u << 21)
+#define F_SCAN_ODD (1u << 22)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Verts {
 	Vert v[];

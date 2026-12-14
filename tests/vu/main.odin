@@ -2575,11 +2575,13 @@ main :: proc() {
 	unpacks_random()
 	// The shapes games sent to the general loop until they had fast loops:
 	// S-8 unsigned; V3-32, V2-16, V2-8 and V3-8 in MODE 2; V2-32 and V3-32
-	// under the write mask.
+	// under the write mask; V2-16 signed in MODE 1 (sotc); S-32 in MODE 0,
+	// V3-16 in MODE 1 (jak), V2-32 in MODE 1 (nt) and MODE 2 (gt4w).
 	unpacks_random([]Unpack_Pin{
 		{0x02, 0, 1}, {0x08, 2, 0}, {0x08, 2, 1}, {0x05, 2, 0}, {0x06, 2, 0}, {0x0a, 2, 0},
-		{0x14, 0, 0}, {0x14, 0, 1}, {0x18, 0, 0}, {0x18, 0, 1},
-	}, 1000)
+		{0x14, 0, 0}, {0x14, 0, 1}, {0x18, 0, 0}, {0x18, 0, 1}, {0x05, 1, 0},
+		{0x00, 0, 0}, {0x00, 0, 1}, {0x09, 1, 0}, {0x09, 1, 1}, {0x04, 1, 0}, {0x04, 2, 1},
+	}, 1700)
 	gif_paths()
 	gif_tte()
 	vif_dma()

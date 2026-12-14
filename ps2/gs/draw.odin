@@ -94,6 +94,8 @@ Ctx :: struct {
 	// A band worker draws the rows y of its band alone: (y >> BAND_SHIFT)
 	// % nband == band (band.odin). nband 0 or 1 draws every row.
 	band, nband:             u32,
+	// SCANMSK: 2 draws no even row, 3 no odd row, 0 or 1 every row.
+	scan:                    u32,
 }
 
 // Every GS register write lands here after gs_write stores it.
@@ -232,6 +234,7 @@ decode_ctx :: proc(prim: u64) -> (c: Ctx) #no_bounds_check {
 	sc := r[0x40 + n]
 	c.sx0, c.sx1 = i32(sc & 0x7ff), i32((sc >> 16) & 0x7ff)
 	c.sy0, c.sy1 = i32((sc >> 32) & 0x7ff), i32((sc >> 48) & 0x7ff)
+	c.scan = u32(r[GS_SCANMSK]) & 3
 	test := r[0x47 + n]
 	c.ate = test & 1 != 0
 	c.atst = u32(test >> 1) & 7
@@ -356,10 +359,11 @@ raster :: proc(c: ^Ctx, kind: u64, q: ^[3]Vertex) {
 	}
 }
 
-// Whether row y belongs to another band than c's (Ctx.band).
+// Whether row y belongs to another band than c's (Ctx.band), or SCANMSK
+// masks it (Ctx.scan).
 @(private)
-band_skip :: #force_inline proc "contextless" (c: ^Ctx, y: i32) -> bool {
-	return c.nband > 1 && (u32(y) >> BAND_SHIFT) % c.nband != c.band
+row_skip :: #force_inline proc "contextless" (c: ^Ctx, y: i32) -> bool {
+	return c.nband > 1 && (u32(y) >> BAND_SHIFT) % c.nband != c.band || c.scan >= 2 && u32(y) & 1 == c.scan - 2
 }
 
 // ------------------------------------------------------------ rasteriser
@@ -367,7 +371,7 @@ band_skip :: #force_inline proc "contextless" (c: ^Ctx, y: i32) -> bool {
 @(private)
 draw_point :: proc(c: ^Ctx, v: ^Vertex) {
 	x, y := i32(floor_f32(v.x)), i32(floor_f32(v.y))
-	if x < c.sx0 || x > c.sx1 || y < c.sy0 || y > c.sy1 || band_skip(c, y) {return}
+	if x < c.sx0 || x > c.sx1 || y < c.sy0 || y > c.sy1 || row_skip(c, y) {return}
 	u, tv, lod := tex_coord(c, {v.s, v.t, v.u, v.v}, v.q)
 	ctx_seek(c, y)
 	c.px(c, x, y, v.z, v.c, u, tv, lod, v.fog)
@@ -382,7 +386,7 @@ draw_line :: proc(c: ^Ctx, a, b: ^Vertex) {
 		v := lerp_vertex(a, b, f)
 		if !c.iip {v.c = b.c}
 		x, y := i32(floor_f32(v.x)), i32(floor_f32(v.y))
-		if x < c.sx0 || x > c.sx1 || y < c.sy0 || y > c.sy1 || band_skip(c, y) {continue}
+		if x < c.sx0 || x > c.sx1 || y < c.sy0 || y > c.sy1 || row_skip(c, y) {continue}
 		u, tv, lod := tex_coord(c, {v.s, v.t, v.u, v.v}, v.q)
 		ctx_seek(c, y)
 		c.px(c, x, y, v.z, v.c, u, tv, lod, v.fog)
@@ -539,7 +543,7 @@ draw_sprite :: proc(c: ^Ctx, a, b: ^Vertex) {
 	s, ok := sprite_span(c, a, b)
 	if !ok {return}
 	for y in s.py0 ..= s.py1 {
-		if band_skip(c, y) {continue}
+		if row_skip(c, y) {continue}
 		vv, tt := sprite_row(&s, y)
 		ctx_seek(c, y)
 		c.srow(c, &s, b, y, vv, tt)
@@ -700,7 +704,7 @@ draw_tri :: proc(c: ^Ctx, v0, v1, v2: ^Vertex) {
 			}
 			r.w += r.dx
 		}
-		if ks > ke || band_skip(c, y) {continue}
+		if ks > ke || row_skip(c, y) {continue}
 		// The weights at ks, exact, then stepped pixel by pixel as a walk
 		// from minx would have stepped them.
 		k := f64(ks)

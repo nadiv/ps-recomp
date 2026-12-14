@@ -168,7 +168,7 @@ window_size_apply :: proc() {
 		return
 	}
 	// TOUCH_UI: a phone's screen, to see its controls on.
-	if size := touch_custom.window; size != {} {
+	if size := core.touch_window; size != {} {
 		sdl.SetWindowSize(host.window, size.x, size.y)
 		return
 	}
@@ -252,7 +252,7 @@ window_event :: proc(w: sdl.WindowEvent) {
 		mouse_focus(false, w.timestamp)
 		when ODIN_PLATFORM_SUBTARGET == .Android {
 			// A finger lifted while the app is away is never reported.
-			touch_release()
+			core.touch_release()
 		}
 		if window.opts.pause_unfocused && !host.unpaced && !window.paused {
 			set_paused(true, true)
@@ -343,7 +343,7 @@ draw :: proc() {
 @(private = "file")
 overlays_draw :: proc() {
 	osd_pictures_draw()
-	if touch_ui {
+	if core.touch_ui {
 		pad_draw()
 	}
 	osd_draw()

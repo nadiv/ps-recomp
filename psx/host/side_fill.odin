@@ -8,6 +8,7 @@
 // next as the scene does, and the fill flickered between the two.
 package psx_host
 
+import "ps:core"
 import sdl "vendor:sdl2"
 
 // Whether the left and right edge of a 4:3 picture is a plain backdrop.
@@ -84,7 +85,7 @@ surround_level :: proc(d, n: i32) -> u32 {
 @(private)
 side_fill :: proc(texture: ^sdl.Texture, src: sdl.Rect, even: Side_Edges) -> sdl.Rect {
 	frame := canvas_4x3()
-	if !touch_ui || frame.x <= 0 || src.w <= 2 {
+	if !core.touch_ui || frame.x <= 0 || src.w <= 2 {
 		return src
 	}
 	area := src
