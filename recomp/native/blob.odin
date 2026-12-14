@@ -51,7 +51,10 @@ BLOB_MAGIC :: 0x4e525350 // "PSRN"
 // (blob_arch), its EE loads untested (Asm.fastmem).
 // 17: VU code lands Q and P at their cycles (ps2/vu Vu.pend, q_at, p_at),
 // its readers first, not by a countdown each pair.
-BLOB_VERSION :: 17
+// 18: the header ends with where the slow routines start (0 on wasm32) and
+// the count of shared routines (Asm.shared), whose offsets follow the fault
+// table: perf_map names them.
+BLOB_VERSION :: 18
 
 // core/native.odin's Native_Kind.
 Span_Kind :: enum u32 {
@@ -110,7 +113,8 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 		append(b, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
 	}
 	outside := a.ram.outside if len(a.faults) > 0 else 0
-	for v in ([?]u32{BLOB_MAGIC, BLOB_VERSION, blob_arch(a.arch), u32(len(a.imports)), u32(len(funcs)), u32(len(ovls)), u32(len(interp)), u32(len(spans)), u32(n_ranges), u32(len(pool)), u32(len(code)), u32(imports_at), u32(len(a.faults)), outside}) {
+	routines := u32(code_offset(a, a.routines)) if a.arch != .Wasm32 else 0
+	for v in ([?]u32{BLOB_MAGIC, BLOB_VERSION, blob_arch(a.arch), u32(len(a.imports)), u32(len(funcs)), u32(len(ovls)), u32(len(interp)), u32(len(spans)), u32(n_ranges), u32(len(pool)), u32(len(code)), u32(imports_at), u32(len(a.faults)), outside, routines, u32(len(a.shared))}) {
 		put(&b, v)
 	}
 	for name in a.imports {
@@ -157,6 +161,8 @@ make_blob :: proc(a: ^Asm, funcs: []Blob_Func, ovls: []Blob_Ovl, spans: []Blob_S
 		put(&b, u32(a.labels[f.slow]))
 		put(&b, u32(code_offset(a, f.done) - site))
 	}
+	// The shared routines' offsets, rising (emit_shared binds them in turn).
+	for s in a.shared {put(&b, u32(a.labels[s.at]))}
 	append(&b, ..code)
 	return b[:]
 }
