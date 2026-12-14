@@ -20,6 +20,13 @@ forced_players: int
 @(private)
 input_poll :: proc() {
 	ps := core.input_poll(u64(frame))
+	// The touch pad is player 1's.
+	if core.touch_ui {
+		left, right := core.touch_tilts()
+		ps[0].buttons += core.touch_held()
+		ps[0].left = core.stronger(ps[0].left, left)
+		ps[0].right = core.stronger(ps[0].right, right)
+	}
 	inputs: [iop.MAX_PLAYERS]core.Net_Input
 	for &in_, i in inputs {
 		p := ps[i]

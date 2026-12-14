@@ -7,7 +7,6 @@ package ps2_cpu
 
 import "base:intrinsics"
 import "core:fmt"
-import "core:os"
 import "ps:core"
 import r5900 "../r5900"
 
@@ -506,7 +505,7 @@ fatal :: proc(format: string, args: ..any) -> ! {
 	flat_print()
 	core.learn_report()
 	core.compat_report(msg)
-	os.exit(1)
+	core.exit(1, fmt.tprint("ee:", msg))
 }
 
 // The distinct addresses logged per kind of unmapped access (read, write);

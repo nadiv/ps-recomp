@@ -8,6 +8,9 @@ import sdl "vendor:sdl2"
 
 HW :: false
 
+census_on: bool
+census_print :: proc() {}
+
 hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	fmt.eprintln("gs: no GPU GS on wasm")
 	return false

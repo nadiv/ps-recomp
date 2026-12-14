@@ -209,6 +209,22 @@ PROGRAMS := [?][]u32 {
 		lower_op(IBGEZ, 0, 0, 4, 2), NOP_U, lower_op(IADDIU, 0, 11, 0, 1), NOP_U, lower_op(IADDIU, 0, 12, 0, 1), NOP_U,
 		lower_sp(MFIR, 0b0110, 4, 4), NOP_U, NOP_L, NOP_U | E_BIT, NOP_L, NOP_U,
 	},
+	// MFIR and MFP with each dest mask, over the random old value: MFIR
+	// vf<d> = vi<d>, MFP vf<15 + d> = P, for d in 1 to 15. The compiled ops
+	// merge the dest lanes into the old quadword and store it whole.
+	{
+		lower_sp(MFIR, 1, 1, 1), NOP_U, lower_sp(MFIR, 2, 2, 2), NOP_U, lower_sp(MFIR, 3, 3, 3), NOP_U,
+		lower_sp(MFIR, 4, 4, 4), NOP_U, lower_sp(MFIR, 5, 5, 5), NOP_U, lower_sp(MFIR, 6, 6, 6), NOP_U,
+		lower_sp(MFIR, 7, 7, 7), NOP_U, lower_sp(MFIR, 8, 8, 8), NOP_U, lower_sp(MFIR, 9, 9, 9), NOP_U,
+		lower_sp(MFIR, 10, 10, 10), NOP_U, lower_sp(MFIR, 11, 11, 11), NOP_U, lower_sp(MFIR, 12, 12, 12), NOP_U,
+		lower_sp(MFIR, 13, 13, 13), NOP_U, lower_sp(MFIR, 14, 14, 14), NOP_U, lower_sp(MFIR, 15, 15, 15), NOP_U,
+		lower_sp(MFP, 1, 16, 0), NOP_U, lower_sp(MFP, 2, 17, 0), NOP_U, lower_sp(MFP, 3, 18, 0), NOP_U,
+		lower_sp(MFP, 4, 19, 0), NOP_U, lower_sp(MFP, 5, 20, 0), NOP_U, lower_sp(MFP, 6, 21, 0), NOP_U,
+		lower_sp(MFP, 7, 22, 0), NOP_U, lower_sp(MFP, 8, 23, 0), NOP_U, lower_sp(MFP, 9, 24, 0), NOP_U,
+		lower_sp(MFP, 10, 25, 0), NOP_U, lower_sp(MFP, 11, 26, 0), NOP_U, lower_sp(MFP, 12, 27, 0), NOP_U,
+		lower_sp(MFP, 13, 28, 0), NOP_U, lower_sp(MFP, 14, 29, 0), NOP_U, lower_sp(MFP, 15, 30, 0), NOP_U,
+		NOP_L, NOP_U | E_BIT, NOP_L, NOP_U,
+	},
 }
 // The DIV family's status bits. DIV vf1.x / vf0.x (I or D) with ADD; SQRT
 // vf1.y with MULq, then RSQRT vf2.z / vf0.y (I or D) with MAX, which
@@ -369,6 +385,27 @@ LATE_BRANCH := []u32 {
 LATE_MAC_PCS := []u32{0, 0x08, 0x10, 0x18}
 LATE_CLIP_PCS := []u32{0, 0x08, 0x10, 0x20}
 LATE_BRANCH_PCS := []u32{0, 0x18, 0x20, 0x28}
+// A B's delay slot whose fall-through reads MAC. From 0 the B at pair 2
+// jumps to pair 6, whose reads need what the slot shifts; the fall-through
+// at pair 4 needs another depth, which only a run that enters the slot
+// another way needs: from 0x58 the B at pair 12 jumps into the slot.
+LATE_BRANCH_FALL := []u32 {
+	VI15, upper(ADD, 3, 1, 2),
+	NOP_L, upper(MUL, 4, 1, 2),
+	lower_op(B, 0, 0, 0, 3), upper(ADD, 5, 1, 1),
+	NOP_L, NOP_U,
+	fmand(3), NOP_U | E_BIT,
+	NOP_L, NOP_U,
+	NOP_L, NOP_U,
+	fmand(5), NOP_U,
+	fmand(6), NOP_U,
+	fmand(7), NOP_U | E_BIT,
+	NOP_L, NOP_U,
+	VI15, upper(ADD, 3, 1, 2),
+	lower_op(B, 0, 0, 0, 0x7f6), upper(MUL, 4, 1, 2),
+	NOP_L, upper(ADD, 5, 1, 1),
+}
+LATE_BRANCH_FALL_PCS := []u32{0, 0x18, 0x30, 0x58}
 
 // Q latency: DIV and SQRT write Q 7 pairs after issue, RSQRT 13; MULq
 // vf<n>, vf2 reads it. DIV vf0.w / vf1.x, SQRT vf1.y, RSQRT vf0.w / vf1.w.
@@ -703,6 +740,81 @@ FIX := []u32 {
 	NOP_L, NOP_U,
 }
 
+// IAND vi d = vi s & vi t.
+iand :: proc "contextless" (d, s, t: u32) -> u32 {return lower_op(0x40, 0, t, s, d << 6 | 0x34)}
+
+// An IBNE chain three pairs apart, as SotC's Vu1_89 has one: each branch
+// after the first holds the one before and its delay slot in its window,
+// so fix_branches works its VI delay out only on the path that falls
+// through every branch there. Entered at 0, nine laps (the loop's IBNE
+// sees vi14 before its add): lap L takes the first on L&1, the second on
+// L&2 and the third on L&4, each a branch taken on some laps and not on
+// the rest. The second and third read a VI the pair before them adds 1
+// to, which they must not see: with it the second would be taken on
+// every lap and the third too. Delay slots add 1, 2 and 4 to vi3; vi6
+// counts the laps through all three.
+FIX_CHAIN := []u32 {
+	lower_op(IADDIU, 0, 14, 0, 0), NOP_U,
+	lower_op(IADDIU, 0, 15, 0, 8), NOP_U,
+	lower_op(IADDIU, 0, 13, 0, 1), NOP_U,
+	lower_op(IADDIU, 0, 12, 0, 2), NOP_U,
+	lower_op(IADDIU, 0, 11, 0, 4), NOP_U, // 0x20
+	NOP_L, NOP_U,
+	iand(8, 14, 13), NOP_U, // 0x30, the loop
+	iand(9, 14, 12), NOP_U,
+	iand(10, 14, 11), NOP_U, // 0x40
+	NOP_L, NOP_U,
+	NOP_L, NOP_U, // 0x50
+	NOP_L, NOP_U,
+	NOP_L, NOP_U, // 0x60
+	lower_op(IBNE, 0, 8, 0, 8), NOP_U, // to 0xb0
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U, // 0x70
+	lower_op(IADDIU, 0, 9, 9, 1), NOP_U,
+	lower_op(IBNE, 0, 9, 0, 5), NOP_U, // 0x80, to 0xb0
+	lower_op(IADDIU, 0, 3, 3, 2), NOP_U,
+	lower_op(IADDIU, 0, 10, 10, 1), NOP_U, // 0x90
+	lower_op(IBNE, 0, 10, 0, 2), NOP_U, // to 0xb0
+	lower_op(IADDIU, 0, 3, 3, 4), NOP_U, // 0xa0
+	lower_op(IADDIU, 0, 6, 6, 1), NOP_U,
+	lower_op(IADDIU, 0, 14, 14, 1), NOP_U, // 0xb0
+	lower_op(IBNE, 0, 14, 15, 0x7ee), NOP_U, // to 0x30
+	NOP_L, NOP_U, // 0xc0
+	NOP_L, NOP_U | E_BIT,
+	NOP_L, NOP_U,
+}
+
+// A branch whose window holds a jump target, which fix_branches must
+// refuse: the IBEQ at 0x40 (taken on lap 3 alone) skips the IADDIU vi1 at
+// 0x50 to the one at 0x58. The IBEQ vi1, vi13 (3) at 0x60 sees neither
+// add on either path, so it sees the lap and is taken on lap 3 alone.
+// Worked out as if it fell through, it would compare the vi1 saved at
+// 0x50, last on lap 2, and not be taken. Entered at 0, seven laps (the
+// loop's IBNE sees vi14 before its add); vi6 counts the laps the 0x60
+// branch is not taken.
+FIX_INTO := []u32 {
+	lower_op(IADDIU, 0, 14, 0, 0), NOP_U,
+	lower_op(IADDIU, 0, 15, 0, 6), NOP_U,
+	lower_op(IADDIU, 0, 13, 0, 3), NOP_U,
+	lower_op(IADDIU, 0, 1, 0, 0), NOP_U,
+	NOP_L, NOP_U, // 0x20
+	NOP_L, NOP_U,
+	lower_op(IADDIU, 0, 1, 14, 0), NOP_U, // 0x30, the loop
+	NOP_L, NOP_U,
+	lower_op(IBEQ, 0, 14, 13, 2), NOP_U, // 0x40, to 0x58
+	lower_op(IADDIU, 0, 3, 3, 1), NOP_U,
+	lower_op(IADDIU, 0, 1, 1, 1), NOP_U, // 0x50
+	lower_op(IADDIU, 0, 1, 1, 2), NOP_U,
+	lower_op(IBEQ, 0, 1, 13, 2), NOP_U, // 0x60, to 0x78
+	lower_op(IADDIU, 0, 5, 5, 1), NOP_U,
+	lower_op(IADDIU, 0, 6, 6, 1), NOP_U, // 0x70
+	lower_op(IADDIU, 0, 14, 14, 1), NOP_U,
+	NOP_L, NOP_U, // 0x80
+	lower_op(IBNE, 0, 14, 15, 0x7f4), NOP_U, // to 0x30
+	NOP_L, NOP_U, // 0x90
+	NOP_L, NOP_U | E_BIT,
+	NOP_L, NOP_U,
+}
+
 // Round toward zero (recomp/vu round_zero_span): 27 add and mul ops to
 // one each of DIV, ITOF and ESADD, so the span runs its add and mul in
 // RZ and those three in round to nearest. MADD, MSUB and OPMSUB take the
@@ -860,7 +972,7 @@ programs :: proc() -> (progs: [dynamic]Prog) {
 	// entered at each pc.
 	late := [?]struct {
 		words, pcs: []u32,
-	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FS_DEPTH, FS_DEPTH_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}}
+	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {LATE_BRANCH_FALL, LATE_BRANCH_FALL_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FS_DEPTH, FS_DEPTH_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}, {FIX_CHAIN, AT_0}, {FIX_INTO, AT_0}}
 	for l in late {
 		for u in vu.Unit {append(&progs, Prog{l.words, u, nil, l.pcs, nil}, Prog{l.words, u, l.pcs, l.pcs, nil})}
 	}

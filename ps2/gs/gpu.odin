@@ -110,9 +110,11 @@ Hw_State :: struct {
 // frame and depth buffers share a page while depth is written, so the
 // depth store can change the frame bits prim.frag read before it, and
 // prim.frag reads them again for the frame's store (store_old flips the
-// bits that change from what it is given).
+// bits that change from what it is given). SCAN, bit 21: SCANMSK masks
+// the rows of one parity, the odd rows with SCAN_ODD (bit 22), else the
+// even rows.
 @(private)
-Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP, ZFB = 20}
+Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP, ZFB = 20, SCAN, SCAN_ODD}
 // Hw_State.flags bits 16-18, past Hw_Flag: bit 16 is set when the texture
 // is a texture pack's replacement (texpack.odin), read from tpack.buf at
 // dec; bits 17-18 are its k, 2^k times the texture's size a side.
@@ -144,6 +146,17 @@ snap_mut: int = #config(SNAP_MUT, 0)
 // takes the frame block past pw_px's right edge as marked.
 @(private)
 pw_mut: int = #config(PW_MUT, 0)
+// The mutant of the column masks for tests/gs_hw, which must fail under
+// each: 1 marks and tests whole blocks (geo_cols), 2 drops the last column
+// a texture's box reaches on each page when it reaches more than one
+// (tex_box_spans).
+@(private)
+col_mut: int = #config(COL_MUT, 0)
+// The mutant of box_axis's narrow region repeat for tests/gs_hw, which must
+// fail under each: 1 takes the wide box (next power of two), 2 maps the
+// box's two ends alone.
+@(private)
+region_mut: int = #config(REGION_MUT, 0)
 @(private)
 PACK_MASK :: 7 << PACK_SHIFT
 
@@ -399,28 +412,30 @@ hw: struct {
 	// page's words written since its last copy (all of them until the first
 	// copy): a page's copy is current for a read of none of them, as a
 	// PSMT4HL texture's read of the top byte of a PSMZ24 buffer drawn since.
-	// snap_wblk holds, the same way, the page's blocks (a bit by block
-	// number) written since its last copy: a copy is current too for a read
-	// of none of them, as a sprite's read of the half of a page an earlier
-	// sprite of a downscale did not draw. snap_rblk holds the blocks the
-	// primitive hw_snap is called for reads, set by tex_box_spans and
-	// cleared by hw_snap for each page it visits.
+	// snap_wblk holds, the same way, the page's columns (geo_cols: 64
+	// bytes, a quarter of a block, the same bytes in every format) written
+	// since its last copy: a copy is current too for a read of none of them,
+	// as a sprite's read of the half of a page an earlier sprite of a
+	// downscale did not draw, or a channel shuffle's read of the rows of a
+	// block the sprites before it in the pass did not draw. snap_rblk holds
+	// the columns the primitive hw_snap is called for reads, set by
+	// tex_box_spans and cleared by hw_snap for each page it visits.
 	snap:                core.Vk_Buf,
 	snap_wbits:          [PAGES]u32,
-	snap_wblk:           [PAGES]u32,
-	snap_rblk:           [PAGES]u32,
-	// A primitive whose texture blocks miss every block it writes reads
+	snap_wblk:           [PAGES]u128,
+	snap_rblk:           [PAGES]u128,
+	// A primitive whose texture columns miss every column it writes reads
 	// local memory in place of hw.snap (snap_direct). dirty_blk holds the
-	// blocks of each page drawn since the last barrier, valid for the pages
-	// of wblk_on; dread_blk the blocks read that way since the last
+	// columns of each page drawn since the last barrier, valid for the
+	// pages of wblk_on; dread_blk the columns read that way since the last
 	// barrier, valid for the pages of dread, which a later primitive writing
 	// one of them splits the pass for. dpend_blk and dpend hold the current
 	// primitive's reads until hw_draw has made its own splits.
-	dirty_blk:           [PAGES]u32,
+	dirty_blk:           [PAGES]u128,
 	wblk_on:             Page_Set,
-	dread_blk:           [PAGES]u32,
+	dread_blk:           [PAGES]u128,
 	dread:               Page_Set,
-	dpend_blk:           [PAGES]u32,
+	dpend_blk:           [PAGES]u128,
 	dpend:               Page_Set,
 	// dsince: pages read in place since hw.snap last copied them. A copy
 	// of one moves it to snap_only: the in-place read only put the copy
@@ -547,6 +562,7 @@ hw_init :: proc(win: ^sdl.Window, scale: u32) -> bool {
 	hw.decode = core.vk_compute_pipeline(#load("shaders/decode.comp.spv"), hw.comp_layout)
 	hw.fsr = core.vk_compute_pipeline(#load("shaders/fsr.comp.spv"), hw.comp_layout)
 	hw.fsr_on = core.env("UPSCALER") == "fsr1"
+	census_on = core.env("GS_CENSUS") == "1"
 	fsr_format := core.vkc.swap_fmt == .R8G8B8A8_UNORM || core.vkc.swap_fmt == .B8G8R8A8_UNORM
 	if hw.fsr_on && win != nil && !fsr_format {
 		fmt.eprintfln("gs: FSR 1 does not support swapchain format %v; using linear scaling", core.vkc.swap_fmt)
@@ -647,6 +663,7 @@ hw_begin_slot :: proc() {
 	s := &hw.slots[hw.cur]
 	core.vk_begin(s.cmd, s.fence)
 	s.nverts, s.nstates, s.ncluts, s.nup, s.njobs, s.nlists = 0, 0, 0, 0, 0, 0
+	if census_on {cz.vd[hw.cur], cz.p.sidx = 0, max(u32)}
 	hw_clut_open()
 	hw.batch = 0
 	hw.clip = CLIP_EMPTY
@@ -660,6 +677,7 @@ hw_begin_slot :: proc() {
 @(private)
 hw_end_render :: proc() {
 	if hw.rendering {
+		if census_on {census_pass()}
 		vk.CmdEndRendering(hw.slots[hw.cur].cmd)
 		hw.rendering = false
 	}
@@ -922,6 +940,10 @@ hw_flush_upload_run :: proc() {
 	}
 	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
 	pages_write(span)
+	if census_on {
+		census_wb(.Upload, span)
+		census_stale(span)
+	}
 	if tex_hook_on {tdump_flushed(span)}
 	// An upload no queued work touches runs now, ahead of the open pass's
 	// draws and CLUT loads (recorded at hw_close_pass), and the pass goes on.
@@ -979,6 +1001,7 @@ hw_download :: proc() {
 hw_download_layer :: proc(layer: u32, out: []u8) {
 	size :: VRAM_WORDS * 4
 	assert(len(out) == size)
+	if census_on {census_wb(.Read, {0, PAGES})}
 	if hw.down.size == 0 {
 		hw.down = core.vk_buf_create(size, {.TRANSFER_DST}, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
 	}
@@ -1030,6 +1053,11 @@ hw_copy :: proc(sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h: u32) {
 	op: Op
 	pages_mark(&op.src, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
 	pages_mark(&op.dst, dst)
+	if census_on {
+		census_wb(.Copy, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
+		census_wb(.Copy, dst)
+		census_stale(dst)
+	}
 	pages_write(dst)
 	hw_dispatch(hw.copy, &pc, (w + 7) / 8, (h + 7) / 8, &op)
 }
@@ -1091,6 +1119,7 @@ hw_clut :: proc(cpsm, cbp, cbw, cou, cov: u32, csm2: bool, n, base: u32) {
 	// The load runs ahead of the open pass's draws (hw_close_pass): end the
 	// pass first if one of them drew into its source.
 	if n != 0 && pages_hit(&hw.dirty, src) {hw_split()}
+	if census_on && n != 0 {census_wb(.Clut, src)}
 	hw_clut_dispatch(cpsm, cbp, cbw, cou, cov, csm2, n, base, true)
 	if n != 0 {pages_mark(&hw.clut_src, src)} // after: an overflow in the dispatch opens a new run
 	hw.clut_key, hw.clut_seq = key, hw.seq
@@ -1358,7 +1387,11 @@ tex_spans :: proc(t: ^Tex) -> (spans: [7][2]u32, n: int) {
 // of i from 0 up, every i & lo lies within the bits of a1 under the mask, so
 // texels hi to ((next_pow2(a1 + 1) - 1) & lo) | hi; a box past 0 on the low
 // side reaches any bit of the mask, every texel up to the last tex_spans
-// takes.
+// takes. A box narrower than REGION_EXACT texels takes the least and most
+// texel its coordinates map to instead (a channel shuffle's 8 or 16).
+@(private)
+REGION_EXACT :: 64
+
 @(private)
 box_axis :: proc(a0, a1: i32, wm, size, lo, hi: u32) -> (r: [2][2]i32, n: int) {
 	s := i32(size)
@@ -1375,6 +1408,15 @@ box_axis :: proc(a0, a1: i32, wm, size, lo, hi: u32) -> (r: [2][2]i32, n: int) {
 		return {{0, max(s - 1, i32(hi))}, {}}, 1 // an empty region: GLSL leaves clamp's result undefined
 	}
 	if a0 < 0 {return {{0, max(s - 1, i32(lo | hi))}, {}}, 1}
+	if a1 - a0 < REGION_EXACT && region_mut != 1 {
+		r0, r1 := max(i32), i32(-1)
+		for i in a0 ..= a1 {
+			if region_mut == 2 && i != a0 && i != a1 {continue}
+			x := i32(u32(i) & lo | hi)
+			r0, r1 = min(r0, x), max(r1, x)
+		}
+		return {{r0, r1}, {}}, 1
+	}
 	m := u32(math.next_power_of_two(int(a1) + 1) - 1)
 	return {{i32(hi), i32(m & lo | hi)}, {}}, 1
 }
@@ -1399,7 +1441,9 @@ tex_one_level :: proc(c: ^Ctx) -> (lv: u32, one: bool) {
 // The pages of the level a primitive of kind samples (tex_one_level), for
 // hw_snap: the box of its vertices' texture coordinates at that level, one
 // texel wider each way (bilinear's second tap, the interpolation's
-// rounding), under the texture's wrap, as one span per row of pages and
+// rounding), or with MMAG and MMIN both nearest a sixteenth of a texel
+// wider (a sample's floor, the interpolation's rounding), under the
+// texture's wrap, as one span per row of pages and
 // range of columns. Perspective interpolation with every Q above 0 keeps
 // each sample's coordinates inside that box; a sprite divides both corners
 // by its second vertex's Q (hw_draw). ok is false where the box bounds
@@ -1436,8 +1480,15 @@ tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: b
 	lo, hi = lo / f32(u32(1) << lv), hi / f32(u32(1) << lv)
 	BIG :: f32(1 << 20)
 	if !(lo.x > -BIG && lo.y > -BIG && hi.x < BIG && hi.y < BIG) {return}
-	xs, nx := box_axis(i32(floor_f32(lo.x)) - 1, i32(floor_f32(hi.x)) + 1, t.wms, w, minu, maxu)
-	ys, ny := box_axis(i32(floor_f32(lo.y)) - 1, i32(floor_f32(hi.y)) + 1, t.wmt, h, minv, maxv)
+	// Nearest reads the texel a sample lies in, the sample inside the box;
+	// bilinear the one past it too, and its rounding the one before.
+	b0, b1 := [2]i32{i32(floor_f32(lo.x)) - 1, i32(floor_f32(lo.y)) - 1}, [2]i32{i32(floor_f32(hi.x)) + 1, i32(floor_f32(hi.y)) + 1}
+	if !t.bilinear && t.mmin != 1 && t.mmin < 4 {
+		E :: f32(1) / 16
+		b0, b1 = {i32(floor_f32(lo.x - E)), i32(floor_f32(lo.y - E))}, {i32(floor_f32(hi.x + E)), i32(floor_f32(hi.y + E))}
+	}
+	xs, nx := box_axis(b0.x, b1.x, t.wms, w, minu, maxu)
+	ys, ny := box_axis(b0.y, b1.y, t.wmt, h, minv, maxv)
 	pw, ph := page_dims(t.psm)
 	per_row := bw
 	if t.psm == PSMT8 || t.psm == PSMT4 {per_row >>= 1}
@@ -1454,14 +1505,16 @@ tex_box_spans :: proc(c: ^Ctx, kind: u64, spans: ^[128][2]u32) -> (n: int, ok: b
 			}
 		}
 	}
-	// The blocks the box reaches in each page, for hw_snap.
+	// The columns the box reaches in each page, for hw_snap.
+	colh := u32(1) << (page_geo[t.psm & 63].chs - 2)
 	for y in ys[:ny] {
 		for py in u32(y[0]) / ph ..= u32(y[1]) / ph {
 			ly0, ly1 := max(u32(y[0]), py * ph) - py * ph, min(u32(y[1]) - py * ph, ph - 1)
+			if col_mut == 2 && ly1 &~ (colh - 1) > ly0 {ly1 = ly1 &~ (colh - 1) - 1}
 			for x in xs[:nx] {
 				for px in u32(x[0]) / pw ..= u32(x[1]) / pw {
 					lx0, lx1 := max(u32(x[0]), px * pw) - px * pw, min(u32(x[1]) - px * pw, pw - 1)
-					hw.snap_rblk[(bp / 32 + py * per_row + px) % PAGES] |= page_blocks(t.psm, lx0, ly0, lx1, ly1)
+					hw.snap_rblk[(bp / 32 + py * per_row + px) % PAGES] |= page_colmask(t.psm, lx0, ly0, lx1, ly1)
 				}
 			}
 		}
@@ -1477,22 +1530,22 @@ spans_union :: proc(spans: [][2]u32) -> [2]u32 {
 	return {lo, min(hi - lo, PAGES)}
 }
 
-// The blocks pixels (x0, y0)..(x1, y1) of a buffer at block bp, bw 64-pixel
-// units wide, lie in: in each row of pages, the pages its columns reach
-// (one more when bp is not page-aligned, as in page_span), or every block of
-// the rows' pages when it runs past the buffer's width. Without test, mark
-// them written at hw.seq in the word bits `bits` (box_page) and return
-// false; with it, whether one of them is among test's blocks, on the pages
-// of on when given.
+// The columns pixels (x0, y0)..(x1, y1) of a buffer at block bp, bw 64-pixel
+// units wide, lie in: in each row of pages, the pages its block columns
+// reach (one more when bp is not page-aligned, as in page_span), or every
+// column of the rows' pages when it runs past the buffer's width. Without
+// test, mark them written at hw.seq in the word bits `bits` (box_page) and
+// return false; with it, whether one of them is among test's columns, on
+// the pages of on when given.
 @(private)
-box_visit :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32, test: ^[PAGES]u32 = nil, on: ^Page_Set = nil) -> bool {
+box_visit :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32, test: ^[PAGES]u128 = nil, on: ^Page_Set = nil) -> bool {
 	g := page_geo[psm & 63]
 	pw, ph := u32(1) << g.pws, u32(1) << g.phs
 	per_row := bw * 64 >> g.pws
 	if x1 >= bw * 64 || per_row == 0 {
 		s := page_span(psm, bp, bw, y0, y1)
 		for i in 0 ..< s[1] {
-			if box_page((s[0] + i) % PAGES, ~u32(0), bits, test, on) {return true}
+			if box_page((s[0] + i) % PAGES, ~u128(0), bits, test, on) {return true}
 		}
 		return false
 	}
@@ -1501,23 +1554,23 @@ box_visit :: proc(psm, bp, bw, x0, y0, x1, y1, bits: u32, test: ^[PAGES]u32 = ni
 		first := bp / 32 + py * per_row + x0 >> g.pws
 		for i in 0 ..< n {
 			// Off a page's start a buffer's blocks straddle two pages.
-			blk := ~u32(0)
+			cols := ~u128(0)
 			if bp % 32 == 0 {
 				px := x0 >> g.pws + i
-				blk = geo_blocks(g, max(x0, px * pw) - px * pw, max(y0, py * ph) - py * ph, min(x1 - px * pw, pw - 1), min(y1 - py * ph, ph - 1))
+				cols = geo_cols(g, max(x0, px * pw) - px * pw, max(y0, py * ph) - py * ph, min(x1 - px * pw, pw - 1), min(y1 - py * ph, ph - 1))
 			}
-			if box_page((first + i) % PAGES, blk, bits, test, on) {return true}
+			if box_page((first + i) % PAGES, cols, bits, test, on) {return true}
 		}
 	}
 	return false
 }
 
-// box_visit's step for blocks blk of page p.
+// box_visit's step for columns blk of page p.
 @(private)
-box_page :: #force_inline proc(p, blk, bits: u32, test: ^[PAGES]u32, on: ^Page_Set) -> bool {
+box_page :: #force_inline proc(p: u32, blk: u128, bits: u32, test: ^[PAGES]u128, on: ^Page_Set) -> bool {
 	bit := u64(1) << (p % 64)
 	if test != nil {
-		b := direct_mut == 1 ? ~u32(0) : blk
+		b := direct_mut == 1 ? ~u128(0) : blk
 		return (on == nil || on[p / 64] & bit != 0) && test[p] & b != 0
 	}
 	hw.page_seq[p] = hw.seq
@@ -1540,6 +1593,13 @@ page_blocks :: proc(psm, x0, y0, x1, y1: u32) -> u32 {
 	return geo_blocks(page_geo[psm & 63], x0, y0, x1, y1)
 }
 
+// The columns of a page holding its pixels (x0, y0)..(x1, y1), page-relative,
+// in format psm (geo_cols).
+@(private)
+page_colmask :: proc(psm, x0, y0, x1, y1: u32) -> u128 {
+	return geo_cols(page_geo[psm & 63], x0, y0, x1, y1)
+}
+
 // A format's page and block shape, as page_dims and page_blocks give it:
 // pages 1 << pws by 1 << phs pixels, blocks 1 << cws by 1 << chs, laid out
 // as layout (0 block32, 1 block16, 2 block16s), the block numbers xor 24
@@ -1557,6 +1617,13 @@ Page_Geo :: struct {
 page_geo: [64]Page_Geo
 @(private)
 page_rows, page_cols: [3][8][8]u32
+// col_nib[m]: the bits of byte m spread one to a nibble, each 0xf (block b's
+// 4 columns at bits 4 * b on). col_reps[c0][c1]: columns c0..c1 of every
+// block.
+@(private)
+col_nib: [256]u32
+@(private)
+col_reps: [4][4]u128
 
 @(private, init)
 page_geo_init :: proc "contextless" () {
@@ -1581,6 +1648,44 @@ page_geo_init :: proc "contextless" () {
 			}
 		}
 	}
+	for m in u32(0) ..< 256 {
+		for b in u32(0) ..< 8 {
+			if m >> b & 1 != 0 {col_nib[m] |= 0xf << (4 * b)}
+		}
+	}
+	for c0 in u32(0) ..< 4 {
+		for c1 in c0 ..< 4 {
+			nib := u128((u32(2) << c1) - (u32(1) << c0))
+			for b in u32(0) ..< 32 {col_reps[c0][c1] |= nib << (4 * b)}
+		}
+	}
+}
+
+// A page's columns, 4 bits a block (bit 4 * b + c for column c of block b),
+// holding its pixels (x0, y0)..(x1, y1), page-relative, in a format of shape
+// g. Column c of a block is its rows c * h / 4 to (c + 1) * h / 4 - 1, h
+// the block's height: bytes 64 * c to 64 * c + 63 of the block in every
+// format, so a column written in one format is the same column read in
+// another (a PSMT8 read of a PSMCT32 frame's bytes).
+@(private)
+geo_cols :: #force_inline proc "contextless" (g: Page_Geo, x0, y0, x1, y1: u32) -> u128 {
+	if x0 == 0 && y0 == 0 && x1 >= (u32(1) << g.pws) - 1 && y1 >= (u32(1) << g.phs) - 1 {return ~u128(0)}
+	if col_mut == 1 {return col_spread(geo_blocks(g, x0, y0, x1, y1))}
+	cs := g.chs - 2
+	bh := u32(1) << g.chs
+	r0, r1 := y0 >> g.chs, y1 >> g.chs
+	c0, c1 := (y0 >> cs) & 3, (y1 >> cs) & 3
+	if r0 == r1 {return col_spread(geo_blocks(g, x0, y0, x1, y1)) & col_reps[c0][c1]}
+	m := col_spread(geo_blocks(g, x0, y0, x1, r0 * bh + bh - 1)) & col_reps[c0][3]
+	m |= col_spread(geo_blocks(g, x0, r1 * bh, x1, y1)) & col_reps[0][c1]
+	if r1 > r0 + 1 {m |= col_spread(geo_blocks(g, x0, r0 * bh + bh, x1, r1 * bh - 1))}
+	return m
+}
+
+// Blocks m (a bit by block number) as all 4 columns of each (geo_cols).
+@(private)
+col_spread :: #force_inline proc "contextless" (m: u32) -> u128 {
+	return u128(col_nib[m & 0xff]) | u128(col_nib[m >> 8 & 0xff]) << 32 | u128(col_nib[m >> 16 & 0xff]) << 64 | u128(col_nib[m >> 24]) << 96
 }
 
 // page_blocks for a format of shape g.
@@ -1623,15 +1728,17 @@ tex_rbits :: proc(psm: u32) -> u32 {
 }
 
 // Mark the pages a primitive (its final vertices) writes, at a new seq: its
-// bounding box a pixel wider each way (a superset at any scale), inside the
-// scissor, in the frame and, when the state writes depth, the depth buffer.
-// A NaN bound keeps the scissor's.
+// bounding box a pixel wider each way (a superset at any scale), or for an
+// axis-aligned quad (rect: a sprite or a point) the pixels it covers
+// (clip_cover), inside the scissor, in the frame and, when the state writes
+// depth, the depth buffer. A NaN bound keeps the scissor's.
 @(private)
-prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
+prim_write :: proc(c: ^Ctx, vs: []Hw_Vert, rect: bool) {
 	lo, hi := [2]f32{vs[0].x, vs[0].y}, [2]f32{vs[0].x, vs[0].y}
 	for v in vs[1:] {lo, hi = linalg.min(lo, [2]f32{v.x, v.y}), linalg.max(hi, [2]f32{v.x, v.y})}
 	hw.seq += 1
 	b, ok := clip_box(c, lo, hi, 1)
+	if rect {b, ok = clip_cover(c, lo, hi)}
 	if !ok {return}
 	zw := hw.z_pages[1] != 0
 	full := b[2] >= c.fbw * 64
@@ -1643,15 +1750,18 @@ prim_write :: proc(c: ^Ctx, vs: []Hw_Vert) {
 			return
 		}
 	}
-	// box_visit marks whole blocks: the pixels of the box's blocks, in the
-	// frame and with depth in the depth buffer, bound what it marks.
+	// box_visit marks whole columns, a block wide and a quarter of its rows
+	// high: the pixels of the box's columns, in the frame and with depth in
+	// the depth buffer, bound what it marks.
 	f := page_geo[c.fpsm & 63]
-	px = {b[0] >> f.cws << f.cws, b[1] >> f.chs << f.chs, ((b[2] >> f.cws + 1) << f.cws) - 1, ((b[3] >> f.chs + 1) << f.chs) - 1}
+	fr := f.chs - 2
+	px = {b[0] >> f.cws << f.cws, b[1] >> fr << fr, ((b[2] >> f.cws + 1) << f.cws) - 1, ((b[3] >> fr + 1) << fr) - 1}
 	if pw_mut == 2 {px[2] += 1 << f.cws}
 	if zw {
 		z := page_geo[c.zpsm & 63]
-		px[0], px[1] = max(px[0], b[0] >> z.cws << z.cws), max(px[1], b[1] >> z.chs << z.chs)
-		px[2], px[3] = min(px[2], ((b[2] >> z.cws + 1) << z.cws) - 1), min(px[3], ((b[3] >> z.chs + 1) << z.chs) - 1)
+		zr := z.chs - 2
+		px[0], px[1] = max(px[0], b[0] >> z.cws << z.cws), max(px[1], b[1] >> zr << zr)
+		px[2], px[3] = min(px[2], ((b[2] >> z.cws + 1) << z.cws) - 1), min(px[3], ((b[3] >> zr + 1) << zr) - 1)
 	}
 	hw.pw_live, hw.pw_zw, hw.pw_full, hw.pw_key, hw.pw_ctx, hw.pw_px = true, zw, full, write_key(c, zw), ctx_key, px
 	box_visit(c.fpsm, c.fbp, c.fbw, b[0], b[1], b[2], b[3], frame_wbits(c.fpsm, c.fbmsk))
@@ -1678,6 +1788,22 @@ clip_box :: #force_inline proc(c: ^Ctx, lo, hi: [2]f32, far: f32) -> ([4]u32, bo
 	return {u32(x0), u32(y0), u32(x1), u32(y1)}, true
 }
 
+// The pixels an axis-aligned quad from lo to hi covers, inside the scissor,
+// as clip_box gives them: floor(lo) to ceil(hi) - 1. Pixel p's samples lie
+// at p to p + 1 (at p alone at scale 1, prim.vert), and the quad covers
+// those at lo up to hi, not hi: the quad's corners land on the raster's
+// subpixel grid as they are (multiples of 1/16 at a whole scale).
+@(private)
+clip_cover :: #force_inline proc(c: ^Ctx, lo, hi: [2]f32) -> ([4]u32, bool) {
+	x0, y0, x1, y1 := f32(c.sx0), f32(c.sy0), f32(c.sx1), f32(c.sy1)
+	if lo.x > x0 {x0 = floor_f32(lo.x)}
+	if lo.y > y0 {y0 = floor_f32(lo.y)}
+	if ceil_f32(hi.x) - 1 < x1 {x1 = ceil_f32(hi.x) - 1}
+	if ceil_f32(hi.y) - 1 < y1 {y1 = ceil_f32(hi.y) - 1}
+	if x0 > x1 || y0 > y1 {return {}, false}
+	return {u32(x0), u32(y0), u32(x1), u32(y1)}, true
+}
+
 // A box holding prim_write's for the primitive of `kind` in the vertex
 // queue, before hw_draw builds its vertices: those take x and y from the
 // queue, a line's moved up to 1 down or right, a point's floored and its far
@@ -1693,9 +1819,9 @@ prim_box :: proc(c: ^Ctx, kind: u64) -> ([4]u32, bool) {
 }
 
 // Whether box b (prim_box), in the frame and with zw in the depth buffer,
-// takes up a block of test (on the pages of on when given).
+// takes up a column of test (on the pages of on when given).
 @(private)
-prim_meets :: proc(c: ^Ctx, b: [4]u32, zw: bool, test: ^[PAGES]u32, on: ^Page_Set) -> bool {
+prim_meets :: proc(c: ^Ctx, b: [4]u32, zw: bool, test: ^[PAGES]u128, on: ^Page_Set) -> bool {
 	if box_visit(c.fpsm, c.fbp, c.fbw, b[0], b[1], b[2], b[3], 0, test, on) {return true}
 	return zw && box_visit(c.zpsm, c.zbp, c.fbw, b[0], b[1], b[2], b[3], 0, test, on)
 }
@@ -1717,7 +1843,7 @@ pages_write :: proc(span: [2]u32) {
 		p := (span[0] + i) % PAGES
 		hw.page_seq[p] = hw.seq
 		hw.snap_wbits[p] = 0xffffffff
-		hw.snap_wblk[p] = ~u32(0)
+		hw.snap_wblk[p] = ~u128(0)
 	}
 }
 
@@ -1759,6 +1885,7 @@ pages_mark :: proc(set: ^Page_Set, span: [2]u32) {
 @(private)
 pages_mark_owner :: proc(span: [2]u32, key: u32) {
 	pages_mark(&hw.dirty, span)
+	if census_on {pages_mark(&cz.dirty, span)}
 	for i in 0 ..< span[1] {hw.owner[(span[0] + i) % PAGES] = key}
 }
 
@@ -1804,15 +1931,15 @@ spans_meet :: proc(a, b: [2]u32) -> bool {
 // Copy the pages of span, in every layer, to the same addresses in hw.snap,
 // after every command before and ahead of every command after. Only pages
 // with bits of rbits (the bits the texture reads, tex_rbits) written since
-// their last copy are copied, and with blk only those with a block of
-// hw.snap_rblk among them; a page skipped keeps its written bits and blocks
+// their last copy are copied, and with blk only those with a column of
+// hw.snap_rblk among them; a page skipped keeps its written bits and columns
 // for a later read. None to copy records nothing.
 //
 // The copy goes ahead of the open pass's draws (recorded at hw_close_pass),
-// and the pass goes on, when they cannot tell: no page copied has a block
+// and the pass goes on, when they cannot tell: no page copied has a column
 // the read takes that one of them writes (dirty_blk), or one they read from
-// hw.snap (snap_rd) or in place (dread). Their own blocks of a page keep
-// its written bits and blocks, as the copy holds them from before the pass.
+// hw.snap (snap_rd) or in place (dread). Their own columns of a page keep
+// its written bits and columns, as the copy holds them from before the pass.
 // It shares a barrier with the ops before it that it does not meet
 // (hw_op_waits), hoisted or not; its pages go to ops as read, so a later
 // hoisted upload writing a page it reads waits for it.
@@ -1824,14 +1951,14 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	if hw.snap.buf == 0 {
 		hw.snap = core.vk_buf_create(int(layers) * VRAM_WORDS * 4, {.STORAGE_BUFFER, .TRANSFER_DST}, {.DEVICE_LOCAL})
 		for &b in hw.snap_wbits {b = 0xffffffff}
-		for &b in hw.snap_wblk {b = ~u32(0)}
+		for &b in hw.snap_wblk {b = ~u128(0)}
 	}
 	// Whether the copy can be hoisted.
 	hoist := snap_mut != -1
 	for span in spans {
 		for i in 0 ..< span[1] {
 			p := (span[0] + i) % PAGES
-			rb := blk ? hw.snap_rblk[p] : ~u32(0)
+			rb := blk ? hw.snap_rblk[p] : ~u128(0)
 			if hw.snap_wbits[p] & rbits == 0 || hw.snap_wblk[p] & rb == 0 {continue}
 			bit := u64(1) << (p % 64)
 			if snap_mut != 1 && hw.wblk_on[p / 64] & bit != 0 && hw.dirty_blk[p] & rb != 0 {hoist = false}
@@ -1848,7 +1975,7 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 	for span in spans {
 		for i in 0 ..< span[1] {
 			p := (span[0] + i) % PAGES
-			rb := blk ? hw.snap_rblk[p] : ~u32(0)
+			rb := blk ? hw.snap_rblk[p] : ~u128(0)
 			hw.snap_rblk[p] = 0
 			if hw.snap_wbits[p] & rbits == 0 || hw.snap_wblk[p] & rb == 0 {continue}
 			bit := u64(1) << (p % 64)
@@ -1904,7 +2031,7 @@ hw_snap :: proc(spans: [][2]u32, rbits: u32, blk: bool) {
 
 // Whether reading spans in place can save a copy: hw_snap(spans, rbits,
 // true) would copy a page (its written bits meet rbits and its written
-// blocks those hw.snap_rblk holds), and no page read is in snap_only.
+// columns those hw.snap_rblk holds), and no page read is in snap_only.
 @(private)
 direct_pays :: proc(spans: [][2]u32, rbits: u32) -> bool {
 	stale := false
@@ -1921,11 +2048,11 @@ direct_pays :: proc(spans: [][2]u32, rbits: u32) -> bool {
 }
 
 // Read the texture's pages of spans from local memory, in place of hw.snap:
-// hw_state's choice when the blocks hw.snap_rblk holds for them miss every
-// block the primitive can write. The read sees the draws before it once a
+// hw_state's choice when the columns hw.snap_rblk holds for them miss every
+// column the primitive can write. The read sees the draws before it once a
 // barrier stands between it and those since the last barrier that wrote
-// one of its blocks (dirty_blk), and nothing the primitive writes. Its
-// blocks go to dpend, which hw_draw adds to dread after its own splits, so
+// one of its columns (dirty_blk), and nothing the primitive writes. Its
+// columns go to dpend, which hw_draw adds to dread after its own splits, so
 // a later primitive writing one of them splits the pass. snap_wbits and
 // snap_wblk stay: hw.snap's pages are no more current than before.
 @(private)
@@ -2142,6 +2269,8 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 	if c.pabe {f += {.PABE}}
 	if c.fba {f += {.FBA}}
 	if c.colclamp {f += {.COLCLAMP}}
+	if c.scan >= 2 {f += {.SCAN}}
+	if c.scan == 3 {f += {.SCAN_ODD}}
 	st := Hw_State {
 		fbp    = c.fbp,
 		fbw    = c.fbw,
@@ -2230,7 +2359,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 				// paths above never skip that one's copy: this primitive's
 				// prim_write moves hw.seq past hw.dec_seq (hw_draw keeps
 				// dec_seq behind when the texture meets the frame).
-				// A texture whose blocks miss every block the primitive can
+				// A texture whose columns miss every column the primitive can
 				// write reads local memory in place (snap_direct), unless
 				// hw.snap already holds them: that read copies nothing, and
 				// the in-place one can split the pass. A page in snap_only
@@ -2260,6 +2389,7 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 		}
 		if hw.state_ok && st == hw.state {return hw.state_idx}
 	}
+	if census_on {census_state(&st, levels[:nl], fb, z)}
 	hw.state, hw.state_ok = st, true
 	// Taken here, not at entry: hw_clut above may overflow into the other slot.
 	s := &hw.slots[hw.cur]
@@ -2380,7 +2510,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 		s = &hw.slots[hw.cur]
 	}
 	hw_flush_upload()
-	// A primitive that can write blocks read in place earlier in the pass
+	// A primitive that can write columns read in place earlier in the pass
 	// (snap_direct) comes after those reads: a new pass.
 	if hw.dread != (Page_Set{}) && direct_mut != 3 {
 		if b, ok := prim_box(c, kind); ok && prim_meets(c, b, c.zte && !c.zmsk, &hw.dread_blk, &hw.dread) {
@@ -2501,7 +2631,7 @@ hw_draw :: proc(c: ^Ctx, kind: u64) {
 	// else the next primitive keeps the fast path.
 	dec_ok := c.tme && hw.dec_seq == hw.seq
 	if hw.dpend != (Page_Set{}) {direct_commit()}
-	prim_write(c, out[:n])
+	prim_write(c, out[:n], kind == 6 || kind == 0)
 	if dec_ok && !hw.tex_meet {hw.dec_seq = hw.seq}
 	// 16 B at a time, volatile so it stays that (not a memmove call, whose
 	// wider loads straddle two stores and cannot be forwarded).
@@ -2522,6 +2652,7 @@ hw_frame :: proc(psm, fbp, fbw, dbx, dby: u32, w, h: int) {
 	sc := int(hw.scale)
 	s.scan_w, s.scan_h = w * sc, h * sc
 	s.pres_on = false
+	if census_on {census_frame(psm, fbp, fbw, dby, w > 0 ? h : 0)}
 	if w > 0 && h > 0 {
 		blend: u32
 		if frame_fields && hw.pres.buf != 0 {
@@ -2704,6 +2835,7 @@ hw_snap_save :: proc(id: int) {
 		b = core.vk_buf_create(hw.vram.size + CLUT_SIZE, {.TRANSFER_SRC, .TRANSFER_DST}, {.DEVICE_LOCAL})
 		hw_snaps[id] = b
 	}
+	if census_on {census_wb(.Save, {0, PAGES})}
 	hw_snap_copy(b, true)
 }
 
@@ -2755,6 +2887,7 @@ hw_state_staging :: proc() -> core.Vk_Buf {
 // A state file's save (core/state_file.odin): append local memory's first
 // sample layer and the CLUT, read back at this point of the command stream.
 hw_state_put :: proc(d: ^[dynamic]u8) {
+	if census_on {census_wb(.Save, {0, PAGES})}
 	b := hw_state_staging()
 	hw_flush_upload()
 	// As a snapshot save: clut_cur with the hits in it.

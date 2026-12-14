@@ -78,7 +78,7 @@ state_key :: proc(k: sdl.KeyboardEvent) -> bool {
 state_slot_path :: proc(slot: int) -> (path: string, ok: bool) {
 	data := core.data_dir(context.temp_allocator) or_return
 	dir, _ := filepath.join({data, "states"}, context.temp_allocator)
-	if err := os.make_directory_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
+	if err := core.make_dir_all(dir); err != nil && !(err == .Exist && os.is_dir(dir)) {
 		fmt.eprintln("state: cannot make", dir, err)
 		return "", false
 	}

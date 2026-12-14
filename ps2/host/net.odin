@@ -28,6 +28,11 @@ quit_at: int // host side: the vblank a headless netplay run exits at
 net_init :: proc() -> bool {
 	peer, ok := core.env_lookup("NET_PEER")
 	if !ok {return true}
+	// Netplay needs rollback, which Android cannot run (core.RB_NEED).
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		fmt.eprintln("net: NET_PEER ignored, netplay is off on Android (it needs rollback)")
+		return true
+	}
 	num :: proc(name: string, def: int) -> int {
 		return strconv.parse_int(core.env(name)) or_else def
 	}

@@ -47,7 +47,7 @@ Disc_File :: struct {
 // system's) in its icon_dir. Missing when the disc has none; Failed when
 // the image cannot be read or the icon kept.
 disc_icon_get :: proc(data, path, id, system: string) -> Cover_Got {
-	d, ok := disc.open(path)
+	d, ok := disc.open(image_path(path))
 	if !ok {
 		return .Failed
 	}

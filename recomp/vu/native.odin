@@ -328,6 +328,23 @@ merge_dest :: proc(a: ^native.Asm, dest: u32) {
 	native.vec_op(a, .Or, .V0, .V2)
 }
 
+// vf[ft] = A in its dest lanes (MFIR, MFP), the old value in the others,
+// with one 16-byte store. A store per lane made the next 16-byte load of
+// vf[ft] fail store forwarding and wait for the stores to retire. A goes
+// through the scratch quadword: a 4-byte store and a 4-byte load from the
+// same address forward. Loses V0, V1 and V2.
+@(private = "file")
+vf_put_gpr :: proc(a: ^native.Asm, u: Unit, ft, dest: u32) {
+	vf, scratch := IMPORTS[u][.Vf], IMPORTS[u][.Scratch]
+	native.imp_store(a, scratch, .A, SCR_QUAD)
+	native.vec_splat_load(a, .V0, scratch, SCR_QUAD)
+	if dest != 15 {
+		native.vec_load(a, .V1, 16 * ft, vf)
+		merge_dest(a, dest)
+	}
+	native.vec_store(a, 16 * ft, .V0, vf)
+}
+
 // Before a VU1 store to byte A of data memory: while an XGKICK is pending
 // (vu.Vu kick), the runtime's vu1_kick_store, which keeps the quadword if
 // the GIF has already read it and gives A back. Loses B, C and the vector
@@ -380,20 +397,30 @@ carry_stubs: int
 delayed_branches, fixed_branches: int
 
 // A delayed branch (delay_pairs) whose four pairs before it run in a line:
-// no label among them or at it but on the first, none a branch, an E-bit
-// pair or left out. The runtime's vi_branch then looks back over exactly
-// those pairs, so compiled code works out at compile time where its walk
-// ends: on the pair before the branch (the current value), or before the
-// oldest write it takes, whose old value it saves into scratch just
-// before that pair. Per pair: fixed for the branch, which reads saved[k]
+// none an E-bit pair, left out, or a JR, B or other branch that always
+// jumps, the first no delay slot of a branch before it, and none after
+// the first, nor the branch, entered other than by falling through. A
+// conditional branch may sit in the window when the pair after its delay
+// slot is the only one it reaches by falling through, and it jumps out:
+// the site is then reached only with every such branch not taken, which
+// keeps Vu.vih in the interpreter. The runtime's vi_branch then looks
+// back over exactly those pairs, so compiled code works out at compile
+// time where its walk ends: on the pair before the branch (the current
+// value), or before the oldest write it takes, whose old value it saves
+// into scratch just before that pair. The walk stops two pairs after a
+// branch (vu_after_slot), so it never takes a branch or its delay slot,
+// and a save comes after every branch of its window: the windows of two
+// fixed branches may share pairs, and each reads its scratch before the
+// next one's save. Per pair: fixed for the branch, which reads saved[k]
 // at SCR_VI + 2k instead of calling vu.vi_branch; save[k], the VI to
 // store at SCR_VI + 2k before the pair runs (0: none); no_label for the
-// three pairs after the first and the branch, which take no label beyond
-// the dispatch targets, so a run cannot start inside. A window holds no
-// branch, so windows never share a pair.
+// three pairs after the first and the branch, which take no dispatch
+// label, so a run cannot start inside; fall for a window branch's
+// fall-through, whose label the dispatch does not know. A window branch's
+// delay slot, which the branch runs itself, takes no code of its own.
 @(private = "file")
 Fix :: struct {
-	fixed, no_label: bool,
+	fixed, no_label, fall: bool,
 	saved:           [2]bool,
 	save:            [2]u8,
 }
@@ -401,11 +428,28 @@ Fix :: struct {
 // The Fix of each pair (temp allocator); fixed alone as delay_pairs takes
 // it. labelled: every pair takes a label (no entries), so none is fixed.
 @(private = "file")
-fix_branches :: proc(pairs: []Pair, ext: []bool, target, delayed: []bool, labelled: bool) -> (fix: []Fix, fixed: []bool) {
+fix_branches :: proc(pairs: []Pair, ext: []bool, target, delayed: []bool, entries: []u32, mask: u32, labelled: bool) -> (fix: []Fix, fixed: []bool) {
 	fix = make([]Fix, len(pairs), context.temp_allocator)
 	fixed = make([]bool, len(pairs), context.temp_allocator)
 	if labelled {return}
 	in_ext :: proc(ext: []bool, i: int) -> bool {return ext == nil || ext[i]}
+	is_branch :: proc(p: Pair) -> bool {return !p.ibit && p.branch != .None}
+	// The dispatch targets (dispatch_targets) a run reaches other than by
+	// falling through a conditional branch: the entries, every jump's
+	// target, and the pair after an E-bit pair or a branch that always
+	// jumps, which a link or the next program returns to.
+	entered := make([]bool, len(pairs), context.temp_allocator)
+	for pc in entries {
+		if int(pc / 8) < len(pairs) {entered[pc / 8] = true}
+	}
+	for p, i in pairs {
+		if !is_branch(p) && !p.ebit {continue}
+		if !is_branch(p) || p.branch != .Cond {entered[(i + 2) % len(pairs)] = true}
+		if is_branch(p) && p.branch != .Reg {
+			t := int(branch_target(p.lw, u32(i) * 8, mask) / 8)
+			if t < len(pairs) {entered[t] = true}
+		}
+	}
 	// As the runtime's vu_after_slot, for pair j: ok false past the start.
 	after_slot :: proc(pairs: []Pair, j: int) -> (after, ok: bool) {
 		if j < 2 {return false, false}
@@ -438,21 +482,39 @@ fix_branches :: proc(pairs: []Pair, ext: []bool, target, delayed: []bool, labell
 	}
 	outer: for p, i in pairs {
 		if !delayed[i] || i < 4 || !in_ext(ext, i) || p.ibit || p.branch != .Cond || leave_pair(pairs, i) {continue}
+		// The first pair is no delay slot of a branch before the window.
+		if i > 4 && (is_branch(pairs[i - 5]) || pairs[i - 5].ebit) {continue}
 		for j in i - 4 ..< i {
 			q := pairs[j]
-			if !in_ext(ext, j) || q.ebit || (!q.ibit && q.branch != .None) {continue outer}
-			if j > i - 4 && target[j] {continue outer}
+			if !in_ext(ext, j) || q.ebit || leave_pair(pairs, j) {continue outer}
+			// A conditional branch, its delay slot in the window and no
+			// branch itself.
+			if is_branch(q) && (q.branch != .Cond || j == i - 1 || is_branch(pairs[j + 1])) {continue outer}
+			// After the first, a pair no run enters but by falling
+			// through: a dispatch target there is then the fall-through
+			// of a conditional branch at j - 2, which is in the window
+			// (not i - 5, refused above), so every such branch jumps out
+			// and the site is reached only with all of them not taken.
+			if j > i - 4 && entered[j] {continue outer}
 		}
-		if target[i] {continue}
+		if entered[i] {continue}
 		it, is := (p.lw >> 16) & 15, (p.lw >> 11) & 15
 		if p.lw >> 25 >= 0x2c {it = 0} // IBLTZ and on read only is
 		from_it := walk(pairs, i, it) or_continue
 		from_is := walk(pairs, i, is) or_continue
 		fix[i].fixed, fixed[i] = true, true
-		for j in i - 3 ..= i {fix[j].no_label = true}
+		for j in i - 3 ..= i {
+			fix[j].no_label = true
+			fix[j].fall = target[j]
+		}
 		froms := [2]int{from_it, from_is}
 		for from, k in froms {
 			if from < 0 {continue}
+			// The walk stops two pairs after a branch (after_slot): a save
+			// runs in a pair's own code, never in a branch or its delay
+			// slot, and after every branch of the window.
+			assert(!is_branch(pairs[from]) && !is_branch(pairs[from - 1]), "vu: a fixed branch saves at a branch or its delay slot")
+			assert(fix[from].save[k] == 0, "vu: two fixed branches save at one pair")
 			fix[i].saved[k] = true
 			fix[from].save[k] = u8(k == 0 ? it : is)
 		}
@@ -869,11 +931,9 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	case 0x3b: kind = .Nop // WAITQ
 	case 0x3d:
 		// MFIR: vf[ft] = vi[fs & 15] sign-extended, in the dest lanes
-		if ft == 0 {return true}
+		if ft == 0 || dest == 0 {return true}
 		vi_get(a, u, .A, fs, signed = true)
-		for k in u32(0) ..< 4 {
-			if dest & (8 >> k) != 0 {native.imp_store(a, vf, .A, 16 * ft + 4 * k)}
-		}
+		vf_put_gpr(a, u, ft, dest)
 		return true
 	case: return false
 	}
@@ -1602,9 +1662,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 			land_pending(a, u, false)
 			native.imp_load(a, .A, vf, VU_P)
 			native.fclamp_gpr(a, .A, .C)
-			for k in u32(0) ..< 4 {
-				if dest & (8 >> k) != 0 {native.imp_store(a, vf, .A, 16 * ft + 4 * k)}
-			}
+			vf_put_gpr(a, u, ft, dest)
 		case 0x68, 0x69: // XTOP (VU1 only), XITOP: as emit_lower
 			if u == .VU0 && key == 0x68 {
 				interp(a, u, lw, pc, slow, known)
@@ -1954,7 +2012,7 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 	// up front; the others as the loop reaches them, the search after it.
 	known := KNOWN_NONE
 	k := VU_CLAMP_ELIDE && entries != nil ? &known : nil
-	fix, fixed := fix_branches(pairs, ext, target, delayed, k == nil)
+	fix, fixed := fix_branches(pairs, ext, target, delayed, entries, mask, k == nil)
 	_, enter := delay_pairs(pairs, ext, fixed)
 	fell := false // the previous pair falls through
 	at := native.func_begin(a, K, round_zero_span(a.arch, pairs, ext), SPAN_CONSTS[:])
@@ -1997,8 +2055,19 @@ native_program :: proc(a: ^native.Asm, words: []u32, ext: []bool, entries: []u32
 		if !in_ext(ext, i) {continue}
 		pc := u32(i) * 8
 		next := i + 1 < len(pairs) ? pairs[i + 1] : Pair{}
-		// A fixed branch's window takes no label inside (Fix.no_label).
-		if !fell || k == nil || target[i] || (known == KNOWN_NONE && !fix[i].no_label) {
+		// A fixed branch's window takes no dispatch label inside
+		// (Fix.no_label): a window branch's fall-through binds its label
+		// out of pcs, for the branch's not-taken path alone, and its delay
+		// slot, run by the branch, is left out.
+		if !fell && fix[i].no_label && !fix[i].fall {
+			assert(i > 0 && !pairs[i - 1].ibit && pairs[i - 1].branch == .Cond, "vu: a fixed window entered other than through its branch")
+			continue
+		}
+		if fix[i].fall {
+			cycle_flush(a, u) // nothing: the code before ends with a jump
+			native.bind(a, labels[pc])
+			known = KNOWN_NONE
+		} else if !fell || k == nil || target[i] || (known == KNOWN_NONE && !fix[i].no_label) {
 			if pc not_in labels {labels[pc] = native.new_label(a)}
 			if fell && !fwd[i] {
 				if cycle_pend != 0 {carry[pc] = cycle_pend}

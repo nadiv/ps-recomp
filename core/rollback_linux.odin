@@ -10,7 +10,7 @@ import "base:intrinsics"
 import "core:sys/linux"
 
 @(private)
-RB_NEED :: "rollback: kernel lacks userfaultfd async write-protect (Linux 6.7+)"
+RB_NEED :: "rollback: cannot start on Android (it needs userfaultfd write-protect and 4K pages)" when ODIN_PLATFORM_SUBTARGET == .Android else "rollback: kernel lacks userfaultfd async write-protect (Linux 6.7+)"
 
 @(private = "file")
 rb_os: struct {
@@ -70,6 +70,11 @@ rb_ioctl :: proc(fd: linux.Fd, req: uintptr, arg: rawptr) -> int {
 // write-protect (Linux 6.7+).
 @(private)
 rb_start :: proc() -> bool {
+	// The shadows and pagemap scan track 4K pages; a 16K-page kernel would
+	// protect and report four of them as one.
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if android_page_size() != 4096 {return false}
+	}
 	fd := int(intrinsics.syscall(linux.SYS_userfaultfd, uintptr(transmute(i32)linux.Open_Flags{.CLOEXEC}) | UFFD_USER_MODE_ONLY))
 	if fd < 0 {return false}
 	rb_os.uffd = linux.Fd(fd)

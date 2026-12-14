@@ -12,6 +12,7 @@
 //     learned-ee.<arch>.bin   the same for a PS2 game's EE (learn/ps2.bin)
 //     learned-ee.<arch>.key
 //     cards/  saves/  settings.tsv  compat.log  learn/
+//     cards-<tag>/         the cards of a run with CARD_TAG=<tag> (play)
 //     thumb.ppm            the picture a run last showed (thumb.odin)
 //     play.log             what the last run the launcher started printed
 //     press.txt            a PRESS script for compatibility runs
@@ -229,7 +230,7 @@ blob_key :: proc(commit, set: string) -> string {
 
 @(private = "file")
 make_dir :: proc(path: string) -> bool {
-	err := os.make_directory_all(path)
+	err := make_dir_all(path)
 	if err == nil || err == .Exist && os.is_dir(path) {
 		return true
 	}

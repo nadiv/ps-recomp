@@ -58,6 +58,11 @@
 // the pass writes (read in place, and the pass split before that sprite).
 // One draws sprites inside one page, then one a block past them onto the
 // next page, and samples that page (copied again each pass).
+// One reads a PSMCT32 frame as PSMT8 a column (a quarter of a block's rows)
+// at a time, as a channel shuffle does: per pass a fill of one column of a
+// row of blocks, a read of it and the column before into the next column,
+// and a read of the last column, which no sprite of the pass writes
+// (copied once a pass, for the first read).
 // One draws triangle strips on the frame, each pixel sampling its own
 // position, which the GPU GS reads in place with no copy; it is drawn
 // again through the copies and every layer compared (own_vs_snap); two
@@ -85,7 +90,9 @@
 // the two pixels sharing a word differ at each sprite's left edge: a
 // pixel's store must leave its neighbour's half as it stands. One draws a
 // PSMZ16 frame over its own PSMZ16 depth buffer, depth written: the frame
-// store lands on the bits the depth store just set.
+// store lands on the bits the depth store just set. One draws sprites and
+// a triangle under each SCANMSK value, the rest of the context the same:
+// 2 and 3 leave the even and the odd rows as they stand.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -173,6 +180,8 @@ CASES := [?]Case {
 	{"box blocks held", box_blocks_held},
 	{"box blocks again", box_blocks_again},
 	{"box page edge", box_page_edge},
+	{"shuffle columns", shuffle_cols},
+	{"shuffle region", shuffle_region},
 	{"snap hoist blocks", snap_hoist_blocks},
 	{"snap hoist upload", snap_hoist_upload},
 	{"lazy op", lazy_op},
@@ -185,6 +194,7 @@ CASES := [?]Case {
 	{"blend stack", blend_stack},
 	{"blend stack 16", blend_stack16},
 	{"zfb same bits", zfb_same_bits},
+	{"scanmsk", scanmsk},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -584,6 +594,30 @@ blend_stack16 :: proc() {
 	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
 }
 
+// Draw i under SCANMSK 0, 2, 3, 1, then 2 again: a textured sprite over
+// frame rows 48i..48i + 47 (mod 192), an untextured one over 16 of them,
+// and a triangle across the bands. The contexts differ only in SCANMSK.
+@(private = "file")
+scanmsk :: proc() {
+	TBP :: 160 * 32
+	picture(0, 4, W, 256)
+	picture(TBP, 4, W, 64, 0, 1)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(TBP, 4, 8, 6))
+	for m, i in ([?]u64{0, 2, 3, 1, 2}) {
+		gs.gs_write(0x22, m) // SCANMSK
+		n := u64(i)
+		y := n % 4 * 48
+		tex_rows(y, 48, 8, 8, W << 4 + 8, 48 << 4 + 8, 1)
+		fill_rows(y + 16, 16, box_rgba(n, 1), 1)
+		gs.gs_write(0x00, 3) // PRIM: TRIANGLE
+		gs.gs_write(0x01, box_rgba(n, 2))
+		gs.gs_write(0x05, (n * 40) << 4 | 1 << 32)
+		gs.gs_write(0x05, (n * 40 + 60) << 4 | (8 << 4) << 16 | 1 << 32)
+		gs.gs_write(0x05, (n * 40 + 20) << 4 | (200 << 4) << 16 | 1 << 32)
+	}
+	gs.gs_write(0x22, 0)
+}
+
 // A PSMZ16 frame on the PSMZ16 depth buffer's pages, depth written: each
 // pixel's depth and frame bits are the same half word, the depth stored
 // first, so the frame's store must set its bits over the depth just
@@ -911,6 +945,96 @@ box_page_edge_pass :: proc(p: u64) {
 		gs.gs_write(0x05, s[2] << 4 | (s[3] << 4) << 16 | p << 32)
 	}
 	blocks_read(p, 56, 0, 64)
+}
+
+// Shuffle columns, every read through hw.snap: the frame at block 0 read as
+// PSMT8 (TBW 8, the same 4 pages a row), where PSMT8 column c of a block
+// (rows 4c..4c + 3) holds the bytes of PSMCT32 column c (rows 2c, 2c + 1).
+// Per pass eight fills over pixels 0..63 x 2..3 (column 1 of blocks 0..7),
+// then texel rows 3 and 4 (columns 0 and 1) to pixels 0..63 x 4..5 (column
+// 2), then texel rows 12 and 13 (column 3) to pixels 0..63 x 8..9 (blocks
+// 8..15). The first read takes the fills: its copy must hold them. The
+// second reads blocks the pass wrote, but no column of theirs written
+// since the copy: it copies nothing. No read meets the words its own
+// sprite writes.
+@(private = "file")
+shuffle_cols :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	shuffle_setup()
+	for p in 1 ..= u64(PASSES) {shuffle_pass(p)}
+}
+
+@(private = "file")
+shuffle_setup :: proc() {
+	CBP :: 9600 // page 300
+	gs.probe_hw_direct_forget() // pages an earlier case sent to hw.snap
+	picture(0, 4, W, 256)
+	picture(CBP, 1, 16, 16)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, 8 << 14 | PSMT8 << 20 | 9 << 26 | 9 << 30 | 1 << 34 | 1 << 35 | CBP << 37 | 1 << 61)
+}
+
+@(private = "file")
+shuffle_pass :: proc(p: u64) {
+	gs.gs_write(0x00, 6) // PRIM: SPRITE
+	for s in u64(0) ..< 8 {
+		gs.gs_write(0x01, box_rgba(p, 10 + s))
+		gs.gs_write(0x05, (8 * s) << 4 | (2 << 4) << 16 | p << 32)
+		gs.gs_write(0x05, (8 * s + 8) << 4 | (4 << 4) << 16 | p << 32)
+	}
+	// 128 texels to 64 pixels, half a texel in: each pixel's samples miss
+	// a texel's edge at scales 1 to 3.
+	gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+	gs.gs_write(0x01, 0x80808080)
+	for r in ([2][2]u64{{3, 4}, {12, 8}}) {
+		gs.gs_write(0x03, 8 | (r[0] << 4 + 8) << 16) // UV (0.5, r + 0.5)
+		gs.gs_write(0x05, (r[1] << 4) << 16 | p << 32)
+		gs.gs_write(0x03, 128 << 4 + 8 | ((r[0] + 2) << 4 + 8) << 16)
+		gs.gs_write(0x05, 64 << 4 | ((r[1] + 2) << 4) << 16 | p << 32)
+	}
+}
+
+// Region repeat at mask 0xf7, fix 0 on both axes (a channel shuffle's
+// 8-texel read): the texels a narrow box maps to, not the next power of two
+// (box_axis). Per pass a fill of pixels 0..31 x 6..7 (column 3 of blocks
+// 0..3 of page 0), a read of v 4.5..9.5, rows 4..7 and, wrapped, 0 and 1
+// (copied: it meets the fill; the box's two ends alone, rows 1 and 4, miss
+// it), another fill over the same pixels, then a read of u 64.5..72.5 by v
+// 16.5..20.5, texels 64..71 by 16..20 of page 1, which no sprite writes
+// (read in place; the next power of two, texels 0..119 by 0..23, meets the
+// second fill and copies page 0 again).
+@(private = "file")
+shuffle_region :: proc() {
+	was := gs.probe_hw_direct_mut(-1)
+	defer gs.probe_hw_direct_mut(was)
+	shuffle_region_setup()
+	for p in 1 ..= u64(PASSES) {shuffle_region_pass(p)}
+}
+
+@(private = "file")
+shuffle_region_setup :: proc() {
+	gs.probe_hw_direct_forget() // pages an earlier case sent to hw.snap
+	picture(0, 4, W, 256)
+	setup(4 << 16, 0x100 | ZMSK, 0, 3 | 3 << 2 | 0xf7 << 4 | 0xf7 << 24, tex0(0, 4, 8, 8))
+}
+
+@(private = "file")
+shuffle_region_pass :: proc(p: u64) {
+	for s in u64(0) ..< 2 {
+		gs.gs_write(0x00, 6) // PRIM: SPRITE
+		gs.gs_write(0x01, box_rgba(p, 20 + s))
+		gs.gs_write(0x05, (6 << 4) << 16 | p << 32)
+		gs.gs_write(0x05, 32 << 4 | (8 << 4) << 16 | p << 32)
+		// Read s: texture (u0, v0) to pixels (x, y), 8 by 5 or 4.
+		r := s == 0 ? [4]u64{0, 4, 0, 100} : [4]u64{64, 16, 64, 110}
+		h := s == 0 ? u64(5) : 4
+		gs.gs_write(0x00, 6 | 1 << 4 | 1 << 8) // PRIM: SPRITE, TME, FST
+		gs.gs_write(0x01, 0x80808080)
+		gs.gs_write(0x03, r[0] << 4 + 8 | (r[1] << 4 + 8) << 16)
+		gs.gs_write(0x05, r[2] << 4 | (r[3] << 4) << 16 | p << 32)
+		gs.gs_write(0x03, (r[0] + 8) << 4 + 8 | ((r[1] + h) << 4 + 8) << 16)
+		gs.gs_write(0x05, (r[2] + 8) << 4 | ((r[3] + h) << 4) << 16 | p << 32)
+	}
 }
 
 // The snap hoist cases (gs/gpu.odin hw_snap), every read through hw.snap
@@ -2556,18 +2680,24 @@ dec_fresh :: proc(scale: u32) {
 // Whether a state reads its texture from hw_snap's copy, and how many pages
 // the passes after the first copy, with no primitive reading in place
 // (gs/gpu.odin snap_direct): those an earlier primitive wrote, and
-// no others. A sprite writing rows 0..32 (a pixel either side) marks pages
-// 0..7, and the copy writing rows 63..96 pages 4..15: 8 to 16 a pass. Pages
-// no primitive writes are copied in the first pass only. Mip level 1 on the
-// frame is copied each pass; levels apart from the frame not at all. Box
-// far copies only the pages of each sprite's UV box, a texel wider: rows
-// 0..33 (pages 0..7) and 127..161 (pages 12..23), 20 a pass; copying every
-// written page took 36. Box far lod 0 copies as box far. Box far lod 1
-// copies the written pages of the level 1 box, rows 0..17 and 63..81 at
-// half width: pages 0..2 and 8..10, 6 a pass. Box blocks copies nothing
+// no others. A sprite marks the pixels it covers, rows 0..31: pages 0..3.
+// Earlier draw reads texel rows 0..32 (nearest, the UV box's own texels),
+// meeting pages 0..3 written, 4 a pass; earlier draw repeat reads the
+// texture's 128 columns of them, pages 0 and 1. Pages no primitive writes
+// are copied in the first pass only. Mip level 1 on the frame is copied
+// each pass; levels apart from the frame not at all. Box far copies only
+// the written pages of each sprite's UV box: rows 0..32 and 128..160 meet
+// those written in rows 0..31 and 128..159, pages 0..3 and 16..19, 8 a
+// pass; copying every written page took 36. Box far lod 0 copies as box
+// far. Box far lod 1 copies the written pages of the level 1 box, rows
+// 0..16 and 64..80 at half width: pages 0, 1, 8 and 9, 4 a pass. With a
+// texel and a pixel of margin (bilinear, or before nearest boxes) these
+// took 8 to 16, 20 and 6. Box blocks copies nothing
 // after the first pass: the blocks it reads miss those written; box blocks
 // near copies page 0 a pass. Box region repeat copies page 0, then page 5,
-// 2 a pass; copying the whole texture's written pages took more.
+// 2 a pass; copying the whole texture's written pages took more. Shuffle
+// columns copies page 0 a pass: its last read meets the blocks the pass
+// wrote but none of their columns (copied twice a pass by blocks).
 @(private = "file")
 snap_pages :: proc(scale: u32) {
 	Snap :: struct {
@@ -2579,21 +2709,23 @@ snap_pages :: proc(scale: u32) {
 	}
 	N :: u64(PASSES - 1)
 	cases := [?]Snap {
-		{"earlier draw", earlier_setup, copy_rows, true, 8 * N, 16 * N},
-		{"earlier draw repeat", earlier_repeat_setup, copy_rows, true, 4 * N, 8 * N},
+		{"earlier draw", earlier_setup, copy_rows, true, 4 * N, 4 * N},
+		{"earlier draw repeat", earlier_repeat_setup, copy_rows, true, 2 * N, 2 * N},
 		{"untouched", untouched_setup, copy_rows, true, 0, 0},
 		{"mip on frame", proc() {mip_setup(100 * 32)}, mip_pass, true, N, max(u64)},
 		{"mip apart", proc() {mip_setup(64 * 32)}, mip_pass, false, 0, 0},
 		{"mask z24", mask_z24_setup, alpha_rows, true, 0, 0},
 		{"mask ct32", mask_ct32_setup, alpha_rows, true, 4 * N, 8 * N},
 		{"mask fbmsk", mask_fbmsk_setup, alpha_rows, true, 0, 0},
-		{"box far", box_far_setup, box_far_pass, true, 20 * N, 20 * N},
-		{"box far lod 0", box_far_lod0_setup, box_far_pass, true, 20 * N, 20 * N},
-		{"box far lod 1", box_far_lod1_setup, box_far_pass, true, 6 * N, 6 * N},
+		{"box far", box_far_setup, box_far_pass, true, 8 * N, 8 * N},
+		{"box far lod 0", box_far_lod0_setup, box_far_pass, true, 8 * N, 8 * N},
+		{"box far lod 1", box_far_lod1_setup, box_far_pass, true, 4 * N, 4 * N},
 		{"box blocks", box_far_setup, box_blocks_pass, true, 0, 0},
 		{"box blocks near", box_far_setup, box_blocks_near_pass, true, N, N},
 		{"box region repeat", box_region_rep_setup, box_region_rep_pass, true, 2 * N, 2 * N},
 		{"box region repeat lod 1", box_region_rep_lod1_setup, box_region_rep_lod1_pass, true, N, N},
+		{"shuffle columns", shuffle_setup, shuffle_pass, true, N, N},
+		{"shuffle region", shuffle_region_setup, shuffle_region_pass, true, N, N},
 	}
 	was := gs.probe_hw_direct_mut(-1)
 	defer gs.probe_hw_direct_mut(was)

@@ -79,7 +79,7 @@ library_load :: proc(allocator := context.allocator) -> (discs: [dynamic]Library
 			id   = r.id,
 			info = info_load(core.disc_path(dir, .Info, context.temp_allocator)),
 		}
-		fi, serr := os.stat(r.path, context.temp_allocator)
+		fi, serr := image_stat(r.path)
 		if serr != nil {
 			d.missing = true
 		} else if !info_current(d.info, r.path, fi) {
@@ -111,19 +111,21 @@ library_add :: proc(path: string) -> (added, skipped: int, ok: bool) {
 	context.allocator = context.temp_allocator
 	data := core.data_dir() or_return
 	abs := library_path(path)
-	if !os.exists(abs) {
+	// A document (document.odin) is one disc image, found when it can be read.
+	is_document := strings.has_prefix(abs, DOCUMENT_SCHEME)
+	if !(image_path(abs) != "" if is_document else os.exists(abs)) {
 		fmt.eprintln("play: cannot find", path)
 		return
 	}
 	index := library_index(data)
 	rows := index_read(index)
-	for image in compat_images(abs) {
+	for image in ([]string{abs} if is_document else compat_images(abs)) {
 		if strings.contains_any(image, "\t\r\n") {
 			fmt.eprintln("play: a tab or line break in its path keeps", image, "out of the library")
 			skipped += 1
 			continue
 		}
-		fi, serr := os.stat(image, context.temp_allocator)
+		fi, serr := image_stat(image)
 		if serr != nil {
 			fmt.eprintln("play: cannot read", image, serr)
 			skipped += 1
@@ -135,11 +137,21 @@ library_add :: proc(path: string) -> (added, skipped: int, ok: bool) {
 			continue
 		}
 		put := false
-		for &r in rows {
-			if r.path == image {
-				r.id, put = id, true
+		n := 0
+		for r in rows {
+			// The picker can name one file by more than one URI, and a pick
+			// that keeps a copy must be the one played: a document drops
+			// the disc's other documents.
+			if is_document && r.id == id && r.path != image && strings.has_prefix(r.path, DOCUMENT_SCHEME) {
+				continue
 			}
+			rows[n] = r
+			if r.path == image {
+				rows[n].id, put = id, true
+			}
+			n += 1
 		}
+		resize(&rows, n)
 		if !put {
 			append(&rows, Index_Row{image, id})
 		}
@@ -172,8 +184,12 @@ library_remove :: proc(path: string) -> bool {
 // macOS temp directory is under the /var symlink). A file that is gone has
 // its directory resolved instead, and a path whose directory is gone too
 // is taken as it is, so a missing image is still found by its stored path.
+// A document's URI (document.odin) is its own spelling.
 @(private)
 library_path :: proc(path: string) -> string {
+	if strings.has_prefix(path, DOCUMENT_SCHEME) {
+		return path
+	}
 	if abs, err := filepath.abs(path, context.temp_allocator); err == nil {
 		return abs
 	}
@@ -238,7 +254,7 @@ index_write :: proc(path: string, rows: []Index_Row) -> bool {
 // reported: the next load scans the image again.
 @(private)
 disc_record :: proc(path: string, fi: os.File_Info) -> (id: string, info: [Info]string, ok: bool) {
-	d, opened := disc.open(path, context.temp_allocator)
+	d, opened := disc.open(image_path(path), context.temp_allocator)
 	if !opened {
 		fmt.eprintln("play:", path, "is not a disc image")
 		return
