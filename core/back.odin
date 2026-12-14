@@ -10,6 +10,8 @@ import sdl "vendor:sdl2"
 // pushes BACK_EVENT on its own thread (play/main_android.odin nativeBack),
 // as SDL_PushEvent allows: code Hold at once, then the answer, Keep or
 // Library. The console's event loop reads it with the others (back_hold).
+// In the launcher, while something is open over its list
+// (back_launcher), Java pushes Close instead, and the launcher closes it.
 // Elsewhere nothing pushes it, and every proc here does nothing.
 BACK_EVENT :: sdl.EventType(u32(sdl.EventType.USEREVENT) + 1)
 
@@ -17,6 +19,7 @@ Back :: enum i32 {
 	Hold,
 	Keep,
 	Library,
+	Close, // the launcher's: close what is open
 }
 
 // What back_hold did with an event: not Back's (None), held the console
@@ -50,6 +53,20 @@ back_ready :: proc() {
 	when ODIN_PLATFORM_SUBTARGET == .Android {
 		if !sdl.SetHint(BACK_HINT, "1") {
 			fmt.eprintln("back: SDL_SetHint", BACK_HINT, "refused; Back closes the app")
+		}
+	}
+}
+
+// The hint Java reads, in the launcher, for whether Back closes what is open
+// over the list (pushing Close) rather than the app.
+BACK_CLOSE_HINT :: "PS_BACK_CLOSES"
+
+// Called by the launcher as something opens over its list (open) or the
+// bare list shows again.
+back_launcher :: proc(open: bool) {
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if !sdl.SetHint(BACK_CLOSE_HINT, "1" if open else "0") {
+			fmt.eprintln("back: SDL_SetHint", BACK_CLOSE_HINT, "refused; Back closes the app")
 		}
 	}
 }

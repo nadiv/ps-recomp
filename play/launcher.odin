@@ -55,7 +55,49 @@ Action :: enum {
 	Export, // list: export the disc to a repository of its own
 	Prev_Disc, // list: a set's disc before the chosen one, round
 	Next_Disc, // list: a set's disc after the chosen one, round
+	Actions, // touch: a long press opens the action list (Popup)
 	Quit,
+}
+
+// What is open over the screen: nothing, the action list a long press
+// opens (a touch screen's route to what keys do), or the question Remove
+// asks first. While one is open, every action but Quit goes to it
+// (launcher_popup_step): Up/Down move, Ok picks, Back closes.
+Popup :: enum {
+	None,
+	Actions,
+	Confirm,
+}
+
+// An action list's row; each picks an action launcher_step already does.
+Popup_Item :: enum {
+	Settings, // list: Menu
+	All_Settings, // list: Menu, then Menu again for the all discs scope
+	Export, // list: Export
+	Remove, // list: Confirm first, when Remove would remove
+	Clear, // settings: Remove
+	Scope, // settings: Menu
+	Library, // settings: Back
+	Keep, // Confirm: close
+	Remove_Yes, // Confirm: Remove
+}
+
+POPUP_LIST := [?]Popup_Item{.Settings, .All_Settings, .Export, .Remove}
+POPUP_SETTINGS := [?]Popup_Item{.Clear, .Scope, .Library}
+// Keep first: the row a key's Ok picks at once removes nothing.
+POPUP_CONFIRM := [?]Popup_Item{.Keep, .Remove_Yes}
+
+@(private = "file")
+POPUP_LABELS := [Popup_Item]string {
+	.Settings     = "Settings",
+	.All_Settings = "Settings for all discs",
+	.Export       = "Export",
+	.Remove       = "Remove",
+	.Clear        = "Clear this setting",
+	.Scope        = "", // popup_label: the other scope
+	.Library      = "Back to the library",
+	.Keep         = "Keep",
+	.Remove_Yes   = "Remove",
 }
 
 // What the window does after a step.
@@ -163,6 +205,8 @@ Launcher :: struct {
 	sel:        int, // the selected game's chosen disc, its index in discs
 	top:        int, // the list's first row shown
 	screen:     Screen,
+	popup:      Popup, // open over the screen
+	popup_row:  int, // the popup's selected row, in launcher_popup_items
 	row:        int, // the settings screen's selected row
 	row_top:    int, // the settings screen's first row shown
 	drop:       Drop_Tally, // the drop under way, or the last one
@@ -353,10 +397,17 @@ launcher_step :: proc(l: ^Launcher, a: Action) -> Command {
 	if a == .Quit {
 		return .Quit
 	}
+	if l.popup != .None {
+		return launcher_popup_step(l, a)
+	}
 	if a == .Add {
 		return .Add
 	}
 	if len(l.discs) == 0 {
+		return .None
+	}
+	if a == .Actions {
+		l.popup, l.popup_row = .Actions, 0
 		return .None
 	}
 	d := &l.discs[l.sel]
@@ -401,7 +452,7 @@ launcher_step :: proc(l: ^Launcher, a: Action) -> Command {
 			// A document (document.odin) is the player's to drop: its
 			// file is not the app's to delete, and nothing else lets it go.
 			document := strings.has_prefix(d.info[.Path], DOCUMENT_SCHEME)
-			if !d.missing && !document {
+			if !launcher_removable(d^) {
 				launcher_toast(l, "Only a missing disc can be removed.")
 			} else if !library_remove(d.info[.Path]) || !launcher_reload(l, "") {
 				launcher_toast(l, "Cannot write the library (see the terminal).")
@@ -453,6 +504,161 @@ launcher_y :: proc(l: ^Launcher) -> Action {
 		return .Export
 	}
 	return .Remove
+}
+
+// Whether the list's Remove takes disc d out of the library: a missing
+// disc, or a document (document.odin), the player's to drop.
+launcher_removable :: proc(d: Library_Disc) -> bool {
+	return d.missing || strings.has_prefix(d.info[.Path], DOCUMENT_SCHEME)
+}
+
+// The open popup's rows, none when no popup is open.
+launcher_popup_items :: proc(l: ^Launcher) -> []Popup_Item {
+	switch l.popup {
+	case .None:
+		return nil
+	case .Actions:
+		return POPUP_SETTINGS[:] if l.screen == .Settings else POPUP_LIST[:]
+	case .Confirm:
+		return POPUP_CONFIRM[:]
+	}
+	return nil
+}
+
+// Apply action a to the open popup.
+@(private = "file")
+launcher_popup_step :: proc(l: ^Launcher, a: Action) -> Command {
+	items := launcher_popup_items(l)
+	assert(len(items) > 0, "an open popup has rows")
+	#partial switch a {
+	case .Up:
+		l.popup_row = (l.popup_row + len(items) - 1) % len(items)
+	case .Down:
+		l.popup_row = (l.popup_row + 1) % len(items)
+	case .Back:
+		l.popup = .None
+	case .Ok:
+		item := items[clamp(l.popup_row, 0, len(items) - 1)]
+		l.popup = .None
+		return launcher_popup_pick(l, item)
+	}
+	return .None
+}
+
+// Do what row item picks, the popup closed: the action launcher_step does
+// for its keys, but Remove, which asks first when it would remove.
+@(private = "file")
+launcher_popup_pick :: proc(l: ^Launcher, item: Popup_Item) -> Command {
+	switch item {
+	case .Settings:
+		return launcher_step(l, .Menu)
+	case .All_Settings:
+		// A missing disc's Menu toasts and stays on the list.
+		cmd := launcher_step(l, .Menu)
+		if l.screen == .Settings {
+			cmd = launcher_step(l, .Menu)
+		}
+		return cmd
+	case .Export:
+		return launcher_step(l, .Export)
+	case .Remove:
+		if len(l.discs) > 0 && launcher_removable(l.discs[l.sel]) {
+			l.popup, l.popup_row = .Confirm, 0
+			return .None
+		}
+		return launcher_step(l, .Remove) // its toast says why not
+	case .Clear, .Remove_Yes:
+		return launcher_step(l, .Remove)
+	case .Scope:
+		return launcher_step(l, .Menu)
+	case .Library:
+		return launcher_step(l, .Back)
+	case .Keep:
+	}
+	return .None
+}
+
+// Row item's text.
+@(private = "file")
+popup_label :: proc(l: ^Launcher, item: Popup_Item) -> string {
+	if item == .Scope {
+		return "Settings for all discs" if l.scope == .Disc else "Settings for this disc"
+	}
+	return POPUP_LABELS[item]
+}
+
+// The popup's title: the question, the setting's name, or the game's.
+@(private = "file")
+popup_title :: proc(l: ^Launcher) -> string {
+	if len(l.discs) == 0 {
+		return ""
+	}
+	g := l.games[l.game]
+	if l.popup == .Confirm {
+		return fmt.tprintf("Remove %s from the library?", g.title)
+	}
+	if choices := launcher_choices(l); l.screen == .Settings && l.row < len(choices) {
+		return choices[l.row].label
+	}
+	return g.title
+}
+
+// The popup's box, centred: a title line, then a row per item, each 2
+// lines high for a finger, all chars characters wide at most.
+@(private = "file")
+Popup_Box :: struct {
+	x, y, w, h:     int,
+	item_y, item_h: int,
+	chars:          int,
+}
+
+@(private = "file")
+popup_box :: proc(l: ^Launcher) -> Popup_Box {
+	lo := l.layout
+	step := core.FONT_GLYPH * lo.scale
+	items := launcher_popup_items(l)
+	chars := utf8.rune_count_in_string(popup_title(l))
+	for item in items {
+		chars = max(chars, len(popup_label(l, item)))
+	}
+	b: Popup_Box
+	b.chars = clamp(chars, 1, max(lo.wide_w / step - 2, 1))
+	b.w = (b.chars + 2) * step
+	b.item_h = 2 * lo.line
+	b.h = 2 * lo.line + len(items) * b.item_h + lo.line / 2
+	b.x, b.y = (lo.w - b.w) / 2, max((lo.h - b.h) / 2, 0)
+	b.item_y = b.y + 2 * lo.line
+	return b
+}
+
+// The open popup's row at picture point (x, y), or -1: no popup, or a
+// point off its rows.
+launcher_popup_at :: proc(l: ^Launcher, x, y: int) -> int {
+	items := launcher_popup_items(l)
+	b := popup_box(l)
+	if len(items) == 0 || x < b.x || x >= b.x + b.w || y < b.item_y {
+		return -1
+	}
+	i := (y - b.item_y) / b.item_h
+	return i if i < len(items) else -1
+}
+
+@(private = "file")
+draw_popup :: proc(l: ^Launcher, px: []u32) {
+	lo := l.layout
+	b := popup_box(l)
+	s := lo.scale
+	step := core.FONT_GLYPH * s
+	fill(px, lo.w, b.x - s, b.y - s, b.w + 2 * s, b.h + 2 * s, .Dim)
+	fill(px, lo.w, b.x, b.y, b.w, b.h, .Card)
+	text(px, lo, b.x + step, b.y + lo.line / 2, popup_title(l), .Dim, b.chars)
+	for item, i in launcher_popup_items(l) {
+		iy := b.item_y + i * b.item_h
+		if i == l.popup_row {
+			fill(px, lo.w, b.x, iy, b.w, b.item_h, .Select)
+		}
+		text(px, lo, b.x + step, iy + (b.item_h - step) / 2, popup_label(l, item), .Missing if item == .Remove_Yes else .Text, b.chars)
+	}
 }
 
 // Export the selected disc (play --export) to a new directory in root, made
@@ -994,10 +1200,11 @@ launcher_draw :: proc(l: ^Launcher, px: []u32) {
 				keys = "Enter/A play  [ ]/L1 R1 disc  Tab/X settings  Del/Y remove" if d.missing else "Enter/A play  [ ]/L1 R1 disc  Tab/X settings  X/Y export"
 			}
 			// A phone is played by touch until a pad is used: a tap picks a
-			// game and a double-tap plays it (MOUSEBUTTONDOWN clicks >= 2).
+			// game, a double-tap plays it (MOUSEBUTTONDOWN clicks >= 2) and
+			// a long press opens its action list (Popup).
 			when ODIN_PLATFORM_SUBTARGET == .Android {
 				if core.input_device() == .Keyboard {
-					keys = "Double-tap a game to play"
+					keys = "Double-tap a game to play  Hold it for more"
 				}
 			}
 			label_right(px, lo, lo.footer_y, hints_fit(keys, lo.wide_w / (core.FONT_GLYPH * s)), .White, s)
@@ -1026,13 +1233,22 @@ launcher_draw :: proc(l: ^Launcher, px: []u32) {
 				text(px, lo, m + s + LABEL_W * core.FONT_GLYPH * s, ry, launcher_fit(t, vc), .Dim if locked else .Text, vc)
 			}
 			other := "this disc" if l.scope == .Global else "all discs"
-			text(px, lo, m, lo.footer_y, fmt.tprintf("Left/Right set  Del/Y clear  Tab/X %s  Esc/B back", other), .Dim, lo.w / (core.FONT_GLYPH * s) - 2)
+			keys := fmt.tprintf("Left/Right set  Del/Y clear  Tab/X %s  Esc/B back", other)
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				if core.input_device() == .Keyboard {
+					keys = "Double-tap a setting to change it  Hold it for more"
+				}
+			}
+			text(px, lo, m, lo.footer_y, keys, .Dim, lo.w / (core.FONT_GLYPH * s) - 2)
 		}
 	}
 	if l.toast != "" {
 		ty := lo.footer_y - line - s
 		fill(px, lo.w, 0, ty - s, lo.w, line + s, .Toast)
 		text(px, lo, m, ty, l.toast, .Text, lo.w / (core.FONT_GLYPH * s) - 2)
+	}
+	if l.popup != .None {
+		draw_popup(l, px)
 	}
 }
 

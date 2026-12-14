@@ -25,6 +25,12 @@ REPEAT_FIRST :: 400
 @(private = "file")
 REPEAT_NEXT :: 80
 
+// A press on a game or a setting held this long, in ms, and moved less than
+// a text line, opens its action list (Action.Actions): a touch screen's
+// route to what keys do.
+@(private = "file")
+LONG_PRESS :: 500
+
 // A stick past this (of 32767) is a direction.
 @(private = "file")
 STICK_DEADZONE :: 16000
@@ -46,6 +52,11 @@ Window :: struct {
 	next:     u32, // when it next repeats, SDL ticks (ms, wrapping)
 	stick:    Action, // the direction the left stick points
 	trigger:  [2]bool, // the left and right triggers pressed past STICK_DEADZONE
+	pressing: bool, // a press on a game or a setting, not yet long (LONG_PRESS)
+	press_at: u32, // its start, SDL ticks
+	press_x:  int, // its point in the picture
+	press_y:  int,
+	back:     bool, // Android's Back closes what is open (core.back_launcher)
 }
 
 // Run the launcher; exe is the play executable it starts each disc with.
@@ -94,6 +105,12 @@ launcher :: proc(exe: string) -> int {
 		sdl.RenderCopy(w.renderer, w.tex, nil, nil)
 		sdl.RenderPresent(w.renderer)
 		cmd := launcher_step(&l, window_wait(&w, &l))
+		// Back closes a popup or the settings screen; on the bare list it
+		// closes the app.
+		if back := l.popup != .None || l.screen != .List; back != w.back {
+			core.back_launcher(back)
+			w.back = back
+		}
 		// The activity lets go of the documents library.tsv no longer
 		// names (android/src/org/psrecomp/play/Documents.java forget).
 		when ODIN_PLATFORM_SUBTARGET == .Android {
@@ -198,6 +215,14 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 		}
 		timeout = i32(w.next - now)
 	}
+	if w.pressing {
+		held := i32(sdl.GetTicks() - w.press_at)
+		if held >= LONG_PRESS {
+			w.pressing = false
+			return long_press(w, l)
+		}
+		timeout = LONG_PRESS - held if timeout < 0 else min(timeout, LONG_PRESS - held)
+	}
 	// A PS1 icon's next frame: a redraw then.
 	if n := launcher_next_frame(l); n >= 0 {
 		ms := i32(max(int(l.vblank + u64(n)) * PAL_VBLANK_MS - int(sdl.GetTicks()), 1))
@@ -208,6 +233,10 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 		return .None
 	}
 	core.input_event(e) // controller hotplug
+	if e.type == core.BACK_EVENT {
+		// Android's Back, while core.back_launcher has it close.
+		return .Back if e.user.code == i32(core.Back.Close) else .None
+	}
 	#partial switch e.type {
 	case .QUIT:
 		return .Quit
@@ -316,18 +345,37 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 			return .None
 		}
 		mx, my := mouse_x(w, e.button.x), mouse_y(w, e.button.y)
+		w.pressing = false
+		if l.popup != .None {
+			// A tap picks a row; off the rows it closes the popup.
+			i := launcher_popup_at(l, mx, my)
+			if i < 0 {
+				return .Back
+			}
+			l.popup_row = i
+			return .Ok
+		}
 		r := launcher_row_at(l, mx, my) if l.screen == .Settings else launcher_block_at(l, mx, my)
 		if r < 0 {
 			return .Add if launcher_add_at(l, mx, my) else .None
 		}
+		again := r == (l.row if l.screen == .Settings else l.game)
 		if l.screen == .Settings {
-			again := r == l.row
 			l.row = r
-			return .Ok if again && e.button.clicks >= 2 else .None
+		} else {
+			launcher_select_row(l, r)
 		}
-		again := r == l.game
-		launcher_select_row(l, r)
-		return .Ok if again && e.button.clicks >= 2 else .None
+		if again && e.button.clicks >= 2 {
+			return .Ok
+		}
+		w.pressing, w.press_at, w.press_x, w.press_y = true, sdl.GetTicks(), mx, my
+		return .None
+	case .MOUSEBUTTONUP:
+		w.pressing = false
+	case .MOUSEMOTION:
+		if w.pressing && max(abs(mouse_x(w, e.motion.x) - w.press_x), abs(mouse_y(w, e.motion.y) - w.press_y)) >= l.layout.line {
+			w.pressing = false
+		}
 	case .DROPBEGIN:
 		// Every file of one drop, to DROPCOMPLETE, gets one toast.
 		launcher_drop_begin(l)
@@ -354,6 +402,17 @@ window_wait :: proc(w: ^Window, l: ^Launcher) -> Action {
 press :: proc(w: ^Window, a: Action) -> Action {
 	w.held, w.next = a, sdl.GetTicks() + REPEAT_FIRST
 	return a
+}
+
+// A press held LONG_PRESS: the action list of the game or setting it is
+// still on, which the press selected; None when the screen has changed.
+@(private = "file")
+long_press :: proc(w: ^Window, l: ^Launcher) -> Action {
+	r := launcher_row_at(l, w.press_x, w.press_y) if l.screen == .Settings else launcher_block_at(l, w.press_x, w.press_y)
+	if l.popup != .None || r < 0 || r != (l.row if l.screen == .Settings else l.game) {
+		return .None
+	}
+	return .Actions
 }
 
 @(private = "file")

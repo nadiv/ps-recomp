@@ -1701,8 +1701,12 @@ test_documents :: proc() {
 	check(name, l.forget == .Superseded && len(l.discs) == 1 && l.discs[0].info[.Path] == first, fmt.tprint("supersede:", l.forget, l.discs))
 	// A document is removed though its file is there, and the activity is
 	// asked to forget it, asking about its copy; library.tsv keeps no row.
+	// Through the action list: Remove, then Remove where it asks.
 	l.forget = .None
-	_ = play.launcher_step(&l, .Remove)
+	_ = play.launcher_step(&l, .Actions)
+	for a in ([]play.Action{.Up, .Ok, .Down, .Ok}) {
+		_ = play.launcher_step(&l, a)
+	}
 	discs, loaded = play.library_load(context.temp_allocator)
 	check(name, l.forget == .Removed && len(l.discs) == 0 && loaded && len(discs) == 0, fmt.tprint("remove:", l.forget, l.toast, discs))
 	// A file that is there is not: its toast says so, and nothing is forgotten.
@@ -1710,6 +1714,11 @@ test_documents :: proc() {
 	play.launcher_add(&l, path)
 	_ = play.launcher_step(&l, .Remove)
 	check(name, l.forget == .None && len(l.discs) == 1 && strings.contains(l.toast, "Only a missing disc"), fmt.tprint("file remove:", l.forget, l.toast))
+	// The action list's Remove asks nothing then: the same toast at once.
+	_ = play.launcher_step(&l, .Actions)
+	_ = play.launcher_step(&l, .Up)
+	_ = play.launcher_step(&l, .Ok)
+	check(name, l.popup == .None && len(l.discs) == 1 && strings.contains(l.toast, "Only a missing disc"), fmt.tprint("action list file remove:", l.popup, l.toast))
 	// On Android only a tap on the add button, or on an empty library, adds.
 	when ODIN_PLATFORM_SUBTARGET == .Android {
 		lo := l.layout
@@ -2671,6 +2680,30 @@ test_launcher :: proc() {
 	// Export: Y exports on the list and clears on the settings screen; the
 	// disc goes to <root>/<title as a file name>, then to "<name> 2".
 	check(name, play.launcher_y(&l) == .Export && step(&l, .Export) == .Export, "export a disc")
+
+	// The action list a long press opens does what the keys do: all discs
+	// settings from the list; there, the other scope, then the list again.
+	_ = step(&l, .Actions)
+	check(name, l.popup == .Actions && len(play.launcher_popup_items(&l)) == len(play.POPUP_LIST), "list action list")
+	_ = step(&l, .Down)
+	_ = step(&l, .Ok)
+	check(name, l.popup == .None && l.screen == .Settings && l.scope == .Global, fmt.tprint("action list: all discs:", l.popup, l.screen, l.scope))
+	_ = step(&l, .Actions)
+	check(name, len(play.launcher_popup_items(&l)) == len(play.POPUP_SETTINGS), "settings action list")
+	_ = step(&l, .Down)
+	_ = step(&l, .Ok)
+	check(name, l.screen == .Settings && l.scope == .Disc, "action list: this disc")
+	_ = step(&l, .Actions)
+	_ = step(&l, .Up)
+	_ = step(&l, .Ok)
+	check(name, l.popup == .None && l.screen == .List, "action list: the library")
+	_ = step(&l, .Actions)
+	_ = step(&l, .Down)
+	_ = step(&l, .Down)
+	check(name, step(&l, .Ok) == .Export && l.popup == .None, "action list: export")
+	_ = step(&l, .Actions)
+	_ = step(&l, .Back)
+	check(name, l.popup == .None && l.screen == .List, "Back closes the action list")
 	_ = step(&l, .Menu)
 	check(name, play.launcher_y(&l) == .Remove, "Y clears in the settings")
 	_ = step(&l, .Back)
@@ -2688,6 +2721,17 @@ test_launcher :: proc() {
 	check(name, play.launcher_reload(&l, a) && l.sel == 0 && l.discs[0].missing, "a missing")
 	check(name, step(&l, .Launch) == .None && l.toast != "" && step(&l, .Menu) == .None && l.screen == .List, "a missing runs")
 	check(name, play.launcher_y(&l) == .Remove && step(&l, .Export) == .None && l.toast != "", "a missing exports")
+	// The action list's Remove asks first; Back, or Keep, keeps it.
+	for answer in ([]play.Action{.Back, .Ok}) {
+		_ = step(&l, .Actions)
+		for _ in 0 ..< 3 {
+			_ = step(&l, .Down)
+		}
+		_ = step(&l, .Ok)
+		check(name, l.popup == .Confirm && l.popup_row == 0, fmt.tprint("remove asks:", l.popup, l.popup_row))
+		_ = step(&l, answer)
+		check(name, l.popup == .None && len(l.discs) == 2, fmt.tprint("kept on", answer, len(l.discs)))
+	}
 	_ = step(&l, .Remove)
 	check(name, len(l.discs) == 1 && l.discs[0].info[.Path] == b_real, fmt.tprint("removed:", len(l.discs)))
 	_ = os.rename(fmt.tprint(a, ".gone"), a)

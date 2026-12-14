@@ -124,7 +124,8 @@ relaunch :: proc() {
 }
 
 // PlayActivity.nativeBack: the player's Back in a game, or their answer
-// (core.Back), for the console's event loop. Java's thread.
+// (core.Back), for the console's event loop; in the launcher, Close for
+// its own. Java's thread.
 @(export, link_name = "Java_org_psrecomp_play_PlayActivity_nativeBack")
 native_back :: proc "c" (env, class: rawptr, code: i32) {
 	context = runtime.default_context()

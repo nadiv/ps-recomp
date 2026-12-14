@@ -57,9 +57,14 @@ public class PlayActivity extends SDLActivity {
     private static final int BACK_HOLD = 0;
     private static final int BACK_KEEP = 1;
     private static final int BACK_LIBRARY = 2;
+    // The launcher's: close what is open over the list.
+    private static final int BACK_CLOSE = 3;
     // The hint the game sets as it starts (core.BACK_HINT): Back asks the
     // player rather than closing the app.
     private static final String BACK_HINT = "PS_BACK_HOLDS";
+    // The hint the launcher sets while something is open over its list
+    // (core.BACK_CLOSE_HINT): Back closes it rather than the app.
+    private static final String BACK_CLOSE_HINT = "PS_BACK_CLOSES";
 
     // Push Back's code to the console (play/main_android.odin native_back).
     static native void nativeBack(int code);
@@ -144,7 +149,8 @@ public class PlayActivity extends SDLActivity {
     }
 
     // In a game, Back holds the console and asks whether to go back to the
-    // library; in the launcher it closes the app, as SDL's does. targetSdk 35
+    // library; in the launcher it closes what is open over the list, else
+    // the app, as SDL's does. targetSdk 35
     // keeps the system calling onBackPressed (predictive back is the default
     // only from targetSdk 36), on SDK 37 too. A back key reaching the
     // activity's window is turned into the same call, so the console never
@@ -152,6 +158,10 @@ public class PlayActivity extends SDLActivity {
     @Override
     public void onBackPressed() {
         if (!SDLActivity.nativeGetHintBoolean(BACK_HINT, false)) {
+            if (SDLActivity.nativeGetHintBoolean(BACK_CLOSE_HINT, false)) {
+                nativeBack(BACK_CLOSE);
+                return;
+            }
             super.onBackPressed();
             return;
         }
@@ -170,7 +180,8 @@ public class PlayActivity extends SDLActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && SDLActivity.nativeGetHintBoolean(BACK_HINT, false)) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && (SDLActivity.nativeGetHintBoolean(BACK_HINT, false)
+                || SDLActivity.nativeGetHintBoolean(BACK_CLOSE_HINT, false))) {
             if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
                 onBackPressed();
             }
