@@ -412,6 +412,7 @@ vif_unpack :: proc(v: ^Vif, cmd, imm, num: u32, src: []u32) #no_bounds_check {
 		case 0x40, 0x60: F(v, addr, num, qmask, bytes, 0, 0, false, 1, false)
 		case 0x04, 0x24: F(v, addr, num, qmask, bytes, 1, 0, false, 0, false)
 		case 0x05: F(v, addr, num, qmask, bytes, 1, 1, true, 0, false)
+		case 0x45: F(v, addr, num, qmask, bytes, 1, 1, true, 1, false)
 		case 0x09: F(v, addr, num, qmask, bytes, 2, 1, true, 0, false)
 		case 0x89: F(v, addr, num, qmask, bytes, 2, 1, true, 2, false)
 		case 0x0a: F(v, addr, num, qmask, bytes, 2, 2, true, 0, false)
