@@ -648,6 +648,7 @@ hw_begin_slot :: proc() {
 	s := &hw.slots[hw.cur]
 	core.vk_begin(s.cmd, s.fence)
 	s.nverts, s.nstates, s.ncluts, s.nup, s.njobs, s.nlists = 0, 0, 0, 0, 0, 0
+	if census_on {cz.vd[hw.cur], cz.p.sidx = 0, max(u32)}
 	hw_clut_open()
 	hw.batch = 0
 	hw.clip = CLIP_EMPTY
@@ -685,7 +686,6 @@ hw_flush_draws :: proc() {
 			layerCount = 1,
 		}
 		vk.CmdBeginRendering(s.cmd, &info)
-		if census_on {cz.v0 = hw.batch}
 		vk.CmdBindPipeline(s.cmd, .GRAPHICS, hw.prim)
 		if hw.descriptor_vram {
 			vk.CmdBindDescriptorSets(s.cmd, .GRAPHICS, hw.draw_layout, 0, 1, &hw.draw_set, 0, nil)
@@ -925,7 +925,10 @@ hw_flush_upload_run :: proc() {
 	}
 	span := rect_pages(u.psm, u.bp, u.bw, u.x0, u.y0 + u.start / u.w, u.w, (u.start + u.count - 1) / u.w - u.start / u.w + 1)
 	pages_write(span)
-	if census_on {census_wb(.Upload, span)}
+	if census_on {
+		census_wb(.Upload, span)
+		census_stale(span)
+	}
 	if tex_hook_on {tdump_flushed(span)}
 	// An upload no queued work touches runs now, ahead of the open pass's
 	// draws and CLUT loads (recorded at hw_close_pass), and the pass goes on.
@@ -1038,6 +1041,7 @@ hw_copy :: proc(sbp, sbw, spsm, dbp, dbw, dpsm, sx, sy, dx, dy, w, h: u32) {
 	if census_on {
 		census_wb(.Copy, rect_pages(spsm, sbp, sbw, sx, sy, w, h))
 		census_wb(.Copy, dst)
+		census_stale(dst)
 	}
 	pages_write(dst)
 	hw_dispatch(hw.copy, &pc, (w + 7) / 8, (h + 7) / 8, &op)
