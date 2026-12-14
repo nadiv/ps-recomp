@@ -270,9 +270,10 @@ platform_init :: proc(title: cstring) -> bool {
 		// The whole screen, without the status and navigation bars.
 		flags += {.FULLSCREEN}
 	}
-	touch_env()
-	if touch_ui {
-		touch_init()
+	core.touch_env()
+	if core.touch_ui {
+		core.touch_init()
+		core.touch_port = touch_port
 	}
 	host.window = sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, WINDOW_W * 2, WINDOW_H * 2, flags)
 	if host.window == nil {
@@ -440,7 +441,7 @@ poll_events :: proc() {
 		}
 	}
 	// The fingers on a phone's pad come by their own way (touch.odin).
-	if touch_ui {
+	if core.touch_ui {
 		touch_pump()
 	}
 }
@@ -938,7 +939,7 @@ present :: proc() {
 	run_drag_script()
 	run_point_script()
 	run_tap_script()
-	run_finger_script()
+	core.run_finger_script(cpu.presents)
 	if .Perf in core.trace.active {
 		perf_report()
 	}
@@ -988,7 +989,7 @@ present :: proc() {
 			sdl.UpdateTexture(host.texture, &src, &frame_pixels()[0], fw * 4)
 			host.shown_w, host.shown_h = fw, fh
 			host.shown_wide = widescreen_on()
-			if touch_ui && !host.shown_wide {
+			if core.touch_ui && !host.shown_wide {
 				// A movie's sides are mirrored throughout: judged for each
 				// picture, they changed with its content (the opening
 				// movie's 57 times in 3600 presents, a side every few

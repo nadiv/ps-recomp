@@ -3,19 +3,10 @@
 // what the game is doing gives each of its screens the buttons that screen
 // takes (touch_layout_set); with none set the console's pad shows.
 //
-// TOUCH_UI=<w>x<h> shows them on a desktop, in a window of that size, and
-// FINGER="<from>-<to>:<x>/<y>[><x2>/<y2>],..." puts a finger down at present
-// `from`, moves it and lifts it at `to`, at fractions of the window: how the
-// controls are tested without a phone.
+// core.touch_env's TOUCH_UI and FINGER test them without a phone.
 package psx_host
 
-import "core:fmt"
 import "core:slice"
-import "core:strconv"
-import "core:strings"
-
-import "ps:core"
-import cpu "../cpu"
 
 TOUCH_CONTROLS :: 20
 
@@ -90,15 +81,10 @@ Touch_Layout :: struct {
 	controls: [TOUCH_CONTROLS]Touch_Control,
 }
 
-// A touch screen's controls are shown and take its fingers.
-touch_ui: bool
-
 @(private)
 touch_custom: struct {
 	on:     bool,
 	layout: Touch_Layout,
-	// The window TOUCH_UI asks for.
-	window: [2]i32,
 	// The port's action pressed and not yet taken.
 	action: u8,
 	// Drags and pinches not yet taken.
@@ -161,78 +147,5 @@ touch_add :: proc(l: ^Touch_Layout, c: Touch_Control) {
 	if l.n < TOUCH_CONTROLS {
 		l.controls[l.n] = c
 		l.n += 1
-	}
-}
-
-@(private)
-Scripted_Finger :: struct {
-	from, to: u64,
-	a, b:     [2]f32,
-}
-
-@(private)
-finger_script: [dynamic]Scripted_Finger
-
-// TOUCH_UI and FINGER; touch screens are always on on a phone.
-@(private)
-touch_env :: proc() {
-	touch_ui = ODIN_PLATFORM_SUBTARGET == .Android
-	if spec := core.env("TOUCH_UI"); spec != "" {
-		w, _, h := strings.partition(spec, "x")
-		width, wok := strconv.parse_int(w)
-		height, hok := strconv.parse_int(h)
-		if wok && hok && width > 0 && height > 0 {
-			touch_ui, touch_custom.window = true, {i32(width), i32(height)}
-		}
-	}
-	if spec := core.env("FINGER"); spec != "" {
-		parse_finger_script(spec)
-	}
-}
-
-@(private = "file")
-parse_finger_script :: proc(spec: string) {
-	rest := spec
-	for item in strings.split_iterator(&rest, ",") {
-		when_, _, where_ := strings.partition(item, ":")
-		from, _, to := strings.partition(when_, "-")
-		a, moved, b := strings.partition(where_, ">")
-		s: Scripted_Finger
-		f, fok := strconv.parse_u64(from)
-		t, tok := strconv.parse_u64(to)
-		p, pok := parse_fraction(a)
-		q, qok := p, pok
-		if moved != "" {
-			q, qok = parse_fraction(b)
-		}
-		if !fok || !tok || !pok || !qok || t <= f {
-			fmt.eprintf("%sFINGER: bad entry %s\n", core.ENV_PREFIX, item)
-			continue
-		}
-		s = {f, t, p, q}
-		append(&finger_script, s)
-	}
-}
-
-@(private = "file")
-parse_fraction :: proc(s: string) -> (p: [2]f32, ok: bool) {
-	x, _, y := strings.partition(s, "/")
-	px := strconv.parse_f32(x) or_return
-	py := strconv.parse_f32(y) or_return
-	return {px, py}, true
-}
-
-// The scripted fingers' events due at this present.
-@(private)
-run_finger_script :: proc() {
-	now := cpu.presents
-	for s, i in finger_script {
-		if now < s.from || now > s.to {
-			continue
-		}
-		t := f32(now - s.from) / f32(s.to - s.from)
-		p := s.a + (s.b - s.a) * t
-		kind := now == s.from ? Finger_Kind.Down : now == s.to ? Finger_Kind.Up : Finger_Kind.Move
-		finger_put(kind, i64(1000 + i), p, u32(now * 1000 / 60))
 	}
 }

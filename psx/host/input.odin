@@ -61,7 +61,7 @@ pad_source :: proc(bit: u16) -> (c: Pad_Control, ok: bool) {
 
 // Emulated vblanks a tap (press_for) usually lasts: two game ticks at the
 // slowest tick rate the game uses (15 per second), so its pad poll sees it.
-TAP_HOLD :: 8
+TAP_HOLD :: core.TOUCH_HOLD
 
 // Hold `bits` for the next `vblanks` emulated vblanks, on top of whatever the
 // player holds; a later call extends a tap still running.
@@ -160,8 +160,9 @@ pad_buttons :: proc() -> (held: u16) {
 		held |= STICK_SECTORS[stick_sector(left)]
 	}
 	held |= mouse_held()
-	if touch_ui {
-		held |= touch_held()
+	if core.touch_ui {
+		// Merged here, not in core.input_poll: the OSD panel takes no touches.
+		held |= pad_bits(core.touch_held())
 	}
 	held |= auto_pad
 	record_pad(held)
@@ -218,7 +219,7 @@ sticks :: proc() -> (s: Sticks) {
 	if auto_stick != {} {
 		s.left = core.stronger(s.left, auto_stick)
 	}
-	if touch_ui {
+	if core.touch_ui {
 		s.left = core.stronger(s.left, touch_tilt())
 	}
 	rl, rr := core.replay_sticks(0, cpu.presents)
