@@ -2498,6 +2498,21 @@ test_launcher :: proc() {
 	check(name, lo.scale == 1 && lo.rows > 2, fmt.tprint("layout:", lo))
 	play.launcher_resize(&l, 2 * W + 7, 3 * H)
 	check(name, l.layout.scale == 2, fmt.tprint("scale at 967 x 1080:", l.layout.scale))
+	// A phone (Pixel 8 Pro, 360 dpi): a glyph about 2.5 mm high (at least
+	// 1.8 once whole scales and the value column have their say), the grid
+	// in fewer columns in portrait, every item inside the picture.
+	for c in ([?][3]int{{1008, 2244, 360}, {2244, 1008, 360}, {720, 1280, 320}}) {
+		play.launcher_resize(&l, c[0], c[1], f32(c[2]))
+		p := l.layout
+		right := p.grid_x + (p.cols - 1) * p.pitch + p.block
+		bottom := p.list_y + (p.grid_rows - 1) * p.row_pitch + p.block
+		ok := p.scale * 8 * 254 >= c[2] * 18 && right <= c[0] - p.margin && bottom <= p.footer_y && play.launcher_value_chars(&l) >= 8
+		check(name, ok, fmt.tprint("phone layout at", c, p, play.launcher_value_chars(&l)))
+	}
+	check(name, play.launcher_scale(1008, 2244, 360) == 4 && play.launcher_scale(1008, 2244, 0) == 2, "phone scale")
+	// A narrow footer drops whole hints, never half of one.
+	hk := "Enter/A play  Tab/X settings  X/Y export"
+	check(name, play.hints_fit(hk, 40) == hk && play.hints_fit(hk, 30) == "Enter/A play  Tab/X settings" && play.hints_fit(hk, 13) == "Enter/A play" && play.hints_fit(hk, 5) == hk, "footer hints fit")
 	play.launcher_resize(&l, W, H)
 
 	step :: proc(l: ^play.Launcher, a: play.Action) -> play.Command {return play.launcher_step(l, a)}

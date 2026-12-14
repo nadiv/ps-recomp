@@ -328,6 +328,13 @@ vblank_work :: proc() {
 	ev: sdl.Event
 	for sdl.PollEvent(&ev) {
 		if ev.type == .QUIT {quit(0)}
+		// Android's Back: held until the player answers. Pacing starts
+		// again from now on its own ("far behind" below).
+		switch core.back_hold(ev) {
+		case .None:
+		case .Resumed: continue
+		case .Quit: quit(0)
+		}
 		// Hotplug; also fires at startup for pads already plugged in.
 		core.input_event(ev)
 		if ev.type == .KEYDOWN {state_key(ev.key)}

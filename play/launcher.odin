@@ -114,14 +114,15 @@ Layout :: struct {
 	rows:        int, // settings rows that fit
 	footer_y:    int,
 	block:       int, // a grid item's side
-	pitch:       int, // from one grid cell's left to the next's: wide_w split GRID_COLS ways
+	pitch:       int, // from one grid cell's left to the next's: wide_w split cols ways
 	row_pitch:   int, // from one grid row's top to the next's
 	grid_x:      int, // the first item's left, the item centred in its cell
-	cols:        int, // grid items in a row: GRID_COLS
+	cols:        int, // grid items in a row: GRID_COLS, fewer when items at scale would not fit
 	grid_rows:   int, // grid rows that fit
 }
 
-// The grid's items in a row, whatever the window's width.
+// The grid's items in a row at most: always on a window the picture size
+// rule scales (LAYOUT_W), fewer on a narrow phone.
 GRID_COLS :: 5
 
 // A grid item's side at scale 1: a PS1 icon at 4x. The items float apart
@@ -271,9 +272,35 @@ launcher_pick :: proc(l: ^Launcher, i: int) -> bool {
 LAYOUT_W :: 480
 LAYOUT_H :: 360
 
-// Set the picture size the launcher draws.
-launcher_resize :: proc(l: ^Launcher, w, h: int) {
+// A glyph's height on a phone: big enough to read and to tap.
+@(private = "file")
+GLYPH_MM :: 2.5
+
+// The characters the settings screen's value column keeps at least, which
+// bounds a phone's scale.
+@(private = "file")
+VALUE_MIN :: 8
+
+// The integer scale for a w x h picture: the most LAYOUT_W x LAYOUT_H fits
+// times; with the display's dpi (a phone, where that rule draws letters a
+// millimetre high), the scale that draws a glyph GLYPH_MM high instead,
+// at most what keeps VALUE_MIN characters in the value column.
+launcher_scale :: proc(w, h: int, dpi: f32) -> int {
 	s := max(1, min(w / LAYOUT_W, h / LAYOUT_H))
+	if dpi <= 0 {
+		return s
+	}
+	want := int(dpi * GLYPH_MM / 25.4) / core.FONT_GLYPH
+	// wide_w (w less two margins of 8s) holds the label column, a space and
+	// VALUE_MIN characters of 8s.
+	fit := w / (16 + core.FONT_GLYPH * (LABEL_W + 1 + VALUE_MIN))
+	return max(s, min(want, fit))
+}
+
+// Set the picture size the launcher draws, at the display's dpi (0: the
+// picture size rule alone, as on a desktop).
+launcher_resize :: proc(l: ^Launcher, w, h: int, dpi: f32 = 0) {
+	s := launcher_scale(w, h, dpi)
 	lo := l.layout
 	lo.w, lo.h, lo.scale = w, h, s
 	lo.line = (core.FONT_GLYPH + 2) * s
@@ -284,8 +311,10 @@ launcher_resize :: proc(l: ^Launcher, w, h: int) {
 	lo.wide_w = max(w - 2 * lo.margin, 0)
 	lo.footer_y = h - lo.margin - lo.line
 	lo.rows = max((lo.footer_y - lo.line - lo.list_y) / lo.line, 1)
-	lo.cols = GRID_COLS
-	lo.pitch = max(lo.wide_w / GRID_COLS, 1)
+	// An item's full size is BLOCK * s; on a window the picture size rule
+	// scales, wide_w is at least 464s, so GRID_COLS of them.
+	lo.cols = clamp(lo.wide_w / (BLOCK * s), 1, GRID_COLS)
+	lo.pitch = max(lo.wide_w / lo.cols, 1)
 	lo.block = max(min(BLOCK * s, lo.pitch * 7 / 10), 1)
 	// A wide window spaces the rows less than the cells, to keep 3 rows.
 	gap := min(lo.pitch - lo.block, lo.block / 2)
@@ -964,7 +993,14 @@ launcher_draw :: proc(l: ^Launcher, px: []u32) {
 				// The narrowest window's width: the one key Y has here.
 				keys = "Enter/A play  [ ]/L1 R1 disc  Tab/X settings  Del/Y remove" if d.missing else "Enter/A play  [ ]/L1 R1 disc  Tab/X settings  X/Y export"
 			}
-			label_right(px, lo, lo.footer_y, keys, .White, s)
+			// A phone is played by touch until a pad is used: a tap picks a
+			// game and a double-tap plays it (MOUSEBUTTONDOWN clicks >= 2).
+			when ODIN_PLATFORM_SUBTARGET == .Android {
+				if core.input_device() == .Keyboard {
+					keys = "Double-tap a game to play"
+				}
+			}
+			label_right(px, lo, lo.footer_y, hints_fit(keys, lo.wide_w / (core.FONT_GLYPH * s)), .White, s)
 		case .Settings:
 			fill(px, lo.w, 0, 0, lo.w, lo.h, .Back)
 			g := l.games[l.game]
@@ -1313,6 +1349,25 @@ label_right :: proc(px: []u32, lo: Layout, y: int, str: string, c: Color, k: int
 	most := lo.wide_w / step if max_chars < 0 else max_chars
 	n := min(utf8.rune_count_in_string(str), most)
 	label(px, lo, lo.w - lo.margin - n * step, y, str, c, n, k)
+}
+
+// The leading hints of keys (hints split by two spaces, ASCII) that fit in
+// most characters, so a narrow window drops whole hints rather than cutting
+// one; the first hint alone when even it does not fit.
+hints_fit :: proc(keys: string, most: int) -> string {
+	if len(keys) <= most {
+		return keys
+	}
+	end := 0
+	for i := strings.index(keys, "  "); i >= 0 && i <= most; {
+		end = i
+		next := strings.index(keys[i + 2:], "  ")
+		if next < 0 {
+			break
+		}
+		i += 2 + next
+	}
+	return keys[:end] if end > 0 else keys
 }
 
 // Fill the rectangle (x, y, w, h) of a picture stride pixels wide, clipped.

@@ -33,5 +33,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Starts the app again after Back's library ended its process
+             (Relaunch.java): a process of its own, so it outlives that one. -->
+        <activity android:name="org.psrecomp.play.Relaunch"
+            android:process=":relaunch"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="false" />
     </application>
 </manifest>

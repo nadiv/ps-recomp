@@ -172,7 +172,16 @@ window_fit :: proc(w: ^Window, l: ^Launcher) -> bool {
 	delete(w.px)
 	w.w, w.h = int(ow), int(oh)
 	w.px = make([]u32, w.w * w.h)
-	launcher_resize(l, w.w, w.h)
+	// A phone scales by its density: the picture size rule draws letters
+	// a millimetre high there.
+	dpi: f32
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		if sdl.GetDisplayDPI(sdl.GetWindowDisplayIndex(w.win), &dpi, nil, nil) != 0 {
+			fmt.eprintln("SDL_GetDisplayDPI:", sdl.GetError())
+			dpi = 0
+		}
+	}
+	launcher_resize(l, w.w, w.h, dpi)
 	return true
 }
 

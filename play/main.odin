@@ -573,6 +573,7 @@ play :: proc(image: string) -> int {
 		return 1
 	}
 	title := strings.clone_to_cstring(cnf.serial if cnf.serial != "" else id)
+	core.back_ready()
 	if cnf.ps2 {
 		b := ps2.Boot {
 			disc              = image,

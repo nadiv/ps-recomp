@@ -317,7 +317,7 @@ target_index :: #force_inline proc(t: ^Target, x, y: i32) -> i32 {
 hardware_renderer := true
 
 // Start the backend drawing the hi-res target: GPU=sw (none) or vk; unset,
-// vk when hardware_renderer.
+// vk when hardware_renderer, except on Android.
 gpu_init :: proc() {
 	backend := core.env("GPU")
 	// GL=0 and GL=1 chose sw and the GL target, which is gone.
@@ -327,6 +327,14 @@ gpu_init :: proc() {
 	asked := backend != ""
 	if !asked {
 		backend = hardware_renderer ? "vk" : "sw"
+		// Mali (Pixel 8 Pro) draws the vk target with flickering bars at
+		// the picture's edges, and slower than software: GPU=vk still asks.
+		when ODIN_PLATFORM_SUBTARGET == .Android {
+			if backend == "vk" {
+				fmt.eprintln("drawing in software on Android (the vk target is wrong on Mali); " + core.ENV_PREFIX + "GPU=vk to try it")
+				backend = "sw"
+			}
+		}
 	}
 	switch backend {
 	case "sw":

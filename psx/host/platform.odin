@@ -404,6 +404,17 @@ platform_should_quit :: proc() -> bool {
 poll_events :: proc() {
 	ev: sdl.Event
 	for sdl.PollEvent(&ev) {
+		// Android's Back: held until the player answers.
+		switch core.back_hold(ev) {
+		case .None:
+		case .Resumed:
+			pacing_rebase()
+			core.audio_settle()
+			continue
+		case .Quit:
+			host.quit = true
+			continue
+		}
 		core.input_event(ev)
 		#partial switch ev.type {
 		case .QUIT:

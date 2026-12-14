@@ -19,5 +19,7 @@ exit :: proc(code: int, reason := "") -> ! {
 		exit_hook = nil // once, should the hook itself fail and exit
 		hook(reason)
 	}
+	// A quit to the library (Back, back.odin) starts the app again.
+	if code == 0 && back_relaunch && back_relaunch_hook != nil {back_relaunch_hook()}
 	os.exit(code)
 }

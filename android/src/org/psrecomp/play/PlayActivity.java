@@ -12,6 +12,7 @@ import android.os.StatFs;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.WindowInsets;
 import android.widget.ProgressBar;
 
@@ -48,6 +49,25 @@ public class PlayActivity extends SDLActivity {
     static final int PICK = COMMAND_USER;
     // The launcher's message to let go of documents (ANDROID_FORGET).
     static final int FORGET = COMMAND_USER + 1;
+    // The console's message, once it quit after Back's library, to start
+    // the app again when this process ends (ANDROID_RELAUNCH).
+    static final int RELAUNCH = COMMAND_USER + 2;
+    // Back's codes for the console (core/back.odin Back): hold, then the
+    // player's answer.
+    private static final int BACK_HOLD = 0;
+    private static final int BACK_KEEP = 1;
+    private static final int BACK_LIBRARY = 2;
+    // The hint the game sets as it starts (core.BACK_HINT): Back asks the
+    // player rather than closing the app.
+    private static final String BACK_HINT = "PS_BACK_HOLDS";
+
+    // Push Back's code to the console (play/main_android.odin native_back).
+    static native void nativeBack(int code);
+    // The relaunch is on its way (native_relaunch_started).
+    static native void nativeRelaunchStarted();
+
+    // Back's question while it is up, else null.
+    private AlertDialog backDialog;
     private static final int PICK_REQUEST = 1;
 
     private Documents documents;
@@ -118,10 +138,59 @@ public class PlayActivity extends SDLActivity {
         return new String[0];
     }
 
+    // In a game, Back holds the console and asks whether to go back to the
+    // library; in the launcher it closes the app, as SDL's does. targetSdk 35
+    // keeps the system calling onBackPressed (predictive back is the default
+    // only from targetSdk 36), on SDK 37 too. A back key reaching the
+    // activity's window is turned into the same call, so the console never
+    // reads it as a key.
+    @Override
+    public void onBackPressed() {
+        if (!SDLActivity.nativeGetHintBoolean(BACK_HINT, false)) {
+            super.onBackPressed();
+            return;
+        }
+        if (backDialog != null) {
+            return;
+        }
+        nativeBack(BACK_HOLD);
+        backDialog = new AlertDialog.Builder(this)
+                .setTitle("Back to the library?")
+                .setMessage("Play since your last save is lost.")
+                .setNegativeButton("Keep playing", (d, w) -> backAnswer(BACK_KEEP))
+                .setPositiveButton("Library", (d, w) -> backAnswer(BACK_LIBRARY))
+                .setOnCancelListener(d -> backAnswer(BACK_KEEP))
+                .show();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && SDLActivity.nativeGetHintBoolean(BACK_HINT, false)) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                onBackPressed();
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    // The player's answer to Back's question (Back on the question keeps
+    // playing).
+    private void backAnswer(int code) {
+        backDialog = null;
+        Log.i(TAG, code == BACK_LIBRARY ? "back: to the library" : "back: keep playing");
+        nativeBack(code);
+    }
+
     @Override
     protected boolean onUnhandledMessage(int command, Object param) {
         if (command == FORGET) {
             forget(param instanceof Integer && (Integer) param != 0);
+            return true;
+        }
+        if (command == RELAUNCH) {
+            startActivity(new Intent(this, Relaunch.class).putExtra(Relaunch.PID, android.os.Process.myPid()));
+            nativeRelaunchStarted();
             return true;
         }
         if (command != PICK) {
