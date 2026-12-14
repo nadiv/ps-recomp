@@ -110,9 +110,11 @@ Hw_State :: struct {
 // frame and depth buffers share a page while depth is written, so the
 // depth store can change the frame bits prim.frag read before it, and
 // prim.frag reads them again for the frame's store (store_old flips the
-// bits that change from what it is given).
+// bits that change from what it is given). SCAN, bit 21: SCANMSK masks
+// the rows of one parity, the odd rows with SCAN_ODD (bit 22), else the
+// even rows.
 @(private)
-Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP, ZFB = 20}
+Hw_Flag :: enum u32 {TME, FGE, ABE, FST, ATE, DATE, DATM, ZTE, ZMSK, PABE, FBA, COLCLAMP, TCC, BILINEAR, AEM, SNAP, ZFB = 20, SCAN, SCAN_ODD}
 // Hw_State.flags bits 16-18, past Hw_Flag: bit 16 is set when the texture
 // is a texture pack's replacement (texpack.odin), read from tpack.buf at
 // dec; bits 17-18 are its k, 2^k times the texture's size a side.
@@ -2157,6 +2159,8 @@ hw_state :: proc(c: ^Ctx, kind: u64, own: bool) -> u32 {
 	if c.pabe {f += {.PABE}}
 	if c.fba {f += {.FBA}}
 	if c.colclamp {f += {.COLCLAMP}}
+	if c.scan >= 2 {f += {.SCAN}}
+	if c.scan == 3 {f += {.SCAN_ODD}}
 	st := Hw_State {
 		fbp    = c.fbp,
 		fbw    = c.fbw,

@@ -85,7 +85,9 @@
 // the two pixels sharing a word differ at each sprite's left edge: a
 // pixel's store must leave its neighbour's half as it stands. One draws a
 // PSMZ16 frame over its own PSMZ16 depth buffer, depth written: the frame
-// store lands on the bits the depth store just set.
+// store lands on the bits the depth store just set. One draws sprites and
+// a triangle under each SCANMSK value, the rest of the context the same:
+// 2 and 3 leave the even and the odd rows as they stand.
 // Needs a Vulkan device: without one
 // it says so on stderr and exits 0, which is a skip, not a pass.
 package main
@@ -185,6 +187,7 @@ CASES := [?]Case {
 	{"blend stack", blend_stack},
 	{"blend stack 16", blend_stack16},
 	{"zfb same bits", zfb_same_bits},
+	{"scanmsk", scanmsk},
 	{"own pixel", own_pixel},
 	{"own pixel t4hh", own_t4hh},
 	{"own pixel t8h", own_t8h},
@@ -582,6 +585,30 @@ blend_stack16 :: proc() {
 		gs.gs_write(0x05, W << 4 | (H << 4) << 16 | p << 32) // XYZ2 (W, H)
 	}
 	gs.gs_write(0x42, 0) // ALPHA_1 back to Cs for the cases after
+}
+
+// Draw i under SCANMSK 0, 2, 3, 1, then 2 again: a textured sprite over
+// frame rows 48i..48i + 47 (mod 192), an untextured one over 16 of them,
+// and a triangle across the bands. The contexts differ only in SCANMSK.
+@(private = "file")
+scanmsk :: proc() {
+	TBP :: 160 * 32
+	picture(0, 4, W, 256)
+	picture(TBP, 4, W, 64, 0, 1)
+	setup(4 << 16, 0x100 | ZMSK, 0, 0, tex0(TBP, 4, 8, 6))
+	for m, i in ([?]u64{0, 2, 3, 1, 2}) {
+		gs.gs_write(0x22, m) // SCANMSK
+		n := u64(i)
+		y := n % 4 * 48
+		tex_rows(y, 48, 8, 8, W << 4 + 8, 48 << 4 + 8, 1)
+		fill_rows(y + 16, 16, box_rgba(n, 1), 1)
+		gs.gs_write(0x00, 3) // PRIM: TRIANGLE
+		gs.gs_write(0x01, box_rgba(n, 2))
+		gs.gs_write(0x05, (n * 40) << 4 | 1 << 32)
+		gs.gs_write(0x05, (n * 40 + 60) << 4 | (8 << 4) << 16 | 1 << 32)
+		gs.gs_write(0x05, (n * 40 + 20) << 4 | (200 << 4) << 16 | 1 << 32)
+	}
+	gs.gs_write(0x22, 0)
 }
 
 // A PSMZ16 frame on the PSMZ16 depth buffer's pages, depth written: each
