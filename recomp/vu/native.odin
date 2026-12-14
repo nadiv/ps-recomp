@@ -328,6 +328,23 @@ merge_dest :: proc(a: ^native.Asm, dest: u32) {
 	native.vec_op(a, .Or, .V0, .V2)
 }
 
+// vf[ft] = A in its dest lanes (MFIR, MFP), the old value in the others,
+// with one 16-byte store. A store per lane made the next 16-byte load of
+// vf[ft] fail store forwarding and wait for the stores to retire. A goes
+// through the scratch quadword: a 4-byte store and a 4-byte load from the
+// same address forward. Loses V0, V1 and V2.
+@(private = "file")
+vf_put_gpr :: proc(a: ^native.Asm, u: Unit, ft, dest: u32) {
+	vf, scratch := IMPORTS[u][.Vf], IMPORTS[u][.Scratch]
+	native.imp_store(a, scratch, .A, SCR_QUAD)
+	native.vec_splat_load(a, .V0, scratch, SCR_QUAD)
+	if dest != 15 {
+		native.vec_load(a, .V1, 16 * ft, vf)
+		merge_dest(a, dest)
+	}
+	native.vec_store(a, 16 * ft, .V0, vf)
+}
+
 // Before a VU1 store to byte A of data memory: while an XGKICK is pending
 // (vu.Vu kick), the runtime's vu1_kick_store, which keeps the quadword if
 // the GIF has already read it and gives A back. Loses B, C and the vector
@@ -914,11 +931,9 @@ op :: proc(a: ^native.Asm, u: Unit, w: u32, flags: Flags, known: ^[32]u8 = nil, 
 	case 0x3b: kind = .Nop // WAITQ
 	case 0x3d:
 		// MFIR: vf[ft] = vi[fs & 15] sign-extended, in the dest lanes
-		if ft == 0 {return true}
+		if ft == 0 || dest == 0 {return true}
 		vi_get(a, u, .A, fs, signed = true)
-		for k in u32(0) ..< 4 {
-			if dest & (8 >> k) != 0 {native.imp_store(a, vf, .A, 16 * ft + 4 * k)}
-		}
+		vf_put_gpr(a, u, ft, dest)
 		return true
 	case: return false
 	}
@@ -1647,9 +1662,7 @@ micro_lower :: proc(a: ^native.Asm, u: Unit, lw, pc: u32, slow: ^map[string]int,
 			land_pending(a, u, false)
 			native.imp_load(a, .A, vf, VU_P)
 			native.fclamp_gpr(a, .A, .C)
-			for k in u32(0) ..< 4 {
-				if dest & (8 >> k) != 0 {native.imp_store(a, vf, .A, 16 * ft + 4 * k)}
-			}
+			vf_put_gpr(a, u, ft, dest)
 		case 0x68, 0x69: // XTOP (VU1 only), XITOP: as emit_lower
 			if u == .VU0 && key == 0x68 {
 				interp(a, u, lw, pc, slow, known)

@@ -209,6 +209,22 @@ PROGRAMS := [?][]u32 {
 		lower_op(IBGEZ, 0, 0, 4, 2), NOP_U, lower_op(IADDIU, 0, 11, 0, 1), NOP_U, lower_op(IADDIU, 0, 12, 0, 1), NOP_U,
 		lower_sp(MFIR, 0b0110, 4, 4), NOP_U, NOP_L, NOP_U | E_BIT, NOP_L, NOP_U,
 	},
+	// MFIR and MFP with each dest mask, over the random old value: MFIR
+	// vf<d> = vi<d>, MFP vf<15 + d> = P, for d in 1 to 15. The compiled ops
+	// merge the dest lanes into the old quadword and store it whole.
+	{
+		lower_sp(MFIR, 1, 1, 1), NOP_U, lower_sp(MFIR, 2, 2, 2), NOP_U, lower_sp(MFIR, 3, 3, 3), NOP_U,
+		lower_sp(MFIR, 4, 4, 4), NOP_U, lower_sp(MFIR, 5, 5, 5), NOP_U, lower_sp(MFIR, 6, 6, 6), NOP_U,
+		lower_sp(MFIR, 7, 7, 7), NOP_U, lower_sp(MFIR, 8, 8, 8), NOP_U, lower_sp(MFIR, 9, 9, 9), NOP_U,
+		lower_sp(MFIR, 10, 10, 10), NOP_U, lower_sp(MFIR, 11, 11, 11), NOP_U, lower_sp(MFIR, 12, 12, 12), NOP_U,
+		lower_sp(MFIR, 13, 13, 13), NOP_U, lower_sp(MFIR, 14, 14, 14), NOP_U, lower_sp(MFIR, 15, 15, 15), NOP_U,
+		lower_sp(MFP, 1, 16, 0), NOP_U, lower_sp(MFP, 2, 17, 0), NOP_U, lower_sp(MFP, 3, 18, 0), NOP_U,
+		lower_sp(MFP, 4, 19, 0), NOP_U, lower_sp(MFP, 5, 20, 0), NOP_U, lower_sp(MFP, 6, 21, 0), NOP_U,
+		lower_sp(MFP, 7, 22, 0), NOP_U, lower_sp(MFP, 8, 23, 0), NOP_U, lower_sp(MFP, 9, 24, 0), NOP_U,
+		lower_sp(MFP, 10, 25, 0), NOP_U, lower_sp(MFP, 11, 26, 0), NOP_U, lower_sp(MFP, 12, 27, 0), NOP_U,
+		lower_sp(MFP, 13, 28, 0), NOP_U, lower_sp(MFP, 14, 29, 0), NOP_U, lower_sp(MFP, 15, 30, 0), NOP_U,
+		NOP_L, NOP_U | E_BIT, NOP_L, NOP_U,
+	},
 }
 // The DIV family's status bits. DIV vf1.x / vf0.x (I or D) with ADD; SQRT
 // vf1.y with MULq, then RSQRT vf2.z / vf0.y (I or D) with MAX, which
