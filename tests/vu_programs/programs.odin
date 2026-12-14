@@ -385,6 +385,27 @@ LATE_BRANCH := []u32 {
 LATE_MAC_PCS := []u32{0, 0x08, 0x10, 0x18}
 LATE_CLIP_PCS := []u32{0, 0x08, 0x10, 0x20}
 LATE_BRANCH_PCS := []u32{0, 0x18, 0x20, 0x28}
+// A B's delay slot whose fall-through reads MAC. From 0 the B at pair 2
+// jumps to pair 6, whose reads need what the slot shifts; the fall-through
+// at pair 4 needs another depth, which only a run that enters the slot
+// another way needs: from 0x58 the B at pair 12 jumps into the slot.
+LATE_BRANCH_FALL := []u32 {
+	VI15, upper(ADD, 3, 1, 2),
+	NOP_L, upper(MUL, 4, 1, 2),
+	lower_op(B, 0, 0, 0, 3), upper(ADD, 5, 1, 1),
+	NOP_L, NOP_U,
+	fmand(3), NOP_U | E_BIT,
+	NOP_L, NOP_U,
+	NOP_L, NOP_U,
+	fmand(5), NOP_U,
+	fmand(6), NOP_U,
+	fmand(7), NOP_U | E_BIT,
+	NOP_L, NOP_U,
+	VI15, upper(ADD, 3, 1, 2),
+	lower_op(B, 0, 0, 0, 0x7f6), upper(MUL, 4, 1, 2),
+	NOP_L, upper(ADD, 5, 1, 1),
+}
+LATE_BRANCH_FALL_PCS := []u32{0, 0x18, 0x30, 0x58}
 
 // Q latency: DIV and SQRT write Q 7 pairs after issue, RSQRT 13; MULq
 // vf<n>, vf2 reads it. DIV vf0.w / vf1.x, SQRT vf1.y, RSQRT vf0.w / vf1.w.
@@ -951,7 +972,7 @@ programs :: proc() -> (progs: [dynamic]Prog) {
 	// entered at each pc.
 	late := [?]struct {
 		words, pcs: []u32,
-	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FS_DEPTH, FS_DEPTH_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}, {FIX_CHAIN, AT_0}, {FIX_INTO, AT_0}}
+	}{{LATE_MAC, LATE_MAC_PCS}, {LATE_CLIP, LATE_CLIP_PCS}, {LATE_BRANCH, LATE_BRANCH_PCS}, {LATE_BRANCH_FALL, LATE_BRANCH_FALL_PCS}, {Q_LAT, Q_LAT_PCS}, {Q_BRANCH, Q_BRANCH_PCS}, {Q_LOOP, AT_0}, {Q_STALL, Q_STALL_PCS}, {P_STALL, P_STALL_PCS}, {FS_READ, FS_READ_PCS}, {FS_STICKY, AT_0}, {FS_LOW, FS_LOW_PCS}, {FSSET_PAIR, FSSET_PAIR_PCS}, {FS_DEPTH, FS_DEPTH_PCS}, {FCSET_PAIR, FCSET_PAIR_PCS}, {DELAY, DELAY_PCS}, {FIX, AT_0}, {FIX_CHAIN, AT_0}, {FIX_INTO, AT_0}}
 	for l in late {
 		for u in vu.Unit {append(&progs, Prog{l.words, u, nil, l.pcs, nil}, Prog{l.words, u, l.pcs, l.pcs, nil})}
 	}
