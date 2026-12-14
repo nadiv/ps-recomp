@@ -95,7 +95,7 @@ window_make :: proc(title: cstring, vulkan: bool) -> ^sdl.Window {
 		// The whole screen, without the status and navigation bars.
 		flags += {.FULLSCREEN}
 	}
-	size :=[2]i32{gs.DISP_W * 2, 480 * 2}
+	size := [2]i32{gs.DISP_W * 2, 480 * 2}
 	// TOUCH_UI: a phone's screen, to see its controls on.
 	if core.touch_window != {} {size = core.touch_window}
 	w := sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, size.x, size.y, flags)

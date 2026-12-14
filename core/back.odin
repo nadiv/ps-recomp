@@ -1,6 +1,6 @@
 package core
 
-import "core:fmt"
+@(require) import "core:fmt" // used only on Android
 import "core:sync"
 import "core:time"
 import sdl "vendor:sdl2"
