@@ -29,7 +29,8 @@ tex: ^sdl.Texture
 tex_stale: bool // the screen was filled since the texture's last upload
 // VBLOG=lo-hi: one line per vblank while the presented frame count is in
 // lo..hi: vblank, frame, scanout fresh, size and the EE cycle count (with
-// VBLOG_HASH=1 also an EE RAM hash), so two runs can be diffed per vblank.
+// VBLOG_HASH=1 also an EE RAM hash), then player 1's pad buttons and axis
+// bytes (rx, ry, lx, ly), so two runs can be diffed per vblank.
 @(private)
 vblog: [2]int
 @(private)
@@ -90,8 +91,10 @@ window_make :: proc(title: cstring, vulkan: bool) -> ^sdl.Window {
 	flags := sdl.WindowFlags{.RESIZABLE}
 	if vulkan && !core.headless {flags += {.VULKAN}}
 	if core.headless {flags += {.HIDDEN}}
-	w := sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED,
-		gs.DISP_W * 2, 480 * 2, flags)
+	size := [2]i32{gs.DISP_W * 2, 480 * 2}
+	// TOUCH_UI: a phone's screen, to see its controls on.
+	if core.touch_window != {} {size = core.touch_window}
+	w := sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, size.x, size.y, flags)
 	if w == nil {fmt.eprintln("SDL_CreateWindow:", sdl.GetError())}
 	return w
 }
@@ -173,6 +176,8 @@ platform_init :: proc(title: cstring) -> bool {
 	}
 	scale := core.headless ? 1 : 3
 	if v, ok := strconv.parse_int(core.env("SCALE")); ok && v >= 1 && v <= 8 {scale = v}
+	// TOUCH_UI and FINGER (core touch.odin), before the window takes its size.
+	core.touch_env()
 	win = window_make(title, hw)
 	if win == nil {return false}
 	if hw && !gs.hw_init(core.headless ? nil : win, u32(scale)) {
@@ -212,6 +217,14 @@ platform_init :: proc(title: cstring) -> bool {
 			fmt.eprintln("SDL_CreateTexture:", sdl.GetError())
 			return false
 		}
+	}
+	// The touch pad, the DualShock 2's: drawn with SDL's renderer, so only
+	// over the software GS's picture for now; the GPU GS shows none and so
+	// takes no touches.
+	if hw {core.touch_ui = false}
+	if core.touch_ui {
+		core.touch_sticks = true
+		core.touch_init()
 	}
 	gs.snap_regions(core.snap_add_bytes)
 	core.state_scale = hw ? scale : 1
@@ -338,6 +351,14 @@ vblank_work :: proc() {
 		// Hotplug; also fires at startup for pads already plugged in.
 		core.input_event(ev)
 		if ev.type == .KEYDOWN {state_key(ev.key)}
+		// A finger lifted while the app is away is never reported.
+		if ev.type == .WINDOWEVENT && ev.window.event == .FOCUS_LOST && core.touch_ui {core.touch_release()}
+	}
+	if core.touch_ui {
+		pw, ph: i32
+		sdl.GetRendererOutputSize(ren, &pw, &ph)
+		core.run_finger_script(u64(frame))
+		core.touch_pump(pw, ph, u64(frame))
 	}
 	// A compat probe's branch: emulated, and nothing else (probe.odin).
 	if probe_running() {
@@ -371,6 +392,7 @@ vblank_work :: proc() {
 		src := sdl.Rect{0, 0, i32(w), i32(h)}
 		sdl.RenderClear(ren)
 		sdl.RenderCopy(ren, tex, &src, nil)
+		if core.touch_ui {touch_draw()}
 		sdl.RenderPresent(ren)
 	} else if gs.scan_fresh {
 		tex_stale = true
@@ -763,5 +785,7 @@ write_ppm :: proc(path: string, px: []u32, stride, w, h: int) {
 vblog_line :: proc(w, h: int) {
 	hash: u64
 	if vblog_hash {hash = xxhash.XXH3_64_default(mem.ram)}
-	fmt.printf("vbl %d f %d fresh %d %dx%d cyc %d h %16x\n", vblank, frame, int(gs.scan_fresh), w, h, cpu.state.cycles, hash)
+	p := iop.pads[0]
+	fmt.printf("vbl %d f %d fresh %d %dx%d cyc %d h %16x pad %04x %02x %02x %02x %02x\n", vblank, frame, int(gs.scan_fresh), w, h,
+		cpu.state.cycles, hash, transmute(u16)p.buttons, p.axes[0], p.axes[1], p.axes[2], p.axes[3])
 }

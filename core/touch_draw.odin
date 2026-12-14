@@ -24,8 +24,9 @@ pad_art: struct {
 	dpad: Pad_Sprite,
 	// The light on a held arm: up, right, down, left (PAD_ARMS).
 	arms: [4]Pad_Sprite,
-	// The face buttons then the bars (Pad_Layout), at rest and held.
-	keys: [10][2]Pad_Sprite,
+	// The face buttons, the bars then the thumbs (Pad_Layout), at rest and
+	// held.
+	keys: [12][2]Pad_Sprite,
 	// The ring a tap on the picture leaves.
 	mark: Pad_Sprite,
 	// A stick: its ring and its knob.
@@ -238,8 +239,8 @@ canvas_sprite :: proc(cv: Pad_Canvas, cx, cy: f32) -> (s: Pad_Sprite) {
 @(private = "file")
 key_sprite :: proc(b: Pad_Key, symbol: int, label: string, held: bool) -> Pad_Sprite {
 	cv, mid := canvas_make(2 * b.hw, 2 * b.hh)
-	// A face button is a circle; Select and Start are pills.
-	round := symbol >= 0 || len(label) > 2 ? b.hh : 0.45 * b.hh
+	// A face button and a thumb are circles; Select and Start are pills.
+	round := symbol >= 0 || len(label) > 2 || b.hw == b.hh ? b.hh : 0.45 * b.hh
 	shape := Pad_Box{mid, {b.hw, b.hh}, round}
 	canvas_paint(&cv, shape, held ? PAD_BASE_HELD : PAD_BASE)
 	canvas_paint(&cv, shape, held ? PAD_RIM_HELD : PAD_RIM, rim = max(2, 0.08 * b.hh))
@@ -332,6 +333,9 @@ pad_art_ready :: proc(ren: ^sdl.Renderer, l: Pad_Layout) -> (built: bool, failed
 		for b, i in l.bars {
 			pad_art.keys[len(l.face) + i][held] = key_sprite(b, -1, PAD_LABELS[i], held == 1)
 		}
+		for b, i in l.thumbs {
+			pad_art.keys[len(l.face) + len(l.bars) + i][held] = key_sprite(b, -1, b.button == .L3 ? "L3" : "R3", held == 1)
+		}
 	}
 	ring := 0.035 * min(l.w, l.h)
 	cv, mid = canvas_make(2 * ring, 2 * ring)
@@ -409,6 +413,19 @@ pad_draw :: proc(l: Pad_Layout, held: Buttons, opacity: f32) {
 	}
 	for b, i in l.bars {
 		pad_sprite_draw(pad_art.keys[len(l.face) + i][b.button in held ? 1 : 0], opacity)
+	}
+	if !touch_sticks {
+		return
+	}
+	for b, i in l.thumbs {
+		pad_sprite_draw(pad_art.keys[len(l.face) + len(l.bars) + i][b.button in held ? 1 : 0], opacity)
+	}
+	// A stick shows only while a finger steers it, where the finger set it.
+	for f in touch_fingers {
+		if f.down && f.stick != .None {
+			pad_sprite_at(pad_art.ring, f.start, opacity)
+			pad_sprite_at(pad_art.knob, f.last, opacity)
+		}
 	}
 }
 

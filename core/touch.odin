@@ -114,6 +114,10 @@ touch_port: proc(call: Touch_Call, l: Pad_Layout, f: ^Touch_Finger, p: [2]f32) -
 
 // A touch screen's controls are shown and take its fingers.
 touch_ui: bool
+// The pad has the DualShock's two sticks (set before the first touch): a
+// finger put down off the pad steers the stick on its half of the screen,
+// and L3 and R3 are keys of their own.
+touch_sticks: bool
 // The window TOUCH_UI asks for, or {}.
 touch_window: [2]i32
 // Whether the mouse has acted as a finger (SDL_MOUSE_TOUCH_EVENTS=1); its
@@ -155,6 +159,9 @@ Pad_Layout :: struct {
 	face:       [4]Pad_Key,
 	// L2, L1, R2, R1, Select, Start.
 	bars:       [6]Pad_Key,
+	// L3 and R3, above the d-pad and the face buttons: answered and shown
+	// only with touch_sticks.
+	thumbs:     [2]Pad_Key,
 }
 
 pad_layout :: proc(w, h: i32) -> (l: Pad_Layout) {
@@ -188,6 +195,8 @@ pad_layout :: proc(w, h: i32) -> (l: Pad_Layout) {
 		{.Select, slct.x, slct.y, mw, mh},
 		{.Start, strt.x, strt.y, mw, mh},
 	}
+	t, ty := 0.06 * u, l.h - 0.56 * u
+	l.thumbs = {{.L3, l.dx, ty, t, t}, {.R3, fx, ty, t, t}}
 	return
 }
 
@@ -230,6 +239,14 @@ pad_button_bits :: proc(l: Pad_Layout, x, y: f32) -> (bits: Buttons) {
 		d := math.hypot(ox, oy)
 		if ox <= slack && oy <= slack && d < best {
 			best, bits = d, {b.button}
+		}
+	}
+	if touch_sticks {
+		for b in l.thumbs {
+			d := math.hypot(x - b.cx, y - b.cy)
+			if d <= b.hw + slack && d < best {
+				best, bits = d, {b.button}
+			}
 		}
 	}
 	return
@@ -360,6 +377,9 @@ touch_apply :: proc(l: Pad_Layout, e: Touch_Event, now: u64) {
 		if !port_call(.Down, l, f, p) {
 			f.dpad = pad_on_dpad(l, p.x, p.y)
 			f.bits = f.dpad ? pad_dpad_bits(l, p.x, p.y) : pad_button_bits(l, p.x, p.y)
+			if touch_sticks && !f.dpad && f.bits == {} {
+				f.stick_side = p.x < l.w / 2 ? .Left : .Right
+			}
 		}
 		if !f.dpad && !f.button && f.bits == {} {
 			f.screen, f.start, f.last, f.at = true, p, p, e.ms
