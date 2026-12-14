@@ -271,3 +271,8 @@ touch_tap :: proc(l: core.Pad_Layout, p: [2]f32) {
 touch_flush :: proc() {
 	core.touch_flush()
 }
+
+// The buttons the fingers hold, as PAD_ bits.
+touch_held :: proc() -> u16 {
+	return pad_bits(core.touch_held())
+}
