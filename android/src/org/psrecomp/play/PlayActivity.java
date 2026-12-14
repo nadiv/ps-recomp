@@ -102,11 +102,16 @@ public class PlayActivity extends SDLActivity {
         super.onCreate(state);
         // targetSdk 35 draws the app edge to edge whatever its theme: the
         // launcher's picture is kept clear of the status and navigation bars
-        // and a cutout, or its header is drawn under the status bar.
+        // and a cutout, or its header is drawn under the status bar. A game's
+        // fullscreen window hides the bars and takes the whole screen, the
+        // cutout's strip too: its picture is centred on the screen, not on
+        // what the cutout leaves.
         if (mLayout != null) {
             mLayout.setOnApplyWindowInsetsListener((v, insets) -> {
                 int l, t, r, b;
-                if (Build.VERSION.SDK_INT >= 30) {
+                if (Build.VERSION.SDK_INT >= 30 && !insets.isVisible(WindowInsets.Type.statusBars())) {
+                    l = t = r = b = 0;
+                } else if (Build.VERSION.SDK_INT >= 30) {
                     Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                     l = i.left;
                     t = i.top;

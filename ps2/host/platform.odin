@@ -91,12 +91,31 @@ window_make :: proc(title: cstring, vulkan: bool) -> ^sdl.Window {
 	flags := sdl.WindowFlags{.RESIZABLE}
 	if vulkan && !core.headless {flags += {.VULKAN}}
 	if core.headless {flags += {.HIDDEN}}
-	size := [2]i32{gs.DISP_W * 2, 480 * 2}
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		// The whole screen, without the status and navigation bars.
+		flags += {.FULLSCREEN}
+	}
+	size :=[2]i32{gs.DISP_W * 2, 480 * 2}
 	// TOUCH_UI: a phone's screen, to see its controls on.
 	if core.touch_window != {} {size = core.touch_window}
 	w := sdl.CreateWindow(title, sdl.WINDOWPOS_CENTERED, sdl.WINDOWPOS_CENTERED, size.x, size.y, flags)
 	if w == nil {fmt.eprintln("SDL_CreateWindow:", sdl.GetError())}
 	return w
+}
+
+// Where the picture goes on the renderer's surface: the largest 4:3 box,
+// centred, bars on the long sides. A PS2 frame is 4:3 on its TV whatever
+// its width in pixels (512, 640); ps2 does not know when a game draws
+// anamorphic 16:9. The whole surface when the window is 4:3 already.
+@(private)
+picture_rect :: proc(ren: ^sdl.Renderer) -> sdl.Rect {
+	ow, oh: i32
+	if sdl.GetRendererOutputSize(ren, &ow, &oh) != 0 || ow <= 0 || oh <= 0 {
+		return {0, 0, gs.DISP_W * 2, 480 * 2}
+	}
+	w, h := ow, oh
+	if i64(ow) * 3 > i64(oh) * 4 {w = i32(i64(oh) * 4 / 3)} else {h = i32(i64(ow) * 3 / 4)}
+	return {(ow - w) / 2, (oh - h) / 2, w, h}
 }
 
 // Open the window (titled title) or set up a headless run, and take over the
@@ -391,7 +410,8 @@ vblank_work :: proc() {
 		tex_stale = false
 		src := sdl.Rect{0, 0, i32(w), i32(h)}
 		sdl.RenderClear(ren)
-		sdl.RenderCopy(ren, tex, &src, nil)
+		dst := picture_rect(ren)
+		sdl.RenderCopy(ren, tex, &src, &dst)
 		if core.touch_ui {touch_draw()}
 		sdl.RenderPresent(ren)
 	} else if gs.scan_fresh {
