@@ -188,6 +188,25 @@ depth_fill :: proc(vs: []Vertex) #no_bounds_check {
 		count[k] = depth_candidates(v.x - gpu.off_x, v.y - gpu.off_y, &cands[k])
 		combos *= max(count[k], 1)
 	}
+	// A quad with one corner at a projected vertex's pixel and the rest at
+	// none is a coincidence, not a projected face: the game projects a face's
+	// corners together, but a sprite's are worked out by the CPU from its
+	// anchor, and any map vertex that lands on one of them in a frame is
+	// matched. That corner would then take its depth and sub-pixel part
+	// alone, and the quad would no longer be a rectangle: its top edge
+	// slants by a fraction of a pixel and at the console's resolution a
+	// whole row of the sprite goes missing.
+	if len(vs) == 4 {
+		matched := 0
+		for n in count {
+			if n > 0 {
+				matched += 1
+			}
+		}
+		if matched == 1 {
+			return
+		}
+	}
 	pick: [4]int
 	if combos > 1 {
 		// Each candidate is filed after the ones before it at its pixel, so
